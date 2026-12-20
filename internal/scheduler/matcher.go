@@ -46,6 +46,30 @@ func Match(worker *types.Worker, job *types.Job, now time.Time, staleAfter time.
 	}
 
 	req := job.Requirements
+	if req.RequireGPU {
+		if worker.Consent.GPUPolicy == types.GPUPolicyDisabled {
+			reasons = append(reasons, "GPU compute disabled by owner consent policy")
+		} else if worker.Consent.GPUPolicy == "" || worker.Consent.GPUPolicy == types.GPUPolicyIdleOnly {
+			if !worker.Idle.IsIdle || worker.Idle.UserActive {
+				reasons = append(reasons, "GPU policy is idle_only and owner is active")
+			}
+		}
+	}
+
+	_, hwReasons := MatchesHardwareAndCapabilities(worker, job)
+	reasons = append(reasons, hwReasons...)
+
+	return len(reasons) == 0, reasons
+}
+
+// MatchesHardwareAndCapabilities checks only host hardware, runtime, codec, mount, and sandbox
+// compatibility, ignoring ephemeral idle/pause consent flags.
+func MatchesHardwareAndCapabilities(worker *types.Worker, job *types.Job) (bool, []string) {
+	var reasons []string
+	if worker == nil || job == nil {
+		return false, []string{"nil worker or job"}
+	}
+	req := job.Requirements
 	cap := worker.Capabilities
 
 	if req.OS != "" && !strings.EqualFold(req.OS, cap.OS) {
@@ -65,13 +89,6 @@ func Match(worker *types.Worker, job *types.Job, now time.Time, staleAfter time.
 	}
 
 	if req.RequireGPU {
-		if worker.Consent.GPUPolicy == types.GPUPolicyDisabled {
-			reasons = append(reasons, "GPU compute disabled by owner consent policy")
-		} else if worker.Consent.GPUPolicy == "" || worker.Consent.GPUPolicy == types.GPUPolicyIdleOnly {
-			if !worker.Idle.IsIdle || worker.Idle.UserActive {
-				reasons = append(reasons, "GPU policy is idle_only and owner is active")
-			}
-		}
 		var maxVRAM int
 		for _, g := range cap.GPUs {
 			if g.VRAMMB > maxVRAM {
@@ -114,6 +131,125 @@ func Match(worker *types.Worker, job *types.Job, now time.Time, staleAfter time.
 	}
 
 	return len(reasons) == 0, reasons
+}
+
+// RoutingConfig defines cluster-level defaults for job load balancing between remote and local workers.
+type RoutingConfig struct {
+	DefaultPolicy      types.ExecutionPolicy
+	DefaultFallbackSec int
+	StaleWorkerAfter   time.Duration
+}
+
+const minPreferenceHold = 3 * time.Second
+
+// AllowDispatch evaluates Match plus the effective ExecutionPolicy (prefer_remote, prefer_local,
+// remote_only) to decide whether worker may claim job at time now given the current cluster workers.
+func AllowDispatch(worker *types.Worker, job *types.Job, allWorkers []types.Worker, cfg RoutingConfig, now time.Time) (bool, []string) {
+	if ok, reasons := Match(worker, job, now, cfg.StaleWorkerAfter); !ok {
+		return false, reasons
+	}
+
+	policy := job.Requirements.ExecutionPolicy
+	if policy == "" {
+		policy = cfg.DefaultPolicy
+	}
+	if policy == "" {
+		policy = types.PolicyPreferRemote
+	}
+	if !types.ValidExecutionPolicy(policy) {
+		return false, []string{fmt.Sprintf("invalid execution policy %q", policy)}
+	}
+
+	fallbackSec := cfg.DefaultFallbackSec
+	if job.Requirements.RemoteFallbackSec > 0 {
+		fallbackSec = job.Requirements.RemoteFallbackSec
+	} else if fallbackSec < 0 {
+		fallbackSec = 15
+	}
+	fallbackWait := time.Duration(fallbackSec) * time.Second
+
+	queuedSince := job.CreatedAt
+	if !job.UpdatedAt.IsZero() && job.UpdatedAt.After(queuedSince) {
+		queuedSince = job.UpdatedAt
+	}
+	var waited time.Duration
+	if !queuedSince.IsZero() {
+		waited = now.Sub(queuedSince)
+	}
+
+	switch policy {
+	case types.PolicyRemoteOnly:
+		if worker.Capabilities.IsLocal {
+			return false, []string{"job execution_policy is remote_only"}
+		}
+		return true, nil
+
+	case types.PolicyPreferRemote:
+		if !worker.Capabilities.IsLocal {
+			return true, nil
+		}
+		var capableOnlineRemote bool
+		var idleEligibleRemote bool
+		for i := range allWorkers {
+			w := &allWorkers[i]
+			if w.ID == worker.ID || w.Capabilities.IsLocal {
+				continue
+			}
+			if w.RevokedAt != nil || w.Status == types.WorkerRevoked {
+				continue
+			}
+			if cfg.StaleWorkerAfter > 0 && (w.LastSeenAt == nil || now.Sub(*w.LastSeenAt) > cfg.StaleWorkerAfter) {
+				continue
+			}
+			if !w.Consent.OptedIn {
+				continue
+			}
+			if job.Requirements.RequireGPU && w.Consent.GPUPolicy == types.GPUPolicyDisabled {
+				continue
+			}
+			if hwOK, _ := MatchesHardwareAndCapabilities(w, job); !hwOK {
+				continue
+			}
+			capableOnlineRemote = true
+			if ok, _ := Match(w, job, now, cfg.StaleWorkerAfter); ok && w.Status != types.WorkerBusy {
+				idleEligibleRemote = true
+				break
+			}
+		}
+		if idleEligibleRemote {
+			hold := fallbackWait
+			if hold < minPreferenceHold {
+				hold = minPreferenceHold
+			}
+			if waited < hold {
+				return false, []string{"holding local fallback while idle eligible remote worker is online"}
+			}
+		} else if capableOnlineRemote && waited < fallbackWait {
+			return false, []string{"holding local fallback while capable remote worker is busy or paused"}
+		}
+		return true, nil
+
+	case types.PolicyPreferLocal:
+		if worker.Capabilities.IsLocal {
+			return true, nil
+		}
+		for i := range allWorkers {
+			w := &allWorkers[i]
+			if w.ID == worker.ID || !w.Capabilities.IsLocal {
+				continue
+			}
+			if ok, _ := Match(w, job, now, cfg.StaleWorkerAfter); ok && w.Status != types.WorkerBusy {
+				if waited < minPreferenceHold {
+					return false, []string{"holding remote dispatch briefly for idle local worker"}
+				}
+				break
+			}
+		}
+		return true, nil
+
+	default:
+		return true, nil
+	}
 }
 
 func containsFold(slice []string, target string) bool {

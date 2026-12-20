@@ -4,15 +4,22 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+
+	"columbina/internal/types"
 )
 
 // CoordinatorAppConfig stores desktop-app preferences for the embedded coordinator.
 type CoordinatorAppConfig struct {
-	AutoStart     bool              `json:"auto_start"`
-	MTLSListen    string            `json:"mtls_listen"`
-	AdminListen   string            `json:"admin_listen"`
-	RetentionDays int               `json:"retention_days"`
-	SharedMounts  map[string]string `json:"shared_mounts"`
+	AutoStart           bool                  `json:"auto_start"`
+	MTLSListen          string                `json:"mtls_listen"`
+	AdminListen         string                `json:"admin_listen"`
+	RetentionDays       int                   `json:"retention_days"`
+	SharedMounts        map[string]string     `json:"shared_mounts"`
+	ExecutionPolicy     types.ExecutionPolicy `json:"execution_policy"`
+	RemoteFallbackSec   int                   `json:"remote_fallback_sec"`
+	LocalWorkerEnabled  bool                  `json:"local_worker_enabled"`
+	LocalWorkerCPUCap   int                   `json:"local_worker_cpu_cap"`
+	LocalWorkerMemoryMB int                   `json:"local_worker_memory_mb"`
 }
 
 // WorkerAppConfig stores desktop-app preferences for the embedded worker agent.
@@ -39,11 +46,16 @@ func DefaultAppDataDir() string {
 func DefaultAppConfig() AppConfig {
 	return AppConfig{
 		Coordinator: CoordinatorAppConfig{
-			AutoStart:     false,
-			MTLSListen:    "0.0.0.0:8443",
-			AdminListen:   "127.0.0.1:8080",
-			RetentionDays: 14,
-			SharedMounts:  map[string]string{},
+			AutoStart:           false,
+			MTLSListen:          "0.0.0.0:8443",
+			AdminListen:         "127.0.0.1:8080",
+			RetentionDays:       14,
+			SharedMounts:        map[string]string{},
+			ExecutionPolicy:     types.PolicyPreferRemote,
+			RemoteFallbackSec:   15,
+			LocalWorkerEnabled:  true,
+			LocalWorkerCPUCap:   50,
+			LocalWorkerMemoryMB: 2048,
 		},
 		Worker: WorkerAppConfig{
 			AutoStart: false,
@@ -70,6 +82,18 @@ func LoadAppConfig(dataDir string) AppConfig {
 	}
 	if cfg.Coordinator.SharedMounts == nil {
 		cfg.Coordinator.SharedMounts = map[string]string{}
+	}
+	if !types.ValidExecutionPolicy(cfg.Coordinator.ExecutionPolicy) {
+		cfg.Coordinator.ExecutionPolicy = types.PolicyPreferRemote
+	}
+	if cfg.Coordinator.RemoteFallbackSec < 0 || cfg.Coordinator.RemoteFallbackSec > 300 {
+		cfg.Coordinator.RemoteFallbackSec = 15
+	}
+	if cfg.Coordinator.LocalWorkerCPUCap < 5 || cfg.Coordinator.LocalWorkerCPUCap > 100 {
+		cfg.Coordinator.LocalWorkerCPUCap = 50
+	}
+	if cfg.Coordinator.LocalWorkerMemoryMB < 256 || cfg.Coordinator.LocalWorkerMemoryMB > 1048576 {
+		cfg.Coordinator.LocalWorkerMemoryMB = 2048
 	}
 	return cfg
 }

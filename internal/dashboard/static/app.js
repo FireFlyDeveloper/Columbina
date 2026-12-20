@@ -214,6 +214,12 @@
       document.getElementById('m-jobs-completed').textContent = status.jobs_completed ?? 0;
       document.getElementById('m-jobs-failed').textContent = `${status.jobs_failed ?? 0} failed`;
       document.getElementById('m-retention').textContent = `${status.retention_days ?? 14}d`;
+      const policyBadge = document.getElementById('routing-policy-badge');
+      if (policyBadge) {
+        const pol = status.execution_policy || 'prefer_remote';
+        const waitSec = status.remote_fallback_sec ?? 15;
+        policyBadge.textContent = `${pol} (${waitSec}s, local ${status.local_worker_enabled ? 'on' : 'off'})`;
+      }
 
       const banner = document.getElementById('outage-banner');
       const warnings = status.single_replica_warnings || [];
@@ -250,7 +256,7 @@
         ? '<span class="hint">revoked</span>'
         : `<button type="button" class="btn btn-danger btn-sm" data-revoke="${esc(w.id)}" data-name="${esc(w.name)}">Revoke</button>`;
       return `<tr>
-        <td><strong>${esc(w.name)}</strong><div class="hint mono">${esc(w.id)}</div></td>
+        <td><strong>${esc(w.name)}</strong>${cap.is_local ? ' <span class="badge badge-info">local</span>' : ''}<div class="hint mono">${esc(w.id)}</div></td>
         <td class="mono">${esc(w.os)}/${esc(w.arch)}<div class="hint">${cap.cpu_cores || 0}c, ${cap.ram_mb || 0} MB</div></td>
         <td>${statusBadge(w.status)}</td>
         <td>opt-in: <strong>${con.opted_in ? 'yes' : 'no'}</strong><div class="hint">CPU ${con.cpu_percent_cap || 0}%, RAM ${con.memory_mb_cap || 0} MB</div></td>
@@ -380,15 +386,18 @@
       errEl.textContent = 'Invalid JSON spec: ' + parseErr.message;
       return;
     }
+    const payload = {
+      name: fd.get('name'),
+      family: fd.get('family'),
+      spec: specObj
+    };
+    const pol = String(fd.get('execution_policy') || '').trim();
+    if (pol) payload.requirements = { execution_policy: pol };
     try {
       await fetchJSON('/api/v1/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: fd.get('name'),
-          family: fd.get('family'),
-          spec: specObj
-        })
+        body: JSON.stringify(payload)
       });
       await closeDialog(dlgJob);
       refresh();

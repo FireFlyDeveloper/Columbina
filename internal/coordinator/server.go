@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"columbina/internal/adapters"
@@ -44,21 +45,30 @@ type Config struct {
 	SweepInterval            time.Duration
 	HealthCheckInterval      time.Duration
 	StaleWorkerAfter         time.Duration
+	ExecutionPolicy          types.ExecutionPolicy
+	RemoteFallbackWait       time.Duration
+	RemoteFallbackSet        bool
+	LocalWorkerEnabled       bool
+	LocalWorkerCPUCap        int
+	LocalWorkerMemoryMB      int
 }
 
 // Server hosts both the mTLS worker control-plane server and the local admin/dashboard server.
 type Server struct {
-	cfg       Config
-	ca        *pki.LocalCA
-	store     *store.Store
-	mapper    *storage.PathMapper
-	registry  *adapters.Registry
-	svcMgr    *services.Manager
-	mtlsSrv   *http.Server
-	adminSrv  *http.Server
-	mtlsAddr  string
-	adminAddr string
-	stopCh    chan struct{}
+	cfg         Config
+	ca          *pki.LocalCA
+	store       *store.Store
+	mapper      *storage.PathMapper
+	registry    *adapters.Registry
+	svcMgr      *services.Manager
+	mtlsSrv     *http.Server
+	adminSrv    *http.Server
+	mtlsAddr    string
+	adminAddr   string
+	stopCh      chan struct{}
+	localMu     sync.Mutex
+	localCancel context.CancelFunc
+	localDone   chan struct{}
 }
 
 // New initializes the local CA, verifies SQLite locality, opens SQLite, and constructs the coordinator server.
@@ -83,6 +93,21 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.StaleWorkerAfter <= 0 {
 		cfg.StaleWorkerAfter = defaultStaleWorker
+	}
+	if cfg.ExecutionPolicy == "" {
+		cfg.ExecutionPolicy = types.PolicyPreferRemote
+	}
+	if !types.ValidExecutionPolicy(cfg.ExecutionPolicy) {
+		return nil, fmt.Errorf("invalid execution_policy %q (must be prefer_remote, prefer_local, or remote_only)", cfg.ExecutionPolicy)
+	}
+	if cfg.RemoteFallbackWait < 0 || (!cfg.RemoteFallbackSet && cfg.RemoteFallbackWait == 0) {
+		cfg.RemoteFallbackWait = 15 * time.Second
+	}
+	if cfg.LocalWorkerCPUCap <= 0 || cfg.LocalWorkerCPUCap > 100 {
+		cfg.LocalWorkerCPUCap = 50
+	}
+	if cfg.LocalWorkerMemoryMB <= 0 {
+		cfg.LocalWorkerMemoryMB = 2048
 	}
 
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
@@ -169,11 +194,15 @@ func (s *Server) Start() error {
 	}()
 
 	go s.backgroundLoops()
+	if err := s.startLocalWorker(); err != nil {
+		log.Printf("local fallback worker start failed: %v", err)
+	}
 	return nil
 }
 
-// Shutdown gracefully stops HTTP servers, background loops, and closes SQLite.
+// Shutdown gracefully stops the local fallback worker, HTTP servers, background loops, and closes SQLite.
 func (s *Server) Shutdown(ctx context.Context) error {
+	s.stopLocalWorker()
 	close(s.stopCh)
 	err1 := s.mtlsSrv.Shutdown(ctx)
 	err2 := s.adminSrv.Shutdown(ctx)
@@ -373,6 +402,14 @@ func (s *Server) handleWorkerHeartbeat(w http.ResponseWriter, r *http.Request, w
 	writeJSON(w, http.StatusOK, types.HeartbeatResponse{ServerTime: now, WorkerID: worker.ID, OK: true})
 }
 
+func (s *Server) routingConfig() scheduler.RoutingConfig {
+	return scheduler.RoutingConfig{
+		DefaultPolicy:      s.cfg.ExecutionPolicy,
+		DefaultFallbackSec: int(s.cfg.RemoteFallbackWait / time.Second),
+		StaleWorkerAfter:   s.cfg.StaleWorkerAfter,
+	}
+}
+
 func (s *Server) handleWorkerPoll(w http.ResponseWriter, _ *http.Request, worker *types.Worker) {
 	now := time.Now().UTC()
 	// Refresh latest persisted worker state before matching.
@@ -381,8 +418,14 @@ func (s *Server) handleWorkerPoll(w http.ResponseWriter, _ *http.Request, worker
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
 		return
 	}
+	allWorkers, err := s.store.ListWorkers()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	routingCfg := s.routingConfig()
 	lease, job, err := s.store.ClaimNextLease(fresh.ID, func(candidate *types.Job) bool {
-		ok, _ := scheduler.Match(fresh, candidate, now, s.cfg.StaleWorkerAfter)
+		ok, _ := scheduler.AllowDispatch(fresh, candidate, allWorkers, routingCfg, now)
 		return ok
 	}, now)
 	if errors.Is(err, store.ErrWorkerRevoked) {
@@ -595,11 +638,14 @@ func (s *Server) handleAdminStatus(w http.ResponseWriter, _ *http.Request) {
 	jobs, _ := s.store.ListJobs(1000)
 	views, _ := s.svcMgr.ListViews()
 	st := types.ClusterStatus{
-		Project:       "Columbina",
-		ServerTime:    time.Now().UTC(),
-		CAFingerprint: s.ca.Fingerprint,
-		WorkersTotal:  len(workers),
-		RetentionDays: s.cfg.RetentionDays,
+		Project:            "Columbina",
+		ServerTime:         time.Now().UTC(),
+		CAFingerprint:      s.ca.Fingerprint,
+		WorkersTotal:       len(workers),
+		RetentionDays:      s.cfg.RetentionDays,
+		ExecutionPolicy:    s.cfg.ExecutionPolicy,
+		RemoteFallbackSec:  int(s.cfg.RemoteFallbackWait / time.Second),
+		LocalWorkerEnabled: s.cfg.LocalWorkerEnabled && s.cfg.ExecutionPolicy != types.PolicyRemoteOnly,
 	}
 	for _, wr := range workers {
 		switch wr.Status {
@@ -709,7 +755,22 @@ func (s *Server) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Requirements != nil {
+		if req.Requirements.ExecutionPolicy != "" && !types.ValidExecutionPolicy(req.Requirements.ExecutionPolicy) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid execution_policy (must be prefer_remote, prefer_local, or remote_only)"})
+			return
+		}
+		if req.Requirements.RemoteFallbackSec < 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "remote_fallback_sec must be >= 0"})
+			return
+		}
 		defReq = mergeRequirements(defReq, *req.Requirements)
+	}
+	if defReq.ExecutionPolicy == "" {
+		defReq.ExecutionPolicy = s.cfg.ExecutionPolicy
+	}
+	if !types.ValidExecutionPolicy(defReq.ExecutionPolicy) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid execution_policy"})
+		return
 	}
 	rp := ad.RetryPolicy()
 	if req.RetryPolicy != nil {
@@ -887,6 +948,12 @@ func mergeRequirements(base, override types.JobRequirements) types.JobRequiremen
 	}
 	if override.SandboxProfile != "" {
 		base.SandboxProfile = override.SandboxProfile
+	}
+	if override.ExecutionPolicy != "" {
+		base.ExecutionPolicy = override.ExecutionPolicy
+	}
+	if override.RemoteFallbackSec > 0 {
+		base.RemoteFallbackSec = override.RemoteFallbackSec
 	}
 	return base
 }

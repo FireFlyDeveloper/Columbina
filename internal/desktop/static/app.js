@@ -325,7 +325,12 @@
     document.getElementById('home-coord-badge').className = 'status-tag ' + (cRun ? 'status-ok' : '');
     document.getElementById('home-coord-url').textContent = cRun ? (c.mtls_url || c.mtls_addr) : '-';
     document.getElementById('home-coord-fp').textContent = cRun ? (c.ca_fingerprint || '').slice(0, 29) + '...' : '-';
-    document.getElementById('home-coord-auto').checked = !!(c.config && c.config.auto_start);
+    const ccCfg = c.config || {};
+    const cfgPol = ccCfg.execution_policy || 'prefer_remote';
+    const cfgWait = ccCfg.remote_fallback_sec ?? 15;
+    const cfgLocal = ccCfg.local_worker_enabled !== false && cfgPol !== 'remote_only';
+    document.getElementById('home-coord-policy').textContent = `${cfgPol} (${cfgWait}s, local ${cfgLocal ? 'on' : 'off'})`;
+    document.getElementById('home-coord-auto').checked = !!ccCfg.auto_start;
     document.getElementById('btn-coord-start').hidden = cRun;
     document.getElementById('btn-coord-stop').hidden = !cRun;
     document.getElementById('btn-home-pair-token').hidden = !cRun;
@@ -401,6 +406,11 @@
       fc.mtls_listen.value = cc.mtls_listen || '0.0.0.0:8443';
       fc.admin_listen.value = cc.admin_listen || '127.0.0.1:8080';
       fc.retention_days.value = cc.retention_days || 14;
+      fc.execution_policy.value = cc.execution_policy || 'prefer_remote';
+      fc.remote_fallback_sec.value = cc.remote_fallback_sec ?? 15;
+      fc.local_worker_enabled.checked = cc.local_worker_enabled !== false;
+      fc.local_worker_cpu_cap.value = cc.local_worker_cpu_cap || 50;
+      fc.local_worker_memory_mb.value = cc.local_worker_memory_mb || 2048;
       fc.shared_mounts.value = mapToLines(cc.shared_mounts);
 
       const wc = w.config || {};
@@ -442,6 +452,9 @@
     document.getElementById('home-m-idle').textContent = status.workers_idle ?? 0;
     document.getElementById('home-m-jobs').textContent = (status.jobs_queued ?? 0) + (status.jobs_running ?? 0);
     document.getElementById('home-m-retention').textContent = `${status.retention_days ?? 14}d`;
+    if (status.execution_policy) {
+      document.getElementById('home-coord-policy').textContent = `${status.execution_policy} (${status.remote_fallback_sec ?? 15}s, local ${status.local_worker_enabled ? 'on' : 'off'})`;
+    }
 
     const banner = document.getElementById('outage-banner');
     const warns = status.single_replica_warnings || [];
@@ -451,7 +464,7 @@
     const wtb = document.getElementById('workers-tbody');
     const wList = workers.workers || [];
     wtb.innerHTML = wList.length ? wList.map((w) => `<tr>
-      <td><strong>${esc(w.name)}</strong><div class="hint mono">${esc(w.id)}</div></td>
+      <td><strong>${esc(w.name)}</strong>${w.capabilities && w.capabilities.is_local ? ' <span class="status-tag status-info">local</span>' : ''}<div class="hint mono">${esc(w.id)}</div></td>
       <td class="mono">${esc(w.os)}/${esc(w.arch)}</td>
       <td>${statusBadge(w.status)}</td>
       <td>opt-in: <strong>${w.consent && w.consent.opted_in ? 'yes' : 'no'}</strong><div class="hint">GPU: ${esc((w.consent && w.consent.gpu_policy) || 'idle_only')}</div></td>
@@ -680,6 +693,11 @@
           mtls_listen: fd.get('mtls_listen'),
           admin_listen: fd.get('admin_listen'),
           retention_days: Number(fd.get('retention_days')),
+          execution_policy: fd.get('execution_policy'),
+          remote_fallback_sec: Number(fd.get('remote_fallback_sec')),
+          local_worker_enabled: !!fd.get('local_worker_enabled'),
+          local_worker_cpu_cap: Number(fd.get('local_worker_cpu_cap')),
+          local_worker_memory_mb: Number(fd.get('local_worker_memory_mb')),
           shared_mounts: linesToMap(fd.get('shared_mounts'), false)
         })
       });
@@ -743,11 +761,14 @@
     let specObj;
     try { specObj = JSON.parse(String(fd.get('spec') || '{}')); }
     catch (pErr) { errEl.hidden = false; errEl.textContent = 'Invalid JSON: ' + pErr.message; return; }
+    const payload = { name: fd.get('name'), family: fd.get('family'), spec: specObj };
+    const pol = String(fd.get('execution_policy') || '').trim();
+    if (pol) payload.requirements = { execution_policy: pol };
     try {
       await api('/api/app/coord/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: fd.get('name'), family: fd.get('family'), spec: specObj })
+        body: JSON.stringify(payload)
       });
       await closeDialog(dlgJob);
       showToast('Job queued.');

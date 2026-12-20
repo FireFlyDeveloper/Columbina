@@ -39,6 +39,7 @@ type Config struct {
 	IPCAddr               string              `json:"ipc_addr"`
 	AssumeIdle            bool                `json:"assume_idle"`
 	RequireTrayTelemetry  bool                `json:"require_tray_telemetry"`
+	LocalToCoordinator    bool                `json:"local_to_coordinator,omitempty"`
 	RestrictedWindowsUser string              `json:"restricted_windows_user,omitempty"`
 	StorageMounts         map[string]string   `json:"storage_mounts"`
 	ServicePorts          map[string]int      `json:"service_ports"`

@@ -530,6 +530,7 @@ func (a *Agent) sendHeartbeat(ctx context.Context) error {
 	a.cfgMu.RUnlock()
 	snap := a.detector.Snapshot(ctx)
 	caps := ProbeCapabilities(a.dataDir, a.mapper, a.modelCache)
+	caps.IsLocal = cfg.LocalToCoordinator
 	a.activeMu.Lock()
 	activeJob := a.activeJobID
 	revoked := a.revoked
@@ -609,6 +610,7 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 	a.cfgMu.RUnlock()
 	snap := a.detector.Snapshot(ctx)
 	caps := ProbeCapabilities(a.dataDir, a.mapper, a.modelCache)
+	caps.IsLocal = cfg.LocalToCoordinator
 	localWorker := &types.Worker{
 		ID:           cfg.WorkerID,
 		Status:       types.WorkerIdle,

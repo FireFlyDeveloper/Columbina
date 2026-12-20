@@ -117,3 +117,129 @@ func TestMatchFailClosed(t *testing.T) {
 		t.Fatal("expected strict sandbox rejection")
 	}
 }
+
+func TestAllowDispatchPolicies(t *testing.T) {
+	now := time.Now().UTC()
+	local := baseWorker(now)
+	local.ID = "wrk_local"
+	local.Capabilities.IsLocal = true
+
+	remoteIdle := baseWorker(now)
+	remoteIdle.ID = "wrk_remote_idle"
+
+	remotePaused := baseWorker(now)
+	remotePaused.ID = "wrk_remote_paused"
+	remotePaused.Status = types.WorkerPaused
+	remotePaused.Consent.Paused = true
+
+	remoteStale := baseWorker(now)
+	remoteStale.ID = "wrk_remote_stale"
+	old := now.Add(-60 * time.Second)
+	remoteStale.LastSeenAt = &old
+
+	remoteIncompatible := baseWorker(now)
+	remoteIncompatible.ID = "wrk_remote_win"
+	remoteIncompatible.Capabilities.OS = "windows"
+
+	cfg := RoutingConfig{
+		DefaultPolicy:      types.PolicyPreferRemote,
+		DefaultFallbackSec: 15,
+		StaleWorkerAfter:   20 * time.Second,
+	}
+
+	freshJob := &types.Job{
+		CreatedAt: now,
+		UpdatedAt: now,
+		Requirements: types.JobRequirements{
+			OS: "linux",
+		},
+	}
+
+	// 1. prefer_remote with no remote workers -> immediate local dispatch.
+	if ok, reasons := AllowDispatch(local, freshJob, []types.Worker{*local}, cfg, now); !ok {
+		t.Fatalf("expected immediate local fallback with no remotes, got %v", reasons)
+	}
+
+	// 2. prefer_remote with only stale or incompatible remote -> immediate local dispatch.
+	if ok, reasons := AllowDispatch(local, freshJob, []types.Worker{*local, *remoteStale, *remoteIncompatible}, cfg, now); !ok {
+		t.Fatalf("expected immediate local fallback when remotes are stale/incompatible, got %v", reasons)
+	}
+
+	// 3. prefer_remote with idle eligible remote -> remote allowed immediately, local held.
+	allWithIdle := []types.Worker{*local, *remoteIdle}
+	if ok, reasons := AllowDispatch(remoteIdle, freshJob, allWithIdle, cfg, now); !ok {
+		t.Fatalf("expected idle remote allowed, got %v", reasons)
+	}
+	if ok, _ := AllowDispatch(local, freshJob, allWithIdle, cfg, now); ok {
+		t.Fatal("expected local held when idle eligible remote is online")
+	}
+
+	// After fallback wait elapses, local may claim even if remote hasn't polled yet.
+	agedJob := *freshJob
+	agedJob.CreatedAt = now.Add(-20 * time.Second)
+	agedJob.UpdatedAt = agedJob.CreatedAt
+	if ok, reasons := AllowDispatch(local, &agedJob, allWithIdle, cfg, now); !ok {
+		t.Fatalf("expected local allowed after fallback window, got %v", reasons)
+	}
+
+	// 4. prefer_remote with paused capable remote -> local held before fallback, allowed after.
+	allWithPaused := []types.Worker{*local, *remotePaused}
+	if ok, _ := AllowDispatch(local, freshJob, allWithPaused, cfg, now); ok {
+		t.Fatal("expected local held before fallback window when capable paused remote is online")
+	}
+	if ok, reasons := AllowDispatch(local, &agedJob, allWithPaused, cfg, now); !ok {
+		t.Fatalf("expected local allowed after fallback window with paused remote, got %v", reasons)
+	}
+
+	// Per-job RemoteFallbackSec overrides DefaultFallbackSec.
+	shortJob := *freshJob
+	shortJob.Requirements.RemoteFallbackSec = 5
+	shortJob.CreatedAt = now.Add(-6 * time.Second)
+	shortJob.UpdatedAt = shortJob.CreatedAt
+	if ok, reasons := AllowDispatch(local, &shortJob, allWithPaused, cfg, now); !ok {
+		t.Fatalf("expected per-job short fallback to allow local, got %v", reasons)
+	}
+
+	// DefaultFallbackSec == 0 skips wait for paused remote, still holds minPreferenceHold for idle remote.
+	zeroCfg := cfg
+	zeroCfg.DefaultFallbackSec = 0
+	if ok, reasons := AllowDispatch(local, freshJob, allWithPaused, zeroCfg, now); !ok {
+		t.Fatalf("expected 0s fallback to allow local immediately when remote is paused, got %v", reasons)
+	}
+	if ok, _ := AllowDispatch(local, freshJob, allWithIdle, zeroCfg, now); ok {
+		t.Fatal("expected minPreferenceHold to hold local briefly when idle remote is online")
+	}
+
+	// 5. remote_only -> never allow local even after long wait.
+	roJob := agedJob
+	roJob.Requirements.ExecutionPolicy = types.PolicyRemoteOnly
+	if ok, _ := AllowDispatch(local, &roJob, []types.Worker{*local}, cfg, now); ok {
+		t.Fatal("expected remote_only to reject local worker")
+	}
+	if ok, reasons := AllowDispatch(remoteIdle, &roJob, allWithIdle, cfg, now); !ok {
+		t.Fatalf("expected remote_only to allow remote worker, got %v", reasons)
+	}
+
+	// 6. prefer_local -> local allowed immediately; remote held briefly when idle local is online.
+	plJob := *freshJob
+	plJob.Requirements.ExecutionPolicy = types.PolicyPreferLocal
+	if ok, reasons := AllowDispatch(local, &plJob, allWithIdle, cfg, now); !ok {
+		t.Fatalf("expected prefer_local to allow local immediately, got %v", reasons)
+	}
+	if ok, _ := AllowDispatch(remoteIdle, &plJob, allWithIdle, cfg, now); ok {
+		t.Fatal("expected prefer_local to hold remote briefly when idle local is online")
+	}
+	plAged := plJob
+	plAged.CreatedAt = now.Add(-5 * time.Second)
+	plAged.UpdatedAt = plAged.CreatedAt
+	if ok, reasons := AllowDispatch(remoteIdle, &plAged, allWithIdle, cfg, now); !ok {
+		t.Fatalf("expected prefer_local to allow remote after brief hold, got %v", reasons)
+	}
+
+	// 7. Invalid policy rejected fail-closed.
+	badJob := *freshJob
+	badJob.Requirements.ExecutionPolicy = "unknown_mode"
+	if ok, _ := AllowDispatch(remoteIdle, &badJob, allWithIdle, cfg, now); ok {
+		t.Fatal("expected invalid execution policy rejection")
+	}
+}

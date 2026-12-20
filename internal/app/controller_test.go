@@ -62,10 +62,15 @@ func TestDesktopAppLifecycle(t *testing.T) {
 
 	// 2. Configure ephemeral coordinator ports and start coordinator.
 	putJSON(t, base+"/api/app/coordinator/config", map[string]any{
-		"auto_start":     false,
-		"mtls_listen":    "127.0.0.1:0",
-		"admin_listen":   "127.0.0.1:0",
-		"retention_days": 14,
+		"auto_start":             false,
+		"mtls_listen":            "127.0.0.1:0",
+		"admin_listen":           "127.0.0.1:0",
+		"retention_days":         14,
+		"execution_policy":       "prefer_remote",
+		"remote_fallback_sec":    12,
+		"local_worker_enabled":   true,
+		"local_worker_cpu_cap":   40,
+		"local_worker_memory_mb": 1536,
 	})
 	postJSON(t, base+"/api/app/coordinator/start", nil)
 
@@ -73,6 +78,20 @@ func TestDesktopAppLifecycle(t *testing.T) {
 	coordMap := state["coordinator"].(map[string]any)
 	if !coordMap["running"].(bool) {
 		t.Fatalf("expected coordinator running, state=%+v", coordMap)
+	}
+	coordCfg := coordMap["config"].(map[string]any)
+	if coordCfg["execution_policy"] != "prefer_remote" ||
+		int(coordCfg["remote_fallback_sec"].(float64)) != 12 ||
+		!coordCfg["local_worker_enabled"].(bool) ||
+		int(coordCfg["local_worker_cpu_cap"].(float64)) != 40 ||
+		int(coordCfg["local_worker_memory_mb"].(float64)) != 1536 {
+		t.Fatalf("unexpected persisted coordinator routing config: %+v", coordCfg)
+	}
+	statusMap := getJSON(t, base+"/api/app/coord/status")
+	if statusMap["execution_policy"] != "prefer_remote" ||
+		int(statusMap["remote_fallback_sec"].(float64)) != 12 ||
+		!statusMap["local_worker_enabled"].(bool) {
+		t.Fatalf("unexpected coordinator status routing fields: %+v", statusMap)
 	}
 	mtlsURL := "https://" + coordMap["mtls_addr"].(string)
 	caFP := coordMap["ca_fingerprint"].(string)

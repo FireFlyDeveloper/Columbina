@@ -297,11 +297,17 @@ func (c *Controller) StartCoordinator() error {
 	c.mu.Unlock()
 
 	srv, err := coordinator.New(coordinator.Config{
-		DataDir:       c.coordDir(),
-		MTLSListen:    cfg.MTLSListen,
-		AdminListen:   cfg.AdminListen,
-		SharedMounts:  cfg.SharedMounts,
-		RetentionDays: cfg.RetentionDays,
+		DataDir:             c.coordDir(),
+		MTLSListen:          cfg.MTLSListen,
+		AdminListen:         cfg.AdminListen,
+		SharedMounts:        cfg.SharedMounts,
+		RetentionDays:       cfg.RetentionDays,
+		ExecutionPolicy:     cfg.ExecutionPolicy,
+		RemoteFallbackWait:  time.Duration(cfg.RemoteFallbackSec) * time.Second,
+		RemoteFallbackSet:   true,
+		LocalWorkerEnabled:  cfg.LocalWorkerEnabled,
+		LocalWorkerCPUCap:   cfg.LocalWorkerCPUCap,
+		LocalWorkerMemoryMB: cfg.LocalWorkerMemoryMB,
 	})
 	if err != nil {
 		return err
@@ -491,7 +497,9 @@ func (c *Controller) handleCoordStop(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (c *Controller) handleCoordConfig(w http.ResponseWriter, r *http.Request) {
-	var body CoordinatorAppConfig
+	c.mu.Lock()
+	body := c.appCfg.Coordinator
+	c.mu.Unlock()
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
@@ -504,6 +512,25 @@ func (c *Controller) handleCoordConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.RetentionDays < 14 || body.RetentionDays > 30 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "retention_days must be between 14 and 30"})
+		return
+	}
+	if body.ExecutionPolicy == "" {
+		body.ExecutionPolicy = types.PolicyPreferRemote
+	}
+	if !types.ValidExecutionPolicy(body.ExecutionPolicy) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "execution_policy must be prefer_remote, prefer_local, or remote_only"})
+		return
+	}
+	if body.RemoteFallbackSec < 0 || body.RemoteFallbackSec > 300 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "remote_fallback_sec must be between 0 and 300"})
+		return
+	}
+	if body.LocalWorkerCPUCap < 5 || body.LocalWorkerCPUCap > 100 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "local_worker_cpu_cap must be between 5 and 100"})
+		return
+	}
+	if body.LocalWorkerMemoryMB < 256 || body.LocalWorkerMemoryMB > 1048576 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "local_worker_memory_mb must be between 256 and 1048576"})
 		return
 	}
 	if body.SharedMounts == nil {

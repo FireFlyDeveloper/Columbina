@@ -97,7 +97,10 @@
         <div id="outage-banner" class="alert alert-warning" role="alert" hidden></div>
 
         <section id="overview" class="section" tabindex="-1" aria-labelledby="overview-heading">
-          <h2 id="overview-heading" class="section-title">Cluster overview</h2>
+          <div class="section-header">
+            <h2 id="overview-heading" class="section-title">Cluster overview</h2>
+            <span id="routing-policy-badge" class="badge">prefer_remote</span>
+          </div>
           <div class="metrics-grid" id="metrics-strip" data-loading="true">
             <article class="metric-card">
               <span class="metric-label">Paired workers</span>
@@ -276,6 +279,15 @@
           <option value="media">Media (shared storage)</option>
           <option value="data_batch">Data / Batch (shared storage)</option>
           <option value="large_files">Large Files (strict locality)</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>Routing policy override (optional)</span>
+        <select name="execution_policy" id="job-policy">
+          <option value="">Cluster default</option>
+          <option value="prefer_remote">prefer_remote (offload first, local fallback)</option>
+          <option value="prefer_local">prefer_local (local first, overflow remote)</option>
+          <option value="remote_only">remote_only (never run on coordinator)</option>
         </select>
       </label>
       <label class="field">

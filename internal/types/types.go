@@ -26,6 +26,26 @@ func ValidFamily(f WorkloadFamily) bool {
 	}
 }
 
+// ExecutionPolicy controls whether jobs prefer remote workers, prefer the local fallback worker,
+// or strictly require a remote worker.
+type ExecutionPolicy string
+
+const (
+	PolicyPreferRemote ExecutionPolicy = "prefer_remote"
+	PolicyPreferLocal  ExecutionPolicy = "prefer_local"
+	PolicyRemoteOnly   ExecutionPolicy = "remote_only"
+)
+
+// ValidExecutionPolicy reports whether p is a supported routing policy.
+func ValidExecutionPolicy(p ExecutionPolicy) bool {
+	switch p {
+	case PolicyPreferRemote, PolicyPreferLocal, PolicyRemoteOnly:
+		return true
+	default:
+		return false
+	}
+}
+
 // JobStatus represents a job's deterministic lifecycle state.
 type JobStatus string
 
@@ -133,6 +153,7 @@ type CapabilityRecord struct {
 	CachedModels    []string  `json:"cached_models"`
 	StorageMounts   []string  `json:"storage_mounts"`
 	SandboxBackends []string  `json:"sandbox_backends"`
+	IsLocal         bool      `json:"is_local,omitempty"`
 }
 
 // IdleSnapshot reports the worker host's interactive idle state.
@@ -157,8 +178,10 @@ type JobRequirements struct {
 	RequiredRuntimes []string `json:"required_runtimes,omitempty"`
 	RequiredCodecs   []string `json:"required_codecs,omitempty"`
 	RequiredMounts   []string `json:"required_mounts,omitempty"`
-	RequiredModels   []string `json:"required_models,omitempty"`
-	SandboxProfile   string   `json:"sandbox_profile,omitempty"`
+	RequiredModels    []string        `json:"required_models,omitempty"`
+	SandboxProfile    string          `json:"sandbox_profile,omitempty"`
+	ExecutionPolicy   ExecutionPolicy `json:"execution_policy,omitempty"`
+	RemoteFallbackSec int             `json:"remote_fallback_sec,omitempty"`
 }
 
 // RetryPolicy controls lease duration, checkpointing, and retry safety.
@@ -413,8 +436,11 @@ type ClusterStatus struct {
 	JobsRunning           int           `json:"jobs_running"`
 	JobsCompleted         int           `json:"jobs_completed"`
 	JobsFailed            int           `json:"jobs_failed"`
-	RetentionDays         int           `json:"retention_days"`
-	SingleReplicaWarnings []ServiceView `json:"single_replica_warnings,omitempty"`
+	RetentionDays         int             `json:"retention_days"`
+	ExecutionPolicy       ExecutionPolicy `json:"execution_policy"`
+	RemoteFallbackSec     int             `json:"remote_fallback_sec"`
+	LocalWorkerEnabled    bool            `json:"local_worker_enabled"`
+	SingleReplicaWarnings []ServiceView   `json:"single_replica_warnings,omitempty"`
 }
 
 // SubmitJobRequest defines the admin API payload for enqueueing a job.

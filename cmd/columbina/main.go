@@ -118,7 +118,7 @@ Operator CLI Commands:
   pair-token [--admin URL] [--label NAME] [--ttl MIN]
   workers [--admin URL]
   revoke [--admin URL] --id WORKER_ID [--reason TEXT]
-  submit [--admin URL] --family FAMILY --name NAME --spec JSON_OR_@FILE
+  submit [--admin URL] --family FAMILY --name NAME --spec JSON_OR_@FILE [--execution-policy MODE]
   jobs [--admin URL]
   job [--admin URL] --id JOB_ID
   cancel [--admin URL] --id JOB_ID
@@ -171,6 +171,7 @@ func cmdSubmit(args []string) {
 	family := fs.String("family", "ci_dev", "workload family")
 	name := fs.String("name", "", "job name")
 	specStr := fs.String("spec", "{}", "JSON spec or @path/to/spec.json")
+	policyStr := fs.String("execution-policy", "", "optional routing policy: prefer_remote, prefer_local, or remote_only")
 	_ = fs.Parse(args)
 	raw := *specStr
 	if strings.HasPrefix(raw, "@") {
@@ -180,11 +181,19 @@ func cmdSubmit(args []string) {
 		}
 		raw = string(b)
 	}
-	body, _ := json.Marshal(types.SubmitJobRequest{
+	req := types.SubmitJobRequest{
 		Family: types.WorkloadFamily(*family),
 		Name:   *name,
 		Spec:   json.RawMessage(raw),
-	})
+	}
+	if strings.TrimSpace(*policyStr) != "" {
+		p := types.ExecutionPolicy(strings.TrimSpace(*policyStr))
+		if !types.ValidExecutionPolicy(p) {
+			log.Fatalf("invalid execution-policy %q (must be prefer_remote, prefer_local, or remote_only)", *policyStr)
+		}
+		req.Requirements = &types.JobRequirements{ExecutionPolicy: p}
+	}
+	body, _ := json.Marshal(req)
 	doHTTP(http.MethodPost, strings.TrimRight(*admin, "/")+"/api/v1/jobs", body)
 }
 

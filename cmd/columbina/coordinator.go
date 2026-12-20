@@ -14,6 +14,7 @@ import (
 
 	"columbina/internal/coordinator"
 	"columbina/internal/store"
+	"columbina/internal/types"
 )
 
 // kvFlags parses repeatable name=value CLI flags.
@@ -62,6 +63,11 @@ func cmdCoordinator(args []string) {
 	adminListen := fs.String("admin-listen", "127.0.0.1:8080", "local admin API & dashboard listen address")
 	retentionDays := fs.Int("retention-days", 14, "task log retention days (14-30; job metadata kept indefinitely)")
 	allowNetSQLite := fs.Bool("allow-network-sqlite-unsafe", false, "override refusal to open SQLite on network filesystems")
+	execPolicy := fs.String("execution-policy", string(types.PolicyPreferRemote), "routing policy: prefer_remote, prefer_local, or remote_only")
+	fallbackSec := fs.Int("remote-fallback-sec", 15, "seconds to wait for online capable remote workers before local fallback (0-300)")
+	localWorker := fs.Bool("local-worker", false, "enable embedded loopback-paired local fallback worker")
+	localCPU := fs.Int("local-worker-cpu", 50, "CPU percent cap for embedded local fallback worker (5-100)")
+	localMem := fs.Int("local-worker-mem", 2048, "memory MB cap for embedded local fallback worker (256-1048576)")
 	shares := kvFlags{}
 	fs.Var(shares, "share", "logical shared storage mount mapping name=path (repeatable)")
 	var extraSANs strSlice
@@ -70,6 +76,19 @@ func cmdCoordinator(args []string) {
 
 	if *retentionDays < 14 || *retentionDays > 30 {
 		log.Fatalf("retention-days must be between 14 and 30 (got %d)", *retentionDays)
+	}
+	policy := types.ExecutionPolicy(strings.TrimSpace(*execPolicy))
+	if !types.ValidExecutionPolicy(policy) {
+		log.Fatalf("execution-policy must be prefer_remote, prefer_local, or remote_only (got %q)", *execPolicy)
+	}
+	if *fallbackSec < 0 || *fallbackSec > 300 {
+		log.Fatalf("remote-fallback-sec must be between 0 and 300 (got %d)", *fallbackSec)
+	}
+	if *localCPU < 5 || *localCPU > 100 {
+		log.Fatalf("local-worker-cpu must be between 5 and 100 (got %d)", *localCPU)
+	}
+	if *localMem < 256 || *localMem > 1048576 {
+		log.Fatalf("local-worker-mem must be between 256 and 1048576 (got %d)", *localMem)
 	}
 
 	srv, err := coordinator.New(coordinator.Config{
@@ -80,6 +99,12 @@ func cmdCoordinator(args []string) {
 		SharedMounts:             shares,
 		RetentionDays:            *retentionDays,
 		AllowNetworkSQLiteUnsafe: *allowNetSQLite,
+		ExecutionPolicy:          policy,
+		RemoteFallbackWait:       time.Duration(*fallbackSec) * time.Second,
+		RemoteFallbackSet:        true,
+		LocalWorkerEnabled:       *localWorker,
+		LocalWorkerCPUCap:        *localCPU,
+		LocalWorkerMemoryMB:      *localMem,
 	})
 	if err != nil {
 		log.Fatalf("coordinator init failed: %v", err)
@@ -92,6 +117,7 @@ func cmdCoordinator(args []string) {
 	log.Printf("  mTLS worker plane : https://%s", srv.MTLSAddr())
 	log.Printf("  Dashboard & admin : http://%s", srv.AdminAddr())
 	log.Printf("  Local CA SHA-256  : %s", srv.CAFingerprint())
+	log.Printf("  Routing policy    : %s (fallback %ds, local worker %t)", policy, *fallbackSec, *localWorker && policy != types.PolicyRemoteOnly)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
