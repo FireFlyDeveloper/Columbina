@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"columbina/internal/icons"
 	"columbina/internal/idle"
 	"columbina/internal/localipc"
 	"columbina/internal/types"
@@ -25,26 +26,28 @@ type Options struct {
 }
 
 var (
-	shell32                = syscall.NewLazyDLL("shell32.dll")
-	user32                 = syscall.NewLazyDLL("user32.dll")
-	kernel32               = syscall.NewLazyDLL("kernel32.dll")
-	procShellNotifyIconW   = shell32.NewProc("Shell_NotifyIconW")
-	procCreateWindowExW    = user32.NewProc("CreateWindowExW")
-	procDefWindowProcW     = user32.NewProc("DefWindowProcW")
-	procRegisterClassExW   = user32.NewProc("RegisterClassExW")
-	procGetMessageW        = user32.NewProc("GetMessageW")
-	procTranslateMessage   = user32.NewProc("TranslateMessage")
-	procDispatchMessageW   = user32.NewProc("DispatchMessageW")
-	procPostQuitMessage    = user32.NewProc("PostQuitMessage")
-	procPostMessageW       = user32.NewProc("PostMessageW")
-	procCreatePopupMenu    = user32.NewProc("CreatePopupMenu")
-	procAppendMenuW        = user32.NewProc("AppendMenuW")
-	procTrackPopupMenu     = user32.NewProc("TrackPopupMenu")
-	procDestroyMenu        = user32.NewProc("DestroyMenu")
-	procGetCursorPos       = user32.NewProc("GetCursorPos")
-	procSetForegroundWin   = user32.NewProc("SetForegroundWindow")
-	procLoadIconW          = user32.NewProc("LoadIconW")
-	procGetModuleHandleW   = kernel32.NewProc("GetModuleHandleW")
+	shell32                      = syscall.NewLazyDLL("shell32.dll")
+	user32                       = syscall.NewLazyDLL("user32.dll")
+	kernel32                     = syscall.NewLazyDLL("kernel32.dll")
+	procShellNotifyIconW         = shell32.NewProc("Shell_NotifyIconW")
+	procCreateWindowExW          = user32.NewProc("CreateWindowExW")
+	procDefWindowProcW           = user32.NewProc("DefWindowProcW")
+	procRegisterClassExW         = user32.NewProc("RegisterClassExW")
+	procGetMessageW              = user32.NewProc("GetMessageW")
+	procTranslateMessage         = user32.NewProc("TranslateMessage")
+	procDispatchMessageW         = user32.NewProc("DispatchMessageW")
+	procPostQuitMessage          = user32.NewProc("PostQuitMessage")
+	procPostMessageW             = user32.NewProc("PostMessageW")
+	procCreatePopupMenu          = user32.NewProc("CreatePopupMenu")
+	procAppendMenuW              = user32.NewProc("AppendMenuW")
+	procTrackPopupMenu           = user32.NewProc("TrackPopupMenu")
+	procDestroyMenu              = user32.NewProc("DestroyMenu")
+	procGetCursorPos             = user32.NewProc("GetCursorPos")
+	procSetForegroundWin         = user32.NewProc("SetForegroundWindow")
+	procLoadIconW                = user32.NewProc("LoadIconW")
+	procCreateIconFromResourceEx = user32.NewProc("CreateIconFromResourceEx")
+	procDestroyIcon              = user32.NewProc("DestroyIcon")
+	procGetModuleHandleW         = kernel32.NewProc("GetModuleHandleW")
 )
 
 const (
@@ -57,6 +60,7 @@ const (
 	idiApplication  = 32512
 	wmApp           = 0x8000
 	wmTrayIcon      = wmApp + 1
+	wmUpdateState   = wmApp + 2
 	wmDestroy       = 0x0002
 	wmClose         = 0x0010
 	wmLButtonUp     = 0x0202
@@ -110,8 +114,24 @@ type notifyIconDataW struct {
 	SzTip            [128]uint16
 }
 
+func loadIconFromPNG(pngBytes []byte) windows.Handle {
+	if len(pngBytes) == 0 {
+		return 0
+	}
+	h, _, _ := procCreateIconFromResourceEx.Call(
+		uintptr(unsafe.Pointer(&pngBytes[0])),
+		uintptr(len(pngBytes)),
+		1,          // TRUE = icon (not cursor)
+		0x00030000, // required version
+		32,
+		32,
+		0,
+	)
+	return windows.Handle(h)
+}
+
 // Run runs the Windows user-session tray helper (reporting GetLastInputInfo idle time to Session 0
-// worker over local named pipe) or executes a one-shot control action.
+// worker over local named pipe) with custom Columbina active/paused tray icons.
 func Run(ctx context.Context, opts Options) error {
 	addr := opts.IPCAddr
 	if addr == "" {
@@ -127,19 +147,51 @@ func Run(ctx context.Context, opts Options) error {
 		return nil
 	}
 
-	// Background idle reporter using Win32 GetLastInputInfo inside the interactive desktop session.
-	go reportIdleLoop(ctx, addr)
-
-	// Run Win32 message loop for system tray icon & Open / Pause Now / Resume / Revoke / Quit menu.
 	className, _ := windows.UTF16PtrFromString("ColumbinaTrayWindow")
 	hInst, _, _ := procGetModuleHandleW.Call(0)
-	hIcon, _, _ := procLoadIconW.Call(0, idiApplication)
+
+	iconActive := loadIconFromPNG(icons.TrayActivePNG)
+	iconPaused := loadIconFromPNG(icons.TrayPausedPNG)
+	fallbackIcon, _, _ := procLoadIconW.Call(0, idiApplication)
+	if iconActive == 0 {
+		iconActive = windows.Handle(fallbackIcon)
+	}
+	if iconPaused == 0 {
+		iconPaused = iconActive
+	}
+	defer func() {
+		if iconActive != 0 && uintptr(iconActive) != fallbackIcon {
+			_, _, _ = procDestroyIcon.Call(uintptr(iconActive))
+		}
+		if iconPaused != 0 && iconPaused != iconActive && uintptr(iconPaused) != fallbackIcon {
+			_, _, _ = procDestroyIcon.Call(uintptr(iconPaused))
+		}
+	}()
 
 	var hwnd windows.Handle
 	var nid notifyIconDataW
 
+	applyTrayState := func(paused bool, tip string) {
+		if paused {
+			nid.HIcon = iconPaused
+		} else {
+			nid.HIcon = iconActive
+		}
+		nid.UFlags = nifMessage | nifIcon | nifTip
+		setTip(&nid, tip)
+		_, _, _ = procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+	}
+
 	wndProc := syscall.NewCallback(func(h windows.Handle, m uint32, wParam, lParam uintptr) uintptr {
 		switch m {
+		case wmUpdateState:
+			paused := wParam == 1
+			if paused {
+				applyTrayState(true, "Columbina — Paused")
+			} else {
+				applyTrayState(false, "Columbina — Running")
+			}
+			return 0
 		case wmTrayIcon:
 			if (lParam == wmLButtonUp || lParam == wmLButtonDblClk) && opts.OnOpenGUI != nil {
 				go opts.OnOpenGUI()
@@ -173,8 +225,10 @@ func Run(ctx context.Context, opts Options) error {
 						go opts.OnOpenGUI()
 					}
 				case cmdPause:
+					applyTrayState(true, "Columbina — Paused")
 					_, _ = localipc.Send(context.Background(), addr, types.LocalIPCRequest{Action: "pause", Reason: "tray_pause_now"})
 				case cmdResume:
+					applyTrayState(false, "Columbina — Running")
 					_, _ = localipc.Send(context.Background(), addr, types.LocalIPCRequest{Action: "resume"})
 				case cmdRevoke:
 					_, _ = localipc.Send(context.Background(), addr, types.LocalIPCRequest{Action: "revoke", Reason: "tray_revoke"})
@@ -186,11 +240,7 @@ func Run(ctx context.Context, opts Options) error {
 				}
 			}
 			return 0
-		case wmClose:
-			_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
-			_, _, _ = procPostQuitMessage.Call(0)
-			return 0
-		case wmDestroy:
+		case wmClose, wmDestroy:
 			_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
 			_, _, _ = procPostQuitMessage.Call(0)
 			return 0
@@ -203,7 +253,7 @@ func Run(ctx context.Context, opts Options) error {
 		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
 		LpfnWndProc:   wndProc,
 		HInstance:     windows.Handle(hInst),
-		HIcon:         windows.Handle(hIcon),
+		HIcon:         iconActive,
 		LpszClassName: className,
 	}
 	_, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
@@ -215,7 +265,9 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	hwnd = windows.Handle(ret)
 
-	// Exit message loop cleanly when context is canceled.
+	// Background idle reporter + live paused/active tray icon sync.
+	go reportIdleLoop(ctx, addr, hwnd)
+
 	go func() {
 		<-ctx.Done()
 		_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmClose, 0, 0)
@@ -227,7 +279,7 @@ func Run(ctx context.Context, opts Options) error {
 		UID:              1,
 		UFlags:           nifMessage | nifIcon | nifTip,
 		UCallbackMessage: wmTrayIcon,
-		HIcon:            windows.Handle(hIcon),
+		HIcon:            iconActive,
 	}
 	setTip(&nid, "Columbina — Consent-Based Compute")
 	_, _, _ = procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
@@ -260,20 +312,31 @@ func setTip(nid *notifyIconDataW, text string) {
 	copy(nid.SzTip[:len(nid.SzTip)-1], u16)
 }
 
-func reportIdleLoop(ctx context.Context, addr string) {
+func reportIdleLoop(ctx context.Context, addr string, hwnd windows.Handle) {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
+	lastPaused := -1
 	for {
 		idleDur, err := idle.GetInteractiveIdleDuration()
 		if err == nil {
 			sec := int(idleDur.Seconds())
 			userActive := sec < 15
-			_, _ = localipc.Send(ctx, addr, types.LocalIPCRequest{
+			resp, sErr := localipc.Send(ctx, addr, types.LocalIPCRequest{
 				Action:      "report_idle",
 				IdleSeconds: sec,
 				UserActive:  userActive,
 				Source:      "windows_getlastinputinfo",
 			})
+			if sErr == nil {
+				cur := 0
+				if resp.Paused {
+					cur = 1
+				}
+				if cur != lastPaused {
+					lastPaused = cur
+					_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmUpdateState, uintptr(cur), 0)
+				}
+			}
 		}
 		select {
 		case <-ctx.Done():

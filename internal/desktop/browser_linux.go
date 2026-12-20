@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"columbina/internal/icons"
 )
 
 // HideDetachedConsole is a no-op on Linux.
@@ -16,8 +18,8 @@ func HideDetachedConsole() {}
 // AttachParentConsoleIfCLI is a no-op on Linux.
 func AttachParentConsoleIfCLI() {}
 
-// EnsureDesktopEntry installs a Terminal=false XDG application menu entry on Linux desktop sessions
-// so users can launch Columbina directly from their app launcher without a terminal window.
+// EnsureDesktopEntry installs the custom Columbina icon into the XDG hicolor icon theme
+// and writes a Terminal=false .desktop menu entry on Linux desktop sessions.
 func EnsureDesktopEntry(execPath string) {
 	if execPath == "" || (os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "") {
 		return
@@ -30,6 +32,17 @@ func EnsureDesktopEntry(execPath string) {
 		}
 		dataHome = filepath.Join(home, ".local", "share")
 	}
+
+	// Install PNG (256x256) and scalable SVG into hicolor theme.
+	pngPath := filepath.Join(dataHome, "icons", "hicolor", "256x256", "apps", "columbina.png")
+	if err := os.MkdirAll(filepath.Dir(pngPath), 0o755); err == nil {
+		_ = os.WriteFile(pngPath, icons.AppIconPNG, 0o644)
+	}
+	svgPath := filepath.Join(dataHome, "icons", "hicolor", "scalable", "apps", "columbina.svg")
+	if err := os.MkdirAll(filepath.Dir(svgPath), 0o755); err == nil {
+		_ = os.WriteFile(svgPath, icons.AppIconSVG, 0o644)
+	}
+
 	menuPath := filepath.Join(dataHome, "applications", "columbina.desktop")
 	if err := os.MkdirAll(filepath.Dir(menuPath), 0o755); err != nil {
 		return
@@ -39,6 +52,7 @@ Type=Application
 Name=Columbina
 Comment=A LAN-First Pool of Consent-Based Compute
 Exec="%s" app
+Icon=columbina
 Terminal=false
 Categories=System;Network;Utility;
 `, execPath)

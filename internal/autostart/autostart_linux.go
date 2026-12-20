@@ -180,6 +180,7 @@ Type=Application
 Name=Columbina
 Comment=A LAN-First Pool of Consent-Based Compute
 Exec=%s
+Icon=columbina
 Terminal=false
 X-GNOME-Autostart-enabled=true
 Categories=System;Network;Utility;
@@ -195,6 +196,7 @@ Type=Application
 Name=Columbina
 Comment=A LAN-First Pool of Consent-Based Compute
 Exec="%s" app
+Icon=columbina
 Terminal=false
 Categories=System;Network;Utility;
 `, execPath)

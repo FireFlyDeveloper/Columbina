@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Columbina — A LAN-First Pool of Consent-Based Compute</title>
+  <meta name="description" content="Move suitable work to idle PCs without taking control away from the people using them. Single static binary for Windows and Linux with a built-in GUI and mTLS security.">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Host+Grotesk:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <!-- 1. SITE HEADER: Brand row above full-width navigation (4 links + actions) -->
+  <header class="site-header">
+    <div class="container brand-row">
+      <a href="#top" class="brand">
+        <svg viewBox="0 0 256 256" width="32" height="32" aria-hidden="true">
+          <rect x="8" y="8" width="240" height="240" rx="56" fill="#2e5bff"/>
+          <path d="M 173.2 82.8 A 64 64 0 1 0 173.2 173.2" fill="none" stroke="#fcfcfd" stroke-width="28" stroke-linecap="round"/>
+          <circle cx="128" cy="128" r="20" fill="#fcfcfd"/>
+        </svg>
+        <span class="brand-name">Columbina</span>
+        <span class="pill-tag mono">v0.4.0</span>
+      </a>
+      <a href="https://github.com/FireFlyDeveloper/Columbina" class="header-meta-link">github.com/FireFlyDeveloper/Columbina</a>
+    </div>
+    <div class="nav-band">
+      <div class="container nav-row">
+        <nav class="nav-links" aria-label="Primary">
+          <a href="#compare">Compare</a>
+          <a href="#features">Features</a>
+          <a href="#download">Download</a>
+          <a href="#notes">Notes</a>
+        </nav>
+        <div class="nav-actions">
+          <a href="https://github.com/FireFlyDeveloper/Columbina/blob/main/docs/README.md" class="btn btn-outline btn-sm">Docs</a>
+          <a href="#download" class="btn btn-primary btn-sm">Download</a>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- 2. HERO: Headline, two actions, trust caption, framed illustration, key numbers, repeat install command -->
+    <section class="band hero-band" aria-labelledby="hero-title">
+      <div class="container">
+        <div class="hero-grid">
+          <div class="hero-copy">
+            <h1 id="hero-title" class="display-title">Idle PCs.<br>Owner control.</h1>
+            <p class="lead">Move suitable CI, AI, media, and batch work to idle Windows and Linux PCs on your LAN—without ever taking control away from the person sitting at the desk.</p>
+            <div class="btn-row">
+              <a href="#download" class="btn btn-primary">Download Latest</a>
+              <a href="https://github.com/FireFlyDeveloper/Columbina/blob/main/docs/getting-started.md" class="btn btn-outline">Read Getting Started</a>
+            </div>
+            <p class="trust-caption">Trusted LAN only · TLS 1.3 mTLS · GPU idle-only by default · Zero CGo · MIT License</p>
+            <div class="install-bar" data-copy-group>
+              <div class="install-tabs" role="tablist" aria-label="Install platform">
+                <button type="button" class="itab is-active" data-cmd="linux">Linux</button>
+                <button type="button" class="itab" data-cmd="windows">Windows</button>
+              </div>
+              <code class="mono install-cmd" id="hero-cmd">curl -fLo columbina https://github.com/FireFlyDeveloper/Columbina/releases/latest/download/columbina-linux-amd64 &amp;&amp; chmod +x columbina</code>
+              <button type="button" class="btn btn-primary btn-xs copy-btn" data-target="hero-cmd">Copy</button>
+            </div>
+          </div>
+
+          <figure class="art-frame hero-art">
+            <svg viewBox="0 0 480 320" width="100%" height="100%" role="img" aria-label="Diagram showing Columbina coordinator linking idle Windows and Linux PCs and direct SMB shared storage">
+              <rect x="20" y="20" width="440" height="280" rx="8" fill="#ffffff" stroke="#e0e0df" stroke-dasharray="6 5"/>
+              <text x="38" y="44" fill="#555555" font-size="11" font-family="ui-monospace, monospace">TRUSTED LOCAL NETWORK · NO PUBLIC EXPOSURE</text>
+              <path d="M 134 118 C 180 118, 188 158, 214 158" fill="none" stroke="#2e5bff" stroke-width="2.2"/>
+              <path d="M 346 118 C 300 118, 292 158, 266 158" fill="none" stroke="#2e5bff" stroke-width="2.2"/>
+              <path d="M 240 220 L 240 184" fill="none" stroke="#2e5bff" stroke-width="2" stroke-dasharray="5 4"/>
+              <path d="M 96 148 L 96 248 L 194 248" fill="none" stroke="#b9b9b7" stroke-width="1.5" stroke-dasharray="4 4"/>
+              <path d="M 384 148 L 384 248 L 286 248" fill="none" stroke="#b9b9b7" stroke-width="1.5" stroke-dasharray="4 4"/>
+              <rect x="210" y="128" width="60" height="60" rx="16" fill="#2e5bff"/>
+              <path d="M 250.6 147.4 A 15 15 0 1 0 250.6 168.6" fill="none" stroke="#fcfcfd" stroke-width="7" stroke-linecap="round"/>
+              <circle cx="240" cy="158" r="4.8" fill="#fcfcfd"/>
+              <rect x="48" y="88" width="96" height="60" rx="6" fill="#f7f6f6" stroke="#201f20" stroke-width="1.5"/>
+              <rect x="57" y="97" width="78" height="36" rx="3" fill="#ffffff" stroke="#e0e0df"/>
+              <circle cx="126" cy="106" r="3.5" fill="#16a34a"/>
+              <rect x="81" y="148" width="30" height="4" rx="2" fill="#201f20"/>
+              <text x="96" y="170" text-anchor="middle" fill="#494949" font-size="11" font-family="system-ui, sans-serif">Linux PC</text>
+              <rect x="336" y="88" width="96" height="60" rx="6" fill="#f7f6f6" stroke="#201f20" stroke-width="1.5"/>
+              <rect x="345" y="97" width="78" height="36" rx="3" fill="#ffffff" stroke="#e0e0df"/>
+              <circle cx="414" cy="106" r="3.5" fill="#16a34a"/>
+              <rect x="369" y="148" width="30" height="4" rx="2" fill="#201f20"/>
+              <text x="384" y="170" text-anchor="middle" fill="#494949" font-size="11" font-family="system-ui, sans-serif">Windows PC</text>
+              <rect x="190" y="220" width="100" height="50" rx="6" fill="#141314"/>
+              <line x1="206" y1="238" x2="274" y2="238" stroke="#555555" stroke-width="2" stroke-linecap="round"/>
+              <line x1="206" y1="252" x2="258" y2="252" stroke="#2e5bff" stroke-width="2" stroke-linecap="round"/>
+              <circle cx="272" cy="252" r="3" fill="#fcfcfd"/>
+              <text x="240" y="286" text-anchor="middle" fill="#555555" font-size="10.5" font-family="ui-monospace, monospace">share://media · models · data · files</text>
+            </svg>
+          </figure>
+        </div>
+
+        <div class="numbers-strip" aria-label="Key project specifications">
+          <div class="num-cell">
+            <strong class="num-val">~12 MB</strong>
+            <span class="num-lbl">Single static binary per OS</span>
+          </div>
+          <div class="num-cell">
+            <strong class="num-val">5</strong>
+            <span class="num-lbl">Built-in workload adapters</span>
+          </div>
+          <div class="num-cell">
+            <strong class="num-val">0</strong>
+            <span class="num-lbl">Cloud or CGo dependencies</span>
+          </div>
+          <div class="num-cell">
+            <strong class="num-val">14–30d</strong>
+            <span class="num-lbl">Auto-pruned task logs</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. COMPARISON: Two lists, 6 rows and note -->
+    <section id="compare" class="band" aria-labelledby="compare-title">
+      <div class="container">
+        <div class="section-intro">
+          <h2 id="compare-title" class="section-title">Built for real desks, not racks</h2>
+          <p class="section-sub">How Columbina compares against traditional dedicated cluster schedulers.</p>
+        </div>
+        <div class="compare-grid">
+          <article class="compare-card compare-primary">
+            <h3>Columbina <span class="pill-tag pill-cobalt">LAN-First</span></h3>
+            <ul class="compare-list">
+              <li><span class="mark-ok" aria-hidden="true">✓</span> Explicit per-PC opt-in, quiet hours, and one-click Pause Now</li>
+              <li><span class="mark-ok" aria-hidden="true">✓</span> Interactive idle sensing via Windows Session 0 tray &amp; Linux IPC</li>
+              <li><span class="mark-ok" aria-hidden="true">✓</span> Hard preemption via cgroups v2 &amp; Windows Job Objects</li>
+              <li><span class="mark-ok" aria-hidden="true">✓</span> One 12 MB binary with built-in GUI &amp; Run on Boot</li>
+              <li><span class="mark-ok" aria-hidden="true">✓</span> Strictly local SQLite WAL database — zero external services</li>
+              <li><span class="mark-ok" aria-hidden="true">✓</span> Split data path: direct SMB/NAS mounts bypass coordinator HTTP</li>
+            </ul>
+          </article>
+          <article class="compare-card">
+            <h3>Dedicated Cluster Schedulers</h3>
+            <ul class="compare-list">
+              <li><span class="mark-muted" aria-hidden="true">—</span> Assumes nodes are dedicated and always available</li>
+              <li><span class="mark-muted" aria-hidden="true">—</span> No awareness of desktop keyboard, mouse, or VRAM stutter</li>
+              <li><span class="mark-muted" aria-hidden="true">—</span> Often leaves orphaned GPU or transcode child processes</li>
+              <li><span class="mark-muted" aria-hidden="true">—</span> Requires multi-service daemons, YAML, and CLI tooling</li>
+              <li><span class="mark-muted" aria-hidden="true">—</span> External databases, brokers, or cloud control planes</li>
+              <li><span class="mark-muted" aria-hidden="true">—</span> Proxies large media/model artifacts through central nodes</li>
+            </ul>
+          </article>
+        </div>
+        <p class="compare-note"><strong>Scope note:</strong> Columbina does not promise live migration of arbitrary desktop windows or high-availability failover on a single coordinator PC. Every job must checkpoint, yield cooperatively, or be safe to retry.</p>
+      </div>
+    </section>
+
+    <!-- 4. LOGO CLOUD: 6 marks in a ruled grid with caption -->
+    <section class="band" aria-labelledby="stack-title">
+      <div class="container">
+        <h2 id="stack-title" class="sr-only">Supported Platforms and Stack</h2>
+        <div class="logo-grid" role="list">
+          <div class="logo-cell" role="listitem">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M2 4.5 10.5 3.3v8.1H2V4.5zm9.6-1.4L22 1.7v9.7H11.6V3.1zM2 12.6h8.5v8.1L2 19.5v-6.9zm9.6 0H22v9.7l-10.4-1.4v-8.3z"/></svg>
+            <span>Windows</span>
+          </div>
+          <div class="logo-cell" role="listitem">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 14c1.2 2 6.8 2 8 0"/><circle cx="9.5" cy="9.5" r="1" fill="currentColor"/><circle cx="14.5" cy="9.5" r="1" fill="currentColor"/></svg>
+            <span>Linux</span>
+          </div>
+          <div class="logo-cell" role="listitem">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="6"/><path d="M9 12h2M13 12h2"/></svg>
+            <span>Go Static</span>
+          </div>
+          <div class="logo-cell" role="listitem">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.66 3.58 3 8 3s8-1.34 8-3V6M4 12v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>
+            <span>SQLite WAL</span>
+          </div>
+          <div class="logo-cell" role="listitem">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3 20 7.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12 20 7.5M12 12v9M12 12 4 7.5"/></svg>
+            <span>Containers</span>
+          </div>
+          <div class="logo-cell" role="listitem">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3" y="5" width="18" height="6" rx="2"/><rect x="3" y="13" width="18" height="6" rx="2"/><circle cx="7" cy="8" r="1" fill="currentColor"/><circle cx="7" cy="16" r="1" fill="currentColor"/></svg>
+            <span>SMB / NAS</span>
+          </div>
+        </div>
+        <p class="grid-caption">Pure Go (`CGO_ENABLED=0`) supporting native Windows Job Objects &amp; Named Pipes, Linux cgroups v2 &amp; unprivileged namespaces, optional Podman/Docker, FFmpeg, and mounted shared storage.</p>
+      </div>
+    </section>
+
+    <!-- 5. FEATURES: 3 alternating image and text rows swapping sides -->
+    <section id="features" class="band" aria-labelledby="features-title">
+      <div class="container features-stack">
+        <div class="section-intro">
+          <h2 id="features-title" class="section-title">Designed for trust, speed, and quiet recovery</h2>
+        </div>
+
+        <article class="feature-row">
+          <div class="feature-copy">
+            <span class="eyebrow">Owner-First Control</span>
+            <h3>Preempts the instant you sit back down</h3>
+            <p>On Windows, a background service in Session 0 cannot read keyboard or mouse idle time. Columbina runs a lightweight tray helper in your desktop session that feeds <code>GetLastInputInfo</code> telemetry over a Named Pipe—giving you one-click <strong>Pause Now</strong> and hard Job Object termination that immediately frees CPU and GPU VRAM.</p>
+            <a href="https://github.com/FireFlyDeveloper/Columbina/blob/main/docs/architecture.md" class="text-link">Read preemption details →</a>
+          </div>
+          <figure class="art-frame">
+            <svg viewBox="0 0 420 260" width="100%" height="100%" role="img" aria-label="Owner activity triggers cooperative yield followed by hard process group termination">
+              <rect x="24" y="34" width="372" height="58" rx="8" fill="#ffffff" stroke="#e0e0df"/>
+              <circle cx="52" cy="63" r="8" fill="#16a34a"/>
+              <text x="72" y="59" fill="#201f20" font-size="13" font-weight="500" font-family="system-ui, sans-serif">Host Idle — Accepting Batch Jobs</text>
+              <text x="72" y="77" fill="#555555" font-size="11" font-family="ui-monospace, monospace">gpu_policy=idle_only · cpu_cap=50%</text>
+              <path d="M 210 92 L 210 116" stroke="#2e5bff" stroke-width="2" stroke-dasharray="4 3"/>
+              <rect x="24" y="118" width="176" height="60" rx="8" fill="#fff6e5" stroke="#f3d293"/>
+              <text x="40" y="143" fill="#8a4b00" font-size="12" font-weight="500" font-family="system-ui, sans-serif">Pause Now / Activity</text>
+              <text x="40" y="162" fill="#8a4b00" font-size="11" font-family="ui-monospace, monospace">Yield &amp; save checkpoint</text>
+              <path d="M 200 148 L 220 148" stroke="#201f20" stroke-width="1.5"/>
+              <rect x="220" y="118" width="176" height="60" rx="8" fill="#141314"/>
+              <text x="236" y="143" fill="#fcfcfd" font-size="12" font-weight="500" font-family="system-ui, sans-serif">Grace Exceeded</text>
+              <text x="236" y="162" fill="#2e5bff" font-size="11" font-family="ui-monospace, monospace">cgroup.kill / Job Object</text>
+              <rect x="24" y="198" width="372" height="32" rx="16" fill="#ffffff" stroke="#e0e0df"/>
+              <text x="210" y="218" text-anchor="middle" fill="#494949" font-size="11" font-family="system-ui, sans-serif">CPU &amp; VRAM released — retry-safe job re-queued cleanly</text>
+            </svg>
+          </figure>
+        </article>
+
+        <article class="feature-row is-reversed">
+          <figure class="art-frame">
+            <svg viewBox="0 0 420 260" width="100%" height="100%" role="img" aria-label="Lease fencing rejects expired lease 1 while promoting verified lease 2">
+              <rect x="24" y="42" width="170" height="72" rx="8" fill="#ffffff" stroke="#e0e0df"/>
+              <text x="40" y="68" fill="#555555" font-size="11" font-family="ui-monospace, monospace">.staging/job_42_1/</text>
+              <text x="40" y="92" fill="#a11b1b" font-size="12" font-weight="500" font-family="system-ui, sans-serif">Lease #1 Expired · 409</text>
+              <rect x="226" y="42" width="170" height="72" rx="8" fill="#ffffff" stroke="#2e5bff" stroke-width="1.5"/>
+              <text x="242" y="68" fill="#2e5bff" font-size="11" font-family="ui-monospace, monospace">.staging/job_42_2/</text>
+              <text x="242" y="92" fill="#201f20" font-size="12" font-weight="500" font-family="system-ui, sans-serif">Lease #2 Active</text>
+              <path d="M 311 114 L 311 154" stroke="#2e5bff" stroke-width="2"/>
+              <path d="M 109 114 L 109 138" stroke="#a11b1b" stroke-width="1.5" stroke-dasharray="4 3"/>
+              <line x1="99" y1="138" x2="119" y2="148" stroke="#a11b1b" stroke-width="2"/>
+              <line x1="119" y1="138" x2="99" y2="148" stroke="#a11b1b" stroke-width="2"/>
+              <rect x="130" y="156" width="266" height="62" rx="8" fill="#ebf7ee" stroke="#b7e4c5"/>
+              <text x="148" y="182" fill="#146c33" font-size="12" font-weight="500" font-family="system-ui, sans-serif">SHA-256 Verified · Atomically Promoted</text>
+              <text x="148" y="201" fill="#146c33" font-size="11" font-family="ui-monospace, monospace">Stale staging directories GC’d automatically</text>
+            </svg>
+          </figure>
+          <div class="feature-copy">
+            <span class="eyebrow">Lease Fencing</span>
+            <h3>Sleep and disconnects never corrupt outputs</h3>
+            <p>A worker waking from sleep after its lease expired cannot overwrite a newer worker’s result. Every run writes into a lease-scoped staging folder with a monotonic <code>lease_id</code>. Only after verifying the active lease and SHA-256 checksum manifest does the coordinator atomically promote final artifacts.</p>
+            <a href="https://github.com/FireFlyDeveloper/Columbina/blob/main/docs/architecture.md#fault-tolerant-execution--preemption" class="text-link">See lifecycle rules →</a>
+          </div>
+        </article>
+
+        <article class="feature-row">
+          <div class="feature-copy">
+            <span class="eyebrow">Isolation &amp; Locality</span>
+            <h3>Sandboxed CI and direct shared storage</h3>
+            <p>Repository builds execute inside unprivileged Linux namespaces (<code>unshare</code> + <code>pivot_root</code>) or containers—isolated from your home directory, SSH keys, and <code>.env</code> files. Large media, AI models, and archive jobs map logical <code>share://</code> URIs directly to mounted SMB/NAS paths so the main PC never bottlenecks.</p>
+            <a href="https://github.com/FireFlyDeveloper/Columbina/blob/main/docs/security.md" class="text-link">Explore security model →</a>
+          </div>
+          <figure class="art-frame">
+            <svg viewBox="0 0 420 260" width="100%" height="100%" role="img" aria-label="Sandbox isolates owner credentials while large files use direct share mounts">
+              <rect x="24" y="34" width="176" height="192" rx="8" fill="#ffffff" stroke="#e0e0df"/>
+              <text x="40" y="58" fill="#555555" font-size="10.5" font-family="ui-monospace, monospace">OWNER HOME (BLOCKED)</text>
+              <rect x="40" y="72" width="144" height="32" rx="5" fill="#f7f6f6" stroke="#e0e0df"/>
+              <text x="54" y="92" fill="#494949" font-size="11" font-family="ui-monospace, monospace">~/.ssh/id_ed25519</text>
+              <rect x="40" y="114" width="144" height="32" rx="5" fill="#f7f6f6" stroke="#e0e0df"/>
+              <text x="54" y="134" fill="#494949" font-size="11" font-family="ui-monospace, monospace">~/project/.env</text>
+              <rect x="40" y="156" width="144" height="32" rx="5" fill="#f7f6f6" stroke="#e0e0df"/>
+              <text x="54" y="176" fill="#494949" font-size="11" font-family="ui-monospace, monospace">Browser profiles</text>
+              <rect x="220" y="34" width="176" height="90" rx="8" fill="#edf1ff" stroke="#2e5bff"/>
+              <text x="236" y="58" fill="#1b3fcc" font-size="10.5" font-family="ui-monospace, monospace">SANDBOX (pivot_root)</text>
+              <text x="236" y="84" fill="#201f20" font-size="12" font-weight="500" font-family="system-ui, sans-serif">/workspace + /staging</text>
+              <text x="236" y="103" fill="#494949" font-size="11" font-family="ui-monospace, monospace">Small artifacts ≤ 50 MB</text>
+              <rect x="220" y="138" width="176" height="88" rx="8" fill="#141314"/>
+              <text x="236" y="162" fill="#fcfcfd" font-size="10.5" font-family="ui-monospace, monospace">DIRECT SHARED STORAGE</text>
+              <text x="236" y="186" fill="#2e5bff" font-size="12" font-weight="500" font-family="ui-monospace, monospace">share://media · models</text>
+              <text x="236" y="205" fill="#b9b9b7" font-size="11" font-family="system-ui, sans-serif">LRU disk cache quota</text>
+            </svg>
+          </figure>
+        </article>
+      </div>
+    </section>
+
+    <!-- 6. DOWNLOAD: Prominent install command beside 3 platform download links -->
+    <section id="download" class="band" aria-labelledby="download-title">
+      <div class="container">
+        <div class="section-intro">
+          <h2 id="download-title" class="section-title">One executable. Zero installers.</h2>
+          <p class="section-sub">Download directly and open it—the Desktop GUI launches with no terminal window on Windows and registers a desktop menu entry on Linux.</p>
+        </div>
+        <div class="download-grid">
+          <div class="download-cmd-panel">
+            <span class="dl-kicker">Quick Install Command</span>
+            <div class="install-tabs" role="tablist" aria-label="Download platform command">
+              <button type="button" class="itab is-active" data-dl="linux">Linux (amd64)</button>
+              <button type="button" class="itab" data-dl="windows">Windows (PowerShell)</button>
+              <button type="button" class="itab" data-dl="source">Go Source</button>
+            </div>
+            <pre class="mono dl-pre" id="dl-cmd">curl -fLo columbina https://github.com/FireFlyDeveloper/Columbina/releases/latest/download/columbina-linux-amd64
+chmod +x columbina
+./columbina</pre>
+            <div class="dl-footer">
+              <button type="button" class="btn btn-primary btn-sm copy-btn" data-target="dl-cmd">Copy Command</button>
+              <a href="https://github.com/FireFlyDeveloper/Columbina/releases/latest/download/SHA256SUMS.txt" class="dl-checksum">SHA256SUMS.txt ↗</a>
+            </div>
+          </div>
+
+          <div class="platform-list">
+            <a href="https://github.com/FireFlyDeveloper/Columbina/releases/latest/download/columbina-windows-amd64.exe" class="platform-card">
+              <div>
+                <strong>Windows</strong>
+                <span class="muted">Native GUI (.exe) — no terminal</span>
+              </div>
+              <span class="mono p-arch">amd64 · arm64</span>
+            </a>
+            <a href="https://github.com/FireFlyDeveloper/Columbina/releases/latest/download/columbina-linux-amd64" class="platform-card">
+              <div>
+                <strong>Linux</strong>
+                <span class="muted">Static ELF64 — XDG / systemd boot</span>
+              </div>
+              <span class="mono p-arch">amd64 · arm64</span>
+            </a>
+            <a href="https://github.com/FireFlyDeveloper/Columbina" class="platform-card">
+              <div>
+                <strong>Build from Source</strong>
+                <span class="muted">Go 1.24+ · pure Go (CGO_ENABLED=0)</span>
+              </div>
+              <span class="mono p-arch">MIT</span>
+            </a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7. BLOG / ENGINEERING NOTES INDEX: Featured post + 3 posts with images -->
+    <section id="notes" class="band" aria-labelledby="notes-title">
+      <div class="container">
+        <div class="section-intro">
+          <h2 id="notes-title" class="section-title">Engineering Notes &amp; Guides</h2>
+          <p class="section-sub">Deep dives straight from the Columbina repository documentation.</p>
+        </div>
+
+        <a href="https://github.com/FireFlyDeveloper/Columbina/blob/main/docs/architecture.md" class="featured-post">
+          <div class="featured-art">
+            <img src="../assets/lifecycle-preemption.jpg" alt="Fault-Tolerant Execution and Preemption Diagram">
+          </div>
+          <div class="featured-body">
+            <span class="eyebrow">Featured Note · Architecture</span>
+            <h3>Lease-fenced execution &amp; owner-first preemption</h3>
+            <p>How monotonic fencing tokens, lease-scoped staging directories, cooperative checkpointing, and OS process-group kills guarantee clean recovery across sleep, disconnects, and GPU hangs.</p>
+            <span class="text-link">Read architecture guide →</span>
+          </div>
+        </a>
+
+        <div class="posts-grid">
+          <a href="https://github.com/FireFlyDeveloper/Columbina/blob/main/docs/getting-started.md" class="post-card">
+            <div class="post-thumb">
+              <img src="../assets/architecture.jpg" alt="Columbina LAN Topology">
+            </div>
+            <div class="post-body">
+              <span class="eyebrow">Guide</span>
+              <h3>Windows Session 0, Tray Helper &amp; Run on Boot</h3>
+              <p>Why desktop idle sensing runs in the user session and how zero-admin login startup works across Windows and Linux.</p>
+            </div>
+          </a>
+
+          <a href="https://github.com/FireFlyDeveloper/Columbina/blob/main/docs/security.md" class="post-card">
+            <div class="post-thumb post-thumb-svg">
+              <svg viewBox="0 0 320 180" width="100%" height="100%" aria-hidden="true">
+                <rect width="320" height="180" fill="#f7f6f6"/>
+                <rect x="112" y="42" width="96" height="96" rx="22" fill="#2e5bff"/>
+                <path d="M 178 72 A 26 26 0 1 0 178 108" fill="none" stroke="#fcfcfd" stroke-width="11" stroke-linecap="round"/>
+                <circle cx="160" cy="90" r="8" fill="#fcfcfd"/>
+                <rect x="36" y="76" width="52" height="28" rx="14" fill="#ffffff" stroke="#e0e0df"/>
+                <text x="62" y="94" text-anchor="middle" fill="#201f20" font-size="10" font-family="ui-monospace, monospace">mTLS</text>
+                <rect x="232" y="76" width="52" height="28" rx="14" fill="#141314"/>
+                <text x="258" y="94" text-anchor="middle" fill="#fcfcfd" font-size="10" font-family="ui-monospace, monospace">401</text>
+              </svg>
+            </div>
+            <div class="post-body">
+              <span class="eyebrow">Security</span>
+              <h3>Unprivileged pivot_root &amp; instant cert revocation</h3>
+              <p>Isolating repository CI runs from owner SSH keys and browser profiles without relying on rootful daemons.</p>
+            </div>
+          </a>
+
+          <a href="https://github.com/FireFlyDeveloper/Columbina/blob/main/docs/grpc-evaluation.md" class="post-card">
+            <div class="post-thumb post-thumb-svg">
+              <svg viewBox="0 0 320 180" width="100%" height="100%" aria-hidden="true">
+                <rect width="320" height="180" fill="#141314"/>
+                <text x="28" y="68" fill="#fcfcfd" font-size="12" font-family="ui-monospace, monospace">HTTPS + JSON (TLS 1.3)</text>
+                <rect x="28" y="82" width="210" height="14" rx="7" fill="#2e5bff"/>
+                <text x="28" y="122" fill="#b9b9b7" font-size="12" font-family="ui-monospace, monospace">Optional gRPC Stream</text>
+                <rect x="28" y="136" width="140" height="14" rx="7" fill="#494949"/>
+              </svg>
+            </div>
+            <div class="post-body">
+              <span class="eyebrow">Evaluation</span>
+              <h3>HTTPS + JSON (mTLS) vs gRPC Streaming</h3>
+              <p>Why v1 keeps control traffic inspectable with pure stdlib HTTPS, and when Phase 4+ gRPC makes sense.</p>
+            </div>
+          </a>
+        </div>
+      </div>
+    </section>
+
+    <!-- 8. CLOSING: Panel containing heading, intro text and two actions -->
+    <section class="band" aria-labelledby="closing-title">
+      <div class="container">
+        <div class="closing-panel">
+          <h2 id="closing-title" class="closing-title">Put idle hardware to work—on the owner’s terms.</h2>
+          <p class="lead">Download one static binary, launch the GUI with no terminal, and keep every PC responsive to the person using it.</p>
+          <div class="btn-row">
+            <a href="https://github.com/FireFlyDeveloper/Columbina/releases/latest" class="btn btn-primary">Download v0.4.0</a>
+            <a href="https://github.com/FireFlyDeveloper/Columbina/blob/main/docs/README.md" class="btn btn-outline">Read Documentation</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- 9. FOOTER: Brand details, 3 link columns, social links, copyright and note -->
+  <footer class="site-footer">
+    <div class="container footer-grid">
+      <div class="footer-brand">
+        <div class="brand">
+          <svg viewBox="0 0 256 256" width="26" height="26" aria-hidden="true">
+            <rect x="8" y="8" width="240" height="240" rx="56" fill="#2e5bff"/>
+            <path d="M 173.2 82.8 A 64 64 0 1 0 173.2 173.2" fill="none" stroke="#fcfcfd" stroke-width="28" stroke-linecap="round"/>
+            <circle cx="128" cy="128" r="20" fill="#fcfcfd"/>
+          </svg>
+          <span class="brand-name">Columbina</span>
+        </div>
+        <p class="footer-desc">A LAN-first pool of consent-based compute for Windows and Linux. Open-source under the MIT License.</p>
+      </div>
+
+      <div class="footer-col">
+        <h3>Product</h3>
+        <a href="#compare">Compare</a>
+        <a href="#features">Features</a>
+        <a href="#download">Download</a>
+        <a href="https://github.com/FireFlyDeveloper/Columbina/releases">Releases</a>
+      </div>
+
+      <div class="footer-col">
+        <h3>Documentation</h3>
+        <a href="https://github.com/FireFlyDeveloper/Columbina/blob/main/docs/getting-started.md">Getting Started</a>
+        <a href="https://github.com/FireFlyDeveloper/Columbina/blob/main/docs/architecture.md">Architecture</a>
+        <a href="https://github.com/FireFlyDeveloper/Columbina/blob/main/docs/security.md">Security Model</a>
+        <a href="https://github.com/FireFlyDeveloper/Columbina/blob/main/docs/cli-reference.md">CLI Reference</a>
+      </div>
+
+      <div class="footer-col">
+        <h3>Community</h3>
+        <a href="https://github.com/FireFlyDeveloper/Columbina">GitHub</a>
+        <a href="https://github.com/FireFlyDeveloper/Columbina/issues">Issues</a>
+        <a href="https://github.com/FireFlyDeveloper/Columbina/blob/main/CONTRIBUTING.md">Contributing</a>
+        <a href="https://github.com/FireFlyDeveloper/Columbina/blob/main/LICENSE">MIT License</a>
+      </div>
+    </div>
+    <div class="container footer-bottom">
+      <span>© 2026 FireFlyDeveloper — Columbina.</span>
+      <span class="footer-note">Trusted LAN only · No telemetry · No public exposure by default.</span>
+    </div>
+  </footer>
+
+  <script src="./app.js"></script>
+</body>
+</html>

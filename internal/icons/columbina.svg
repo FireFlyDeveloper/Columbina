@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Columbina">
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="#2e5bff"/>
+  <path d="M 173.2 82.8 A 64 64 0 1 0 173.2 173.2" fill="none" stroke="#fcfcfd" stroke-width="28" stroke-linecap="round"/>
+  <circle cx="128" cy="128" r="20" fill="#fcfcfd"/>
+</svg>

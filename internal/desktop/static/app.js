@@ -77,9 +77,6 @@
       p.hidden = !active;
       p.classList.toggle('is-active', active);
     });
-    const meta = tabMeta[tab] || tabMeta.home;
-    document.getElementById('page-title').textContent = meta[0];
-    document.getElementById('page-subtitle').textContent = meta[1];
   }
 
   function askConfirm(title, msg, cb) {
@@ -133,8 +130,20 @@
     document.getElementById('btn-coord-start').hidden = cRun;
     document.getElementById('btn-coord-stop').hidden = !cRun;
     document.getElementById('btn-home-pair-token').hidden = !cRun;
+    document.getElementById('btn-nav-pair-token').hidden = !cRun;
     document.getElementById('cluster-stopped').hidden = cRun;
     document.getElementById('cluster-running').hidden = !cRun;
+
+    const stripText = document.getElementById('home-strip-text');
+    const copyLan = document.getElementById('btn-copy-lan');
+    if (cRun) {
+      stripText.textContent = `${c.mtls_url || c.mtls_addr}  ·  CA ${(c.ca_fingerprint || '').slice(0, 14)}`;
+      copyLan.hidden = false;
+      copyLan.dataset.copy = c.mtls_url || c.mtls_addr || '';
+    } else {
+      stripText.textContent = 'Start Coordinator to expose your local LAN mTLS endpoint';
+      copyLan.hidden = true;
+    }
 
     // Worker
     const w = s.worker || {};
@@ -231,6 +240,10 @@
     document.getElementById('m-jobs-completed').textContent = status.jobs_completed ?? 0;
     document.getElementById('m-jobs-failed').textContent = `${status.jobs_failed ?? 0} failed`;
     document.getElementById('m-retention').textContent = `${status.retention_days ?? 14}d`;
+    document.getElementById('home-m-workers').textContent = status.workers_total ?? 0;
+    document.getElementById('home-m-idle').textContent = status.workers_idle ?? 0;
+    document.getElementById('home-m-jobs').textContent = (status.jobs_queued ?? 0) + (status.jobs_running ?? 0);
+    document.getElementById('home-m-retention').textContent = `${status.retention_days ?? 14}d`;
 
     const banner = document.getElementById('outage-banner');
     const warns = status.single_replica_warnings || [];
@@ -484,6 +497,13 @@
   };
   document.getElementById('btn-open-pair').addEventListener('click', openPairDlg);
   document.getElementById('btn-home-pair-token').addEventListener('click', openPairDlg);
+  document.getElementById('btn-nav-pair-token').addEventListener('click', openPairDlg);
+  document.getElementById('btn-copy-lan').addEventListener('click', async (e) => {
+    const val = e.target.dataset.copy || '';
+    if (!val) return;
+    try { await navigator.clipboard.writeText(val); showToast('Coordinator URL copied.'); }
+    catch { showToast(val); }
+  });
   document.getElementById('btn-pair-close').addEventListener('click', () => dlgPair.close());
   dlgPair.addEventListener('close', () => { dlgPair.returnValue = ''; });
   document.getElementById('form-pair-token').addEventListener('submit', async (e) => {

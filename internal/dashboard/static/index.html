@@ -3,32 +3,40 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Columbina — LAN-First Compute Pool</title>
+  <title>Columbina — Coordinator Dashboard</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
-      <div class="brand-mark" aria-hidden="true">C</div>
-      <div>
-        <h1>Columbina</h1>
-        <p class="subtitle">LAN-First Consent-Based Compute Pool</p>
+    <div class="header-inner topbar-inner">
+      <div class="brand">
+        <svg viewBox="0 0 256 256" width="32" height="32" aria-hidden="true">
+          <rect x="8" y="8" width="240" height="240" rx="56" fill="#2e5bff"/>
+          <path d="M 173.2 82.8 A 64 64 0 1 0 173.2 173.2" fill="none" stroke="#fcfcfd" stroke-width="28" stroke-linecap="round"/>
+          <circle cx="128" cy="128" r="20" fill="#fcfcfd"/>
+        </svg>
+        <div>
+          <h1>Columbina</h1>
+          <p class="subtitle">Coordinator Dashboard · LAN-First Consent-Based Compute</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="ca-fp" class="badge badge-mono" title="Local CA SHA-256 fingerprint">CA: loading…</span>
+        <button type="button" class="btn btn-primary" id="btn-open-pair">Pair Worker</button>
+        <button type="button" class="btn btn-outline" id="btn-open-job">Submit Job</button>
       </div>
     </div>
-    <div class="topbar-actions">
-      <span id="ca-fp" class="badge badge-mono" title="Local CA SHA-256 fingerprint">CA: loading…</span>
-      <button type="button" class="btn btn-primary" id="btn-open-pair">Pair Worker</button>
-      <button type="button" class="btn btn-secondary" id="btn-open-job">Submit Job</button>
-    </div>
+    <nav class="subnav" aria-label="Dashboard sections">
+      <div class="header-inner subnav-inner">
+        <a href="#overview">Overview</a>
+        <a href="#workers">Workers</a>
+        <a href="#jobs">Jobs</a>
+        <a href="#services">Live Services</a>
+        <a href="#audit">Audit &amp; Maintenance</a>
+      </div>
+    </nav>
   </header>
-
-  <nav class="subnav" aria-label="Dashboard sections">
-    <a href="#overview">Overview</a>
-    <a href="#workers">Workers</a>
-    <a href="#jobs">Jobs</a>
-    <a href="#services">Live Services</a>
-    <a href="#audit">Audit &amp; Maintenance</a>
-  </nav>
 
   <main class="container">
     <div id="outage-banner" class="alert alert-warning" role="alert" hidden></div>
@@ -137,8 +145,8 @@
       <div class="section-header">
         <h2 id="audit-heading" class="section-title">Audit Log &amp; Maintenance</h2>
         <div class="inline-actions">
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-backup">SQLite Backup</button>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-prune">Prune Old Logs</button>
+          <button type="button" class="btn btn-outline btn-sm" id="btn-backup">SQLite Backup</button>
+          <button type="button" class="btn btn-outline btn-sm" id="btn-prune">Prune Old Logs</button>
         </div>
       </div>
       <div id="maint-status" class="hint" aria-live="polite"></div>
@@ -161,7 +169,6 @@
     </section>
   </main>
 
-  <!-- Native modal dialog: Pair Worker (no redundant role="dialog" / aria-modal) -->
   <dialog id="dlg-pair" aria-labelledby="dlg-pair-title">
     <h1 id="dlg-pair-title" class="dialog-title">Generate One-Time Pairing Token</h1>
     <form id="form-pair" class="dialog-form">
@@ -175,13 +182,12 @@
       </label>
       <div id="pair-result" class="code-box" hidden></div>
       <div class="dialog-actions">
-        <button type="button" class="btn btn-secondary" id="btn-pair-close">Close</button>
+        <button type="button" class="btn btn-outline" id="btn-pair-close">Close</button>
         <button type="submit" class="btn btn-primary">Generate Token</button>
       </div>
     </form>
   </dialog>
 
-  <!-- Native modal dialog: Submit Job -->
   <dialog id="dlg-job" aria-labelledby="dlg-job-title">
     <h1 id="dlg-job-title" class="dialog-title">Submit Compute Job</h1>
     <form id="form-job" class="dialog-form">
@@ -205,28 +211,26 @@
       </label>
       <div id="job-error" class="form-error" hidden></div>
       <div class="dialog-actions">
-        <button type="button" class="btn btn-secondary" id="btn-job-cancel">Cancel</button>
+        <button type="button" class="btn btn-outline" id="btn-job-cancel">Cancel</button>
         <button type="submit" class="btn btn-primary">Enqueue Job</button>
       </div>
     </form>
   </dialog>
 
-  <!-- Native modal dialog: Revoke Confirmation (autofocus safe Cancel button) -->
   <dialog id="dlg-revoke" aria-labelledby="dlg-revoke-title">
     <h1 id="dlg-revoke-title" class="dialog-title">Revoke Worker Certificate?</h1>
     <p id="revoke-desc" class="dialog-copy"></p>
     <form method="dialog" class="dialog-actions">
-      <button value="cancel" class="btn btn-secondary" autofocus>Cancel</button>
+      <button value="cancel" class="btn btn-outline" autofocus>Cancel</button>
       <button value="confirm" class="btn btn-danger">Revoke Immediately</button>
     </form>
   </dialog>
 
-  <!-- Native modal dialog: Job Inspector -->
   <dialog id="dlg-inspect" class="dialog-wide" aria-labelledby="dlg-inspect-title">
     <h1 id="dlg-inspect-title" class="dialog-title">Job Details</h1>
     <pre id="inspect-content" class="code-box code-scroll"></pre>
     <form method="dialog" class="dialog-actions">
-      <button value="close" class="btn btn-secondary" autofocus>Close</button>
+      <button value="close" class="btn btn-outline" autofocus>Close</button>
     </form>
   </dialog>
 
