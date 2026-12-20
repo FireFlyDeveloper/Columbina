@@ -957,6 +957,12 @@ body::before {
 }
 
 /* Cluster Toolbar & Tables */
+#cluster-running {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
 .cluster-toolbar {
   display: flex;
   flex-wrap: wrap;
