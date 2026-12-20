@@ -371,6 +371,35 @@ body::before {
   border-top: 1px solid var(--hairline);
 }
 
+.sidebar-update-btn {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in srgb, var(--accent-ink) 28%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+  font-family: inherit;
+  font-size: 0.84rem;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 200ms var(--ease-spring), transform 180ms var(--ease-spring);
+}
+.sidebar-update-btn:hover {
+  background: color-mix(in srgb, var(--accent-ink) 16%, transparent);
+}
+.sidebar-update-btn:active {
+  transform: scale(0.985);
+}
+.sidebar-update-btn .ph-icon {
+  width: 16px;
+  height: 16px;
+}
+
 .daemon-dock {
   display: flex;
   flex-direction: column;
@@ -1124,6 +1153,29 @@ tbody tr:hover td {
 .code-scroll {
   max-height: 60vh;
   overflow: auto;
+}
+
+.upd-notes {
+  max-height: 150px;
+  overflow: auto;
+}
+
+.upd-latest-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.text-link {
+  color: var(--accent-ink);
+  font-size: 0.82rem;
+  font-weight: 500;
+  text-decoration: none;
+}
+.text-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 /* Native Top-Layer Dialogs */

@@ -26,32 +26,56 @@ import (
 	"columbina/internal/storage"
 	"columbina/internal/tray"
 	"columbina/internal/types"
+	"columbina/internal/updater"
 	"columbina/internal/worker"
 )
 
 // Options configures the unified Columbina Desktop App runtime.
 type Options struct {
-	DataDir    string
-	ListenAddr string
-	Version    string
-	Minimized  bool
-	NoBrowser  bool
+	DataDir      string
+	ListenAddr   string
+	Version      string
+	Minimized    bool
+	NoBrowser    bool
+	UpdateClient *updater.GitHubClient
+}
+
+// UpdateState represents the live version-checker and self-updater state exposed to the GUI.
+type UpdateState struct {
+	Status          string `json:"status"`
+	CurrentVersion  string `json:"current_version"`
+	LatestVersion   string `json:"latest_version,omitempty"`
+	UpdateAvailable bool   `json:"update_available"`
+	ReleaseURL      string `json:"release_url,omitempty"`
+	ReleaseNotes    string `json:"release_notes,omitempty"`
+	PublishedAt     string `json:"published_at,omitempty"`
+	AssetName       string `json:"asset_name,omitempty"`
+	AssetSize       int64  `json:"asset_size,omitempty"`
+	ExecutablePath  string `json:"executable_path,omitempty"`
+	CheckedAt       string `json:"checked_at,omitempty"`
+	Message         string `json:"message,omitempty"`
+	Error           string `json:"error,omitempty"`
 }
 
 // Controller manages the Desktop App HTTP server, in-process coordinator & worker lifecycles,
-// Windows/Linux run-on-boot registration, and optional system tray icon.
+// Windows/Linux run-on-boot registration, optional system tray icon, and self-updater.
 type Controller struct {
-	opts      Options
-	mu        sync.Mutex
-	appCfg    AppConfig
-	coordSrv  *coordinator.Server
-	workerAg  *worker.Agent
-	workerCan context.CancelFunc
-	workerDn  chan error
-	workerIPC string
-	httpSrv   *http.Server
-	boundAddr string
-	appCancel context.CancelFunc
+	opts        Options
+	mu          sync.Mutex
+	appCfg      AppConfig
+	coordSrv    *coordinator.Server
+	workerAg    *worker.Agent
+	workerCan   context.CancelFunc
+	workerDn    chan error
+	workerIPC   string
+	httpSrv     *http.Server
+	boundAddr   string
+	appCtx      context.Context
+	appCancel   context.CancelFunc
+	restartExe  string
+	updateMu    sync.Mutex
+	updateState UpdateState
+	lastCheck   *updater.ReleaseCheck
 }
 
 // NewController initializes a Controller with persisted preferences from opts.DataDir.
@@ -65,9 +89,18 @@ func NewController(opts Options) *Controller {
 	if opts.Version == "" {
 		opts.Version = "dev"
 	}
+	if opts.UpdateClient == nil {
+		opts.UpdateClient = &updater.GitHubClient{}
+	}
+	exePath, _ := autostart.ExecutablePath()
 	return &Controller{
 		opts:   opts,
 		appCfg: LoadAppConfig(opts.DataDir),
+		updateState: UpdateState{
+			Status:         "idle",
+			CurrentVersion: opts.Version,
+			ExecutablePath: exePath,
+		},
 	}
 }
 
@@ -105,6 +138,10 @@ func (c *Controller) Handler() http.Handler {
 	mux.HandleFunc("POST /api/app/autostart/enable", c.handleAutostartEnable)
 	mux.HandleFunc("POST /api/app/autostart/disable", c.handleAutostartDisable)
 
+	mux.HandleFunc("GET /api/app/update/status", c.handleUpdateStatus)
+	mux.HandleFunc("POST /api/app/update/check", c.handleUpdateCheck)
+	mux.HandleFunc("POST /api/app/update/apply", c.handleUpdateApply)
+
 	mux.HandleFunc("/api/app/coord/{path...}", c.handleCoordProxy)
 	mux.HandleFunc("POST /api/app/quit", c.handleQuit)
 	mux.Handle("/", desktop.Handler())
@@ -130,9 +167,14 @@ func (c *Controller) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listen desktop app %s: %w", c.opts.ListenAddr, err)
 	}
+	if exe, eErr := autostart.ExecutablePath(); eErr == nil {
+		updater.CleanupStaleTemp(exe)
+	}
+
 	c.mu.Lock()
 	c.boundAddr = ln.Addr().String()
 	appCtx, appCancel := context.WithCancel(ctx)
+	c.appCtx = appCtx
 	c.appCancel = appCancel
 	c.httpSrv = &http.Server{Handler: c.Handler()}
 	c.mu.Unlock()
@@ -146,6 +188,18 @@ func (c *Controller) Run(ctx context.Context) error {
 
 	guiURL := "http://" + c.Addr()
 	log.Printf("Columbina Desktop App (%s) listening at %s", c.opts.Version, guiURL)
+
+	// Silent non-blocking startup version check (LAN/offline friendly).
+	go func() {
+		timer := time.NewTimer(1500 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-appCtx.Done():
+			return
+		case <-timer.C:
+			_, _ = c.checkForUpdates(appCtx, true)
+		}
+	}()
 
 	// Auto-start Coordinator and/or Worker if opted into boot startup.
 	c.mu.Lock()
@@ -164,8 +218,11 @@ func (c *Controller) Run(ctx context.Context) error {
 	}
 
 	// On Windows interactive sessions, start the native system tray icon & GetLastInputInfo idle reporter.
+	var trayDone chan struct{}
 	if runtime.GOOS == "windows" && !c.opts.NoBrowser {
+		trayDone = make(chan struct{})
 		go func() {
+			defer close(trayDone)
 			ipcAddr := localipc.DefaultAddress(c.workerDir())
 			_ = tray.Run(appCtx, tray.Options{
 				IPCAddr: ipcAddr,
@@ -189,6 +246,20 @@ func (c *Controller) Run(ctx context.Context) error {
 
 	<-appCtx.Done()
 	c.shutdownAll()
+	if trayDone != nil {
+		select {
+		case <-trayDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	c.mu.Lock()
+	restartExe := c.restartExe
+	c.mu.Unlock()
+	if restartExe != "" {
+		if err := spawnRestartedApp(restartExe, c.opts); err != nil {
+			log.Printf("restart updated binary failed: %v", err)
+		}
+	}
 	return nil
 }
 
@@ -390,6 +461,7 @@ func (c *Controller) handleState(w http.ResponseWriter, _ *http.Request) {
 		"lan_ips":     localLANIPs(),
 		"data_dir":    c.opts.DataDir,
 		"autostart":   as,
+		"update":      c.getUpdateState(),
 		"coordinator": coordState,
 		"worker": map[string]any{
 			"paired":       wPaired,
@@ -664,6 +736,184 @@ func (c *Controller) handleAutostartDisable(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (c *Controller) getUpdateState() UpdateState {
+	c.updateMu.Lock()
+	defer c.updateMu.Unlock()
+	return c.updateState
+}
+
+func (c *Controller) setUpdateStage(stage, msg string) {
+	c.updateMu.Lock()
+	defer c.updateMu.Unlock()
+	c.updateState.Status = stage
+	c.updateState.Message = msg
+	c.updateState.Error = ""
+}
+
+func isUpdateBusyStatus(status string) bool {
+	switch status {
+	case "checking", "downloading", "verifying", "applying", "restarting":
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *Controller) checkForUpdates(ctx context.Context, silent bool) (UpdateState, error) {
+	c.updateMu.Lock()
+	if isUpdateBusyStatus(c.updateState.Status) {
+		st := c.updateState
+		c.updateMu.Unlock()
+		return st, nil
+	}
+	prev := c.updateState
+	c.updateState.Status = "checking"
+	c.updateState.Message = "Checking GitHub Releases..."
+	c.updateState.Error = ""
+	c.updateMu.Unlock()
+
+	check, err := c.opts.UpdateClient.CheckLatest(ctx, c.opts.Version)
+	if err != nil {
+		c.updateMu.Lock()
+		c.updateState = prev
+		if silent {
+			c.updateState.Status = "offline"
+			c.updateState.Message = "Could not reach GitHub Releases."
+			c.updateState.Error = ""
+		} else {
+			c.updateState.Status = "error"
+			c.updateState.Message = "Update check failed."
+			c.updateState.Error = err.Error()
+		}
+		st := c.updateState
+		c.updateMu.Unlock()
+		return st, err
+	}
+
+	c.updateMu.Lock()
+	c.lastCheck = check
+	st := UpdateState{
+		CurrentVersion:  check.CurrentVersion,
+		LatestVersion:   check.LatestVersion,
+		UpdateAvailable: check.UpdateAvailable,
+		ReleaseURL:      check.ReleaseURL,
+		ReleaseNotes:    check.ReleaseNotes,
+		PublishedAt:     check.PublishedAt,
+		AssetName:       check.AssetName,
+		AssetSize:       check.AssetSize,
+		ExecutablePath:  prev.ExecutablePath,
+		CheckedAt:       check.CheckedAt.UTC().Format(time.RFC3339),
+	}
+	if check.UpdateAvailable {
+		st.Status = "available"
+		st.Message = fmt.Sprintf("Update %s is available.", check.LatestVersion)
+	} else {
+		st.Status = "up_to_date"
+		st.Message = "Columbina is up to date."
+	}
+	c.updateState = st
+	c.updateMu.Unlock()
+	return st, nil
+}
+
+func (c *Controller) handleUpdateStatus(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, c.getUpdateState())
+}
+
+func (c *Controller) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	st, err := c.checkForUpdates(r.Context(), false)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error(), "update": st})
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (c *Controller) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
+	c.updateMu.Lock()
+	if isUpdateBusyStatus(c.updateState.Status) {
+		c.updateMu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "an update operation is already in progress"})
+		return
+	}
+	check := c.lastCheck
+	c.updateMu.Unlock()
+
+	if check == nil || !check.UpdateAvailable {
+		if _, err := c.checkForUpdates(r.Context(), false); err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+			return
+		}
+		c.updateMu.Lock()
+		check = c.lastCheck
+		c.updateMu.Unlock()
+	}
+	if check == nil || !check.UpdateAvailable {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "no newer release is available"})
+		return
+	}
+
+	exePath, err := autostart.ExecutablePath()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "cannot resolve running executable path: " + err.Error()})
+		return
+	}
+
+	c.mu.Lock()
+	baseCtx := c.appCtx
+	cancel := c.appCancel
+	c.mu.Unlock()
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	updCtx, updCancel := context.WithTimeout(baseCtx, 6*time.Minute)
+	defer updCancel()
+
+	c.setUpdateStage("downloading", "Downloading release binary and SHA256SUMS.txt...")
+	backupPath, err := c.opts.UpdateClient.DownloadAndApply(updCtx, check, exePath, func(stage string) {
+		switch stage {
+		case "downloading":
+			c.setUpdateStage("downloading", "Downloading release binary and SHA256SUMS.txt...")
+		case "verifying":
+			c.setUpdateStage("verifying", "Verifying SHA-256 digest and executable format...")
+		case "applying":
+			c.setUpdateStage("applying", "Backing up current binary and installing update...")
+		}
+	})
+	if err != nil {
+		c.updateMu.Lock()
+		c.updateState.Status = "error"
+		c.updateState.Message = "Update failed."
+		c.updateState.Error = err.Error()
+		c.updateMu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	c.updateMu.Lock()
+	c.updateState.Status = "restarting"
+	c.updateState.Message = fmt.Sprintf("Updated to %s. Restarting...", check.LatestVersion)
+	c.updateState.Error = ""
+	c.updateMu.Unlock()
+
+	c.mu.Lock()
+	c.restartExe = exePath
+	c.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"restarting":     true,
+		"target_version": check.LatestVersion,
+		"backup_path":    backupPath,
+	})
+	if cancel != nil {
+		go func() {
+			time.Sleep(250 * time.Millisecond)
+			cancel()
+		}()
+	}
 }
 
 func (c *Controller) handleCoordProxy(w http.ResponseWriter, r *http.Request) {

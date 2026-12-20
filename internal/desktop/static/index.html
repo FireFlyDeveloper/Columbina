@@ -53,6 +53,11 @@
       </nav>
 
       <div class="sidebar-footer">
+        <button type="button" class="sidebar-update-btn" id="btn-sidebar-update" hidden>
+          <svg class="ph-icon" viewBox="0 0 256 256" aria-hidden="true"><path d="M222,144v64a6,6,0,0,1-6,6H40a6,6,0,0,1-6-6V144a6,6,0,0,1,12,0v58H210V144a6,6,0,0,1,12,0Zm-98.24,4.24a6,6,0,0,0,8.48,0l40-40a6,6,0,0,0-8.48-8.48L134,129.51V32a6,6,0,0,0-12,0v97.51L92.24,99.76a6,6,0,0,0-8.48,8.48Z"/></svg>
+          <span id="sidebar-update-label">Update available</span>
+        </button>
+
         <div class="daemon-dock" aria-label="Local daemon status">
           <div class="status-row">
             <span class="dot" id="dot-coord" aria-hidden="true"></span>
@@ -494,6 +499,37 @@
 
         <!-- TAB: SETTINGS & STARTUP -->
         <section class="tab-panel" id="tab-settings" aria-label="Settings and startup" hidden>
+          <article class="bezel" id="card-updates">
+            <div class="bezel-core card">
+              <div class="card-head">
+                <h2>App updates</h2>
+                <span class="status-tag" id="upd-badge">Idle</span>
+              </div>
+              <p class="muted">Checks GitHub Releases and verifies SHA-256 digests before replacing the local binary.</p>
+              <dl class="kv-list">
+                <dt>Current version</dt><dd class="mono" id="upd-current">-</dd>
+                <dt>Latest release</dt>
+                <dd class="upd-latest-wrap">
+                  <span class="mono" id="upd-latest">-</span>
+                  <a id="upd-release-link" class="text-link" target="_blank" rel="noopener" hidden>Release notes</a>
+                </dd>
+                <dt>Last checked</dt><dd class="mono" id="upd-checked">Not checked yet</dd>
+                <dt>Executable</dt><dd class="mono small-wrap" id="upd-exe-path">-</dd>
+              </dl>
+              <p class="hint" id="upd-message" aria-live="polite"></p>
+              <pre class="code-box upd-notes" id="upd-notes" hidden></pre>
+              <div class="btn-row">
+                <button type="button" class="btn btn-outline" id="btn-update-check">Check for Updates</button>
+                <button type="button" class="btn btn-primary btn-island" id="btn-update-apply" hidden>
+                  <span>Update &amp; Restart</span>
+                  <span class="btn-icon-well" aria-hidden="true">
+                    <svg class="ph-icon" viewBox="0 0 256 256"><path d="M222,144v64a6,6,0,0,1-6,6H40a6,6,0,0,1-6-6V144a6,6,0,0,1,12,0v58H210V144a6,6,0,0,1,12,0Zm-98.24,4.24a6,6,0,0,0,8.48,0l40-40a6,6,0,0,0-8.48-8.48L134,129.51V32a6,6,0,0,0-12,0v97.51L92.24,99.76a6,6,0,0,0-8.48,8.48Z"/></svg>
+                  </span>
+                </button>
+              </div>
+            </div>
+          </article>
+
           <div class="two-col">
             <article class="bezel">
               <div class="bezel-core card">

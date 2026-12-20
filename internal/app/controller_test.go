@@ -3,12 +3,19 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"columbina/internal/updater"
 )
 
 func TestDesktopAppLifecycle(t *testing.T) {
@@ -159,6 +166,97 @@ func TestUnpairedOptInDoesNotMarkWorkerPaired(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), "not paired") {
 		t.Fatalf("expected 400 not paired, got status=%d body=%s", resp.StatusCode, string(raw))
+	}
+
+	postJSON(t, base+"/api/app/quit", nil)
+	<-done
+}
+
+func TestDesktopAppUpdateCheckAndState(t *testing.T) {
+	assetName, err := updater.ExpectedAssetName(runtime.GOOS, runtime.GOARCH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newBin := append([]byte{0x7f, 'E', 'L', 'F'}, []byte("columbina-v0.9.0")...)
+	if runtime.GOOS == "windows" {
+		newBin = append([]byte("MZ\x90\x00"), []byte("columbina-v0.9.0")...)
+	}
+	sum := sha256.Sum256(newBin)
+	sums := fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), assetName)
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/" + updater.DefaultRepo + "/releases/latest":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name":     "v0.9.0",
+				"html_url":     srvURL + "/releases/v0.9.0",
+				"body":         "Self-update test release.",
+				"published_at": "2026-12-20T16:00:00Z",
+				"assets": []map[string]any{
+					{"name": assetName, "size": len(newBin), "browser_download_url": srvURL + "/dl/" + assetName},
+					{"name": "SHA256SUMS.txt", "size": len(sums), "browser_download_url": srvURL + "/dl/SHA256SUMS.txt"},
+				},
+			})
+		case "/dl/SHA256SUMS.txt":
+			_, _ = w.Write([]byte(sums))
+		case "/dl/" + assetName:
+			_, _ = w.Write(newBin)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	dir := t.TempDir()
+	ctrl := NewController(Options{
+		DataDir:    dir,
+		ListenAddr: "127.0.0.1:0",
+		Version:    "v0.5.2",
+		NoBrowser:  true,
+		UpdateClient: &updater.GitHubClient{
+			APIBase:           srv.URL,
+			AllowInsecureHTTP: true,
+		},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- ctrl.Run(ctx)
+	}()
+
+	var base string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if a := ctrl.Addr(); a != "" {
+			base = "http://" + a
+			if resp, err := http.Get(base + "/api/app/ping"); err == nil && resp.StatusCode == http.StatusOK {
+				resp.Body.Close()
+				break
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if base == "" {
+		t.Fatal("desktop app failed to start")
+	}
+
+	upd := postJSON(t, base+"/api/app/update/check", nil)
+	if upd["status"] != "available" || upd["latest_version"] != "v0.9.0" || !upd["update_available"].(bool) {
+		t.Fatalf("unexpected update check response: %+v", upd)
+	}
+
+	st := getJSON(t, base+"/api/app/update/status")
+	if st["latest_version"] != "v0.9.0" || st["asset_name"] != assetName {
+		t.Fatalf("unexpected update status: %+v", st)
+	}
+
+	appState := getJSON(t, base+"/api/app/state")
+	stateUpd := appState["update"].(map[string]any)
+	if !stateUpd["update_available"].(bool) || stateUpd["current_version"] != "v0.5.2" {
+		t.Fatalf("unexpected state update block: %+v", stateUpd)
 	}
 
 	postJSON(t, base+"/api/app/quit", nil)

@@ -5,7 +5,7 @@
     home: ['Home', 'Manage local coordinator, idle worker consent, and boot startup.'],
     cluster: ['Cluster & Jobs', 'Manage paired workers, durable queues, live services, and backups.'],
     worker: ['Worker & Consent', 'Pair this PC and control exactly how and when idle compute is shared.'],
-    settings: ['Settings & Startup', 'Configure Run on Boot and coordinator network listeners.']
+    settings: ['Settings & Startup', 'Configure Run on Boot, app updates, and coordinator network listeners.']
   };
 
   const defaultSpecs = {
@@ -24,6 +24,7 @@
   let formsInitialized = false;
   let confirmCallback = null;
   let toastTimer = null;
+  let isRestarting = false;
 
   // Theme management (System / Light / Dark)
   function applyTheme(mode) {
@@ -226,10 +227,79 @@
     }
   });
 
+  function renderUpdateState(u) {
+    const upd = u || {};
+    const status = String(upd.status || 'idle');
+    const busy = ['checking', 'downloading', 'verifying', 'applying', 'restarting'].includes(status);
+
+    const badge = document.getElementById('upd-badge');
+    const badgeLabels = {
+      idle: ['Idle', 'status-tag'],
+      checking: ['Checking', 'status-tag status-info'],
+      up_to_date: ['Up to date', 'status-tag status-ok'],
+      available: ['Update available', 'status-tag status-info'],
+      downloading: ['Downloading', 'status-tag status-info'],
+      verifying: ['Verifying', 'status-tag status-info'],
+      applying: ['Installing', 'status-tag status-info'],
+      restarting: ['Restarting', 'status-tag status-warn'],
+      offline: ['Offline', 'status-tag status-warn'],
+      error: ['Error', 'status-tag status-danger']
+    };
+    const [bText, bCls] = badgeLabels[status] || [status, 'status-tag'];
+    badge.textContent = bText;
+    badge.className = bCls;
+
+    document.getElementById('upd-current').textContent = upd.current_version || '-';
+    document.getElementById('upd-latest').textContent = upd.latest_version || '-';
+    document.getElementById('upd-exe-path').textContent = upd.executable_path || '-';
+    document.getElementById('upd-checked').textContent = upd.checked_at
+      ? new Date(upd.checked_at).toLocaleString()
+      : 'Not checked yet';
+
+    const relLink = document.getElementById('upd-release-link');
+    if (upd.release_url) {
+      relLink.href = upd.release_url;
+      relLink.hidden = false;
+    } else {
+      relLink.hidden = true;
+    }
+
+    const msgEl = document.getElementById('upd-message');
+    if (upd.error) {
+      msgEl.textContent = upd.error;
+      msgEl.style.color = 'var(--danger-ink)';
+    } else {
+      msgEl.textContent = upd.message || '';
+      msgEl.style.color = '';
+    }
+
+    const notesEl = document.getElementById('upd-notes');
+    if (upd.update_available && upd.release_notes) {
+      notesEl.textContent = upd.release_notes;
+      notesEl.hidden = false;
+    } else {
+      notesEl.hidden = true;
+    }
+
+    const btnCheck = document.getElementById('btn-update-check');
+    btnCheck.disabled = busy;
+    btnCheck.textContent = status === 'checking' ? 'Checking...' : 'Check for Updates';
+
+    const btnApply = document.getElementById('btn-update-apply');
+    btnApply.hidden = !upd.update_available || busy;
+
+    const btnSidebar = document.getElementById('btn-sidebar-update');
+    btnSidebar.hidden = !upd.update_available;
+    if (upd.update_available) {
+      document.getElementById('sidebar-update-label').textContent = `Update ${upd.latest_version} available`;
+    }
+  }
+
   function renderState(s) {
     appState = s;
     document.getElementById('home-telemetry').setAttribute('data-loading', 'false');
     document.getElementById('app-version').textContent = s.version || 'Desktop';
+    renderUpdateState(s.update);
     document.getElementById('host-badge').textContent = `${s.hostname || 'local'} / ${s.os}-${s.arch}`;
     document.getElementById('home-os').textContent = `${s.os}/${s.arch}`;
     document.getElementById('home-ips').textContent = (s.lan_ips || []).join(', ') || '127.0.0.1';
@@ -439,6 +509,7 @@
   }
 
   async function refresh() {
+    if (isRestarting) return;
     try {
       const s = await api('/api/app/state');
       renderState(s);
@@ -446,7 +517,7 @@
         await refreshCluster();
       }
     } catch (err) {
-      showToast('Status error: ' + err.message, true);
+      if (!isRestarting) showToast('Status error: ' + err.message, true);
     }
   }
 
@@ -682,6 +753,80 @@
       showToast('Job queued.');
       refresh();
     } catch (err) { errEl.hidden = false; errEl.textContent = err.message; }
+  });
+
+  // Updates UI
+  document.getElementById('btn-sidebar-update').addEventListener('click', () => {
+    switchTab('settings');
+    const card = document.getElementById('card-updates');
+    if (card) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+
+  document.getElementById('btn-update-check').addEventListener('click', async () => {
+    const btn = document.getElementById('btn-update-check');
+    btn.disabled = true;
+    btn.textContent = 'Checking...';
+    try {
+      const st = await api('/api/app/update/check', { method: 'POST' });
+      renderUpdateState(st);
+      if (st.update_available) {
+        showToast(`Update ${st.latest_version} is available.`);
+      } else {
+        showToast('Columbina is up to date.');
+      }
+    } catch (err) {
+      showToast('Update check failed: ' + err.message, true);
+      refresh();
+    }
+  });
+
+  async function waitForRestartAndReload(targetVersion) {
+    const deadline = Date.now() + 30000;
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 600));
+      try {
+        const res = await fetch('/api/app/ping', { cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && data.ok && (!targetVersion || data.version === targetVersion || data.version !== (appState && appState.version))) {
+            window.location.reload();
+            return;
+          }
+        }
+      } catch {
+        // Expected briefly while the updated executable restarts.
+      }
+    }
+    isRestarting = false;
+    showToast('Restart took longer than expected. Reload this page manually.', true);
+  }
+
+  document.getElementById('btn-update-apply').addEventListener('click', () => {
+    const latest = (appState && appState.update && appState.update.latest_version) || 'the latest release';
+    askConfirm(
+      'Update and restart Columbina?',
+      `Download ${latest}, verify SHA-256, replace the local executable, and restart. Active local jobs will stop cleanly.`,
+      async () => {
+        isRestarting = true;
+        renderUpdateState(Object.assign({}, (appState && appState.update) || {}, {
+          status: 'downloading',
+          message: 'Downloading release binary and SHA256SUMS.txt...'
+        }));
+        try {
+          const res = await api('/api/app/update/apply', { method: 'POST' });
+          renderUpdateState(Object.assign({}, (appState && appState.update) || {}, {
+            status: 'restarting',
+            message: `Updated to ${res.target_version || latest}. Restarting...`
+          }));
+          showToast('Update verified. Restarting Columbina...');
+          waitForRestartAndReload(res.target_version);
+        } catch (err) {
+          isRestarting = false;
+          showToast('Update failed: ' + err.message, true);
+          throw err;
+        }
+      }
+    );
   });
 
   // Maintenance & Quit

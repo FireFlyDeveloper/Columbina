@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
@@ -76,6 +77,8 @@ func main() {
 		cmdRestore(args)
 	case "inventory-validate":
 		cmdInventoryValidate(args)
+	case "update-check":
+		cmdUpdateCheck(args)
 	case "update-keygen":
 		cmdUpdateKeygen(args)
 	case "update-sign":
@@ -124,6 +127,7 @@ Operator CLI Commands:
   backup [--admin URL] [--dest PATH]
   restore --backup PATH --dest DB_PATH
   inventory-validate --file PATH
+  update-check
   update-keygen --pub PATH --priv PATH
   update-sign --binary PATH --version VER --os OS --arch ARCH --priv PATH --out MANIFEST
   update-verify --binary PATH --manifest PATH --pub PATH
@@ -260,6 +264,22 @@ func cmdInventoryValidate(args []string) {
 	}
 	fmt.Printf("inventory valid: project=%s devices=%d mounts=%d logs_days=%d\n",
 		doc.Project, len(doc.Devices), len(doc.SharedStorageMounts), doc.RetentionPolicy.LogsDays)
+}
+
+func cmdUpdateCheck(args []string) {
+	fs := flag.NewFlagSet("update-check", flag.ExitOnError)
+	repo := fs.String("repo", updater.DefaultRepo, "GitHub owner/repo to check")
+	_ = fs.Parse(args)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cli := &updater.GitHubClient{Repo: *repo}
+	res, err := cli.CheckLatest(ctx, version)
+	if err != nil {
+		log.Fatalf("update check failed: %v", err)
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(res)
 }
 
 func cmdUpdateKeygen(args []string) {
