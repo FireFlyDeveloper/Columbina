@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  vet-and-test:
+    name: Vet & Test (Linux / Windows cross-vet)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet Linux target
+        run: go vet ./...
+
+      - name: Vet Windows target
+        run: CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go vet ./...
+
+      - name: Run unit tests (race)
+        run: go test -race ./internal/adapters ./internal/cache ./internal/idle ./internal/localipc ./internal/pki ./internal/procgroup ./internal/scheduler ./internal/services ./internal/storage ./internal/store ./internal/updater
+
+      - name: Run sample CI repo tests
+        run: cd examples/sample-ci-repo && go test -v ./...
+
+      - name: Build static Linux and Windows binaries
+        run: make build
