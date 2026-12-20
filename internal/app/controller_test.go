@@ -111,6 +111,60 @@ func TestDesktopAppLifecycle(t *testing.T) {
 	}
 }
 
+func TestUnpairedOptInDoesNotMarkWorkerPaired(t *testing.T) {
+	dir := t.TempDir()
+	ctrl := NewController(Options{
+		DataDir:    dir,
+		ListenAddr: "127.0.0.1:0",
+		Version:    "v0.5.1-test",
+		NoBrowser:  true,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- ctrl.Run(ctx)
+	}()
+
+	var base string
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if a := ctrl.Addr(); a != "" {
+			base = "http://" + a
+			if resp, err := http.Get(base + "/api/app/ping"); err == nil && resp.StatusCode == http.StatusOK {
+				resp.Body.Close()
+				break
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if base == "" {
+		t.Fatal("desktop app failed to start")
+	}
+
+	// Saving opt-in before pairing writes consent preferences but must not mark the worker paired.
+	putJSON(t, base+"/api/app/worker/config", map[string]any{"opted_in": true})
+
+	state := getJSON(t, base+"/api/app/state")
+	wMap := state["worker"].(map[string]any)
+	if wMap["paired"].(bool) {
+		t.Fatalf("expected unpaired worker after opt-in before pairing, got %+v", wMap)
+	}
+
+	resp, err := http.Post(base+"/api/app/worker/start", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("POST /api/app/worker/start: %v", err)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), "not paired") {
+		t.Fatalf("expected 400 not paired, got status=%d body=%s", resp.StatusCode, string(raw))
+	}
+
+	postJSON(t, base+"/api/app/quit", nil)
+	<-done
+}
+
 func getJSON(t *testing.T, url string) map[string]any {
 	t.Helper()
 	resp, err := http.Get(url)

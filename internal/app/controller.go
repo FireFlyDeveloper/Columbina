@@ -259,8 +259,15 @@ func (c *Controller) StopCoordinator() error {
 }
 
 func (c *Controller) isWorkerPaired() bool {
-	_, err := os.Stat(filepath.Join(c.workerDir(), "worker.json"))
-	return err == nil
+	cfg, err := worker.LoadConfig(c.workerDir())
+	if err != nil {
+		return false
+	}
+	return cfg.WorkerID != "" &&
+		cfg.CoordinatorURL != "" &&
+		cfg.CACertPath != "" &&
+		cfg.ClientCertPath != "" &&
+		cfg.ClientKeyPath != ""
 }
 
 // StartWorker starts the embedded opt-in worker agent if paired and not already running.
@@ -274,8 +281,8 @@ func (c *Controller) StartWorker() error {
 
 	wDir := c.workerDir()
 	wCfg, err := worker.LoadConfig(wDir)
-	if err != nil {
-		return fmt.Errorf("worker not paired yet: %w", err)
+	if err != nil || wCfg.WorkerID == "" || wCfg.CACertPath == "" || wCfg.ClientCertPath == "" || wCfg.ClientKeyPath == "" {
+		return errors.New("this PC is not paired yet; open Worker & Consent and pair it with a Coordinator token first")
 	}
 	if runtime.GOOS == "windows" {
 		// Inside the unified desktop app, tray runs in the same interactive session.
@@ -359,10 +366,8 @@ func (c *Controller) handleState(w http.ResponseWriter, _ *http.Request) {
 	wDir := c.workerDir()
 	wPaired := c.isWorkerPaired()
 	wCfg := worker.DefaultConfig()
-	if wPaired {
-		if loaded, err := worker.LoadConfig(wDir); err == nil {
-			wCfg = loaded
-		}
+	if loaded, err := worker.LoadConfig(wDir); err == nil {
+		wCfg = loaded
 	}
 	if wIPC == "" {
 		wIPC = localipc.DefaultAddress(wDir)
