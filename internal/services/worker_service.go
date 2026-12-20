@@ -1,0 +1,138 @@
+package services
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"columbina/internal/types"
+)
+
+// WorkerServiceHost manages opt-in live service endpoints on a worker.
+// Services are disabled by default and must be explicitly enabled by the device owner.
+type WorkerServiceHost struct {
+	mu             sync.Mutex
+	workerID       string
+	name           string
+	port           int
+	drainWindow    time.Duration
+	enabled        bool
+	draining       atomic.Bool
+	inFlight       atomic.Int64
+	srv            *http.Server
+	endpointURL    string
+	running        bool
+}
+
+// NewWorkerServiceHost creates a named live service host. If enabled is false it does not listen.
+func NewWorkerServiceHost(workerID, name string, port int, drainWindow time.Duration, enabled bool) *WorkerServiceHost {
+	if drainWindow <= 0 {
+		drainWindow = 5 * time.Second
+	}
+	return &WorkerServiceHost{
+		workerID:    workerID,
+		name:        name,
+		port:        port,
+		drainWindow: drainWindow,
+		enabled:     enabled,
+	}
+}
+
+// Start starts the HTTP listener only when explicitly enabled by the owner.
+func (h *WorkerServiceHost) Start() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.enabled || h.running {
+		return nil
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		if h.draining.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "draining", "service": h.name})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "healthy", "service": h.name, "worker_id": h.workerID})
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if h.draining.Load() {
+			http.Error(w, "service draining due to owner activity", http.StatusServiceUnavailable)
+			return
+		}
+		h.inFlight.Add(1)
+		defer h.inFlight.Add(-1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"service":   h.name,
+			"worker_id": h.workerID,
+			"path":      r.URL.Path,
+			"ok":        true,
+		})
+	})
+
+	addr := fmt.Sprintf("127.0.0.1:%d", h.port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	h.endpointURL = "http://" + ln.Addr().String()
+	h.srv = &http.Server{Handler: mux}
+	h.running = true
+	h.draining.Store(false)
+	go func() {
+		_ = h.srv.Serve(ln)
+	}()
+	return nil
+}
+
+// BeginDrain marks the service draining immediately, waits up to drainWindow for in-flight requests,
+// and shuts down the listener cleanly.
+func (h *WorkerServiceHost) BeginDrain() {
+	h.mu.Lock()
+	if !h.running {
+		h.mu.Unlock()
+		return
+	}
+	h.draining.Store(true)
+	srv := h.srv
+	h.running = false
+	h.mu.Unlock()
+
+	deadline := time.Now().Add(h.drainWindow)
+	for h.inFlight.Load() > 0 && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), h.drainWindow)
+	defer cancel()
+	_ = srv.Shutdown(ctx)
+}
+
+// Registration returns the current heartbeat registration for this service.
+func (h *WorkerServiceHost) Registration() types.ServiceRegistration {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	status := "stopped"
+	if h.running {
+		if h.draining.Load() {
+			status = "draining"
+		} else {
+			status = "healthy"
+		}
+	} else if h.draining.Load() {
+		status = "draining"
+	}
+	return types.ServiceRegistration{
+		Name:           h.name,
+		WorkerID:       h.workerID,
+		EnabledByOwner: h.enabled,
+		EndpointURL:    h.endpointURL,
+		HealthStatus:   status,
+		DrainWindowSec: int(h.drainWindow.Seconds()),
+	}
+}

@@ -1,0 +1,126 @@
+{
+  "schema_version": "columbina.inventory.v1",
+  "project": "Columbina",
+  "phase": "0-inventory",
+  "updated_at": "2026-12-20T00:00:00Z",
+  "lan_subnet": "192.168.1.0/24",
+  "coordinator_host": {
+    "hostname": "main-pc",
+    "os": "linux",
+    "arch": "amd64",
+    "lan_ip": "192.168.1.10",
+    "mtls_port": 8443,
+    "admin_listen": "127.0.0.1:8080",
+    "sqlite_path": "./data/columbina.db",
+    "notes": "SQLite database must reside strictly on a local filesystem, never SMB/NFS."
+  },
+  "devices": [
+    {
+      "name": "worker-linux-01",
+      "os": "linux",
+      "arch": "amd64",
+      "role": "worker",
+      "cpu_cores": 8,
+      "ram_mb": 32768,
+      "free_disk_mb": 204800,
+      "gpus": [
+        {
+          "name": "Example NVIDIA RTX GPU",
+          "vendor": "nvidia",
+          "vram_mb": 12288
+        }
+      ],
+      "workloads_allowed": ["ci_dev", "ai", "media", "data_batch", "large_files"],
+      "consent_defaults": {
+        "opted_in": false,
+        "idle_threshold_sec": 300,
+        "cpu_percent_cap": 50,
+        "memory_mb_cap": 16384,
+        "gpu_policy": "idle_only",
+        "disk_cache_quota_mb": 20480,
+        "grace_period_sec": 10,
+        "quiet_hours": {
+          "enabled": true,
+          "start": "22:00",
+          "end": "07:00"
+        },
+        "services_enabled": {}
+      },
+      "notes": "Opt-in and live services remain disabled until local owner enables them."
+    },
+    {
+      "name": "worker-win-01",
+      "os": "windows",
+      "arch": "amd64",
+      "role": "worker",
+      "cpu_cores": 12,
+      "ram_mb": 32768,
+      "free_disk_mb": 256000,
+      "gpus": [],
+      "workloads_allowed": ["ci_dev", "data_batch", "large_files"],
+      "consent_defaults": {
+        "opted_in": false,
+        "idle_threshold_sec": 300,
+        "cpu_percent_cap": 40,
+        "memory_mb_cap": 12288,
+        "gpu_policy": "idle_only",
+        "disk_cache_quota_mb": 10240,
+        "grace_period_sec": 10,
+        "quiet_hours": {
+          "enabled": false,
+          "start": "23:00",
+          "end": "07:00"
+        },
+        "services_enabled": {}
+      },
+      "notes": "Runs background worker service (Session 0) + user-session tray helper via named pipe."
+    }
+  ],
+  "shared_storage_mounts": [
+    {
+      "logical_name": "media",
+      "uri": "share://media",
+      "protocol": "smb",
+      "windows_path": "Z:\\media",
+      "linux_path": "/mnt/media",
+      "purpose": "Transcoding, rendering, and image batch outputs (never proxied through coordinator HTTP)."
+    },
+    {
+      "logical_name": "models",
+      "uri": "share://models",
+      "protocol": "smb",
+      "windows_path": "Z:\\models",
+      "linux_path": "/mnt/models",
+      "purpose": "Source AI models cached locally on workers under LRU disk quotas."
+    },
+    {
+      "logical_name": "data",
+      "uri": "share://data",
+      "protocol": "smb",
+      "windows_path": "Z:\\data",
+      "linux_path": "/mnt/data",
+      "purpose": "Data/batch inputs and lease-fenced outputs."
+    },
+    {
+      "logical_name": "files",
+      "uri": "share://files",
+      "protocol": "smb",
+      "windows_path": "Z:\\files",
+      "linux_path": "/mnt/files",
+      "purpose": "Large-file checksums, compression, and archival with strict data locality."
+    }
+  ],
+  "first_ci_repo": {
+    "name": "sample-ci-repo",
+    "path": "./examples/sample-ci-repo",
+    "command": ["go", "test", "-v", "./..."],
+    "expected_runtime_sec": 10,
+    "external_secrets_required": false,
+    "sandbox_profile": "strict"
+  },
+  "retention_policy": {
+    "metadata": "indefinite",
+    "logs_days": 14,
+    "worker_cache_quota_mb": 10240
+  }
+}

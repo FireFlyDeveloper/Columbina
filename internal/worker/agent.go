@@ -1,0 +1,835 @@
+package worker
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"columbina/internal/adapters"
+	"columbina/internal/cache"
+	"columbina/internal/idle"
+	"columbina/internal/localipc"
+	"columbina/internal/pki"
+	"columbina/internal/procgroup"
+	"columbina/internal/scheduler"
+	"columbina/internal/services"
+	"columbina/internal/storage"
+	"columbina/internal/types"
+)
+
+// ErrRevoked signals that this worker's mTLS identity has been revoked by the coordinator or owner.
+var ErrRevoked = errors.New("worker certificate revoked")
+
+// Pair performs one-time token pairing with the coordinator, stores the CA cert and issued mTLS
+// client certificate/key on disk, and writes worker.json.
+func Pair(ctx context.Context, coordinatorURL, token, expectedCAFingerprint, dataDir string, baseCfg Config) (Config, error) {
+	coordinatorURL = strings.TrimRight(strings.TrimSpace(coordinatorURL), "/")
+	if coordinatorURL == "" || strings.TrimSpace(token) == "" {
+		return Config{}, errors.New("coordinator URL and pairing token are required")
+	}
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return Config{}, err
+	}
+
+	// Fetch coordinator CA cert first; never transmit pairing token or CSR until
+	// the CA fingerprint is verified and the server cert chains to that pinned CA.
+	bootTLS, err := pki.BootstrapTLSConfig(nil, "")
+	if err != nil {
+		return Config{}, err
+	}
+	bootClient := &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: bootTLS},
+	}
+
+	// 1. Fetch coordinator CA certificate.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, coordinatorURL+"/api/v1/ca.crt", nil)
+	if err != nil {
+		return Config{}, err
+	}
+	caResp, err := bootClient.Do(req)
+	if err != nil {
+		return Config{}, fmt.Errorf("fetch coordinator CA: %w", err)
+	}
+	caPEM, err := io.ReadAll(io.LimitReader(caResp.Body, 1<<20))
+	caResp.Body.Close()
+	if err != nil || caResp.StatusCode != http.StatusOK {
+		return Config{}, fmt.Errorf("fetch CA failed: status=%d err=%v", caResp.StatusCode, err)
+	}
+	actualFP, err := pki.CAFingerprint(caPEM)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid CA cert from coordinator: %w", err)
+	}
+	if expectedCAFingerprint != "" && pki.NormalizeFingerprint(actualFP) != pki.NormalizeFingerprint(expectedCAFingerprint) {
+		return Config{}, fmt.Errorf("CA fingerprint mismatch: got %s want %s", actualFP, expectedCAFingerprint)
+	}
+
+	// Re-create client pinned strictly to the retrieved CA cert.
+	pinnedTLS, err := pki.BootstrapTLSConfig(caPEM, "")
+	if err != nil {
+		return Config{}, err
+	}
+	pinnedClient := &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: pinnedTLS},
+	}
+
+	hn, _ := os.Hostname()
+	name := baseCfg.WorkerName
+	if name == "" {
+		name = hn
+	}
+	csrPEM, keyPEM, err := pki.GenerateWorkerCSR(name)
+	if err != nil {
+		return Config{}, err
+	}
+
+	body, _ := json.Marshal(types.PairRequest{
+		Token:      token,
+		WorkerName: name,
+		Hostname:   hn,
+		OS:         runtime.GOOS,
+		Arch:       runtime.GOARCH,
+		CSRPEM:     string(csrPEM),
+	})
+	pairReq, err := http.NewRequestWithContext(ctx, http.MethodPost, coordinatorURL+"/api/v1/pair", bytes.NewReader(body))
+	if err != nil {
+		return Config{}, err
+	}
+	pairReq.Header.Set("Content-Type", "application/json")
+	pairResp, err := pinnedClient.Do(pairReq)
+	if err != nil {
+		return Config{}, fmt.Errorf("pair request failed: %w", err)
+	}
+	defer pairResp.Body.Close()
+	respData, _ := io.ReadAll(io.LimitReader(pairResp.Body, 1<<20))
+	if pairResp.StatusCode != http.StatusCreated && pairResp.StatusCode != http.StatusOK {
+		return Config{}, fmt.Errorf("pair rejected (%d): %s", pairResp.StatusCode, strings.TrimSpace(string(respData)))
+	}
+	var pr types.PairResponse
+	if err := json.Unmarshal(respData, &pr); err != nil {
+		return Config{}, fmt.Errorf("parse pair response: %w", err)
+	}
+
+	caPath := filepath.Join(dataDir, "ca.crt")
+	certPath := filepath.Join(dataDir, "worker.crt")
+	keyPath := filepath.Join(dataDir, "worker.key")
+	if err := os.WriteFile(caPath, caPEM, 0o644); err != nil {
+		return Config{}, err
+	}
+	if err := os.WriteFile(certPath, []byte(pr.ClientCertPEM), 0o644); err != nil {
+		return Config{}, err
+	}
+	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
+		return Config{}, err
+	}
+
+	cfg := baseCfg
+	if cfg.WorkerName == "" {
+		cfg.WorkerName = name
+	}
+	cfg.WorkerID = pr.WorkerID
+	cfg.CoordinatorURL = coordinatorURL
+	cfg.CertSerial = pr.CertSerial
+	cfg.CACertPath = caPath
+	cfg.ClientCertPath = certPath
+	cfg.ClientKeyPath = keyPath
+	if cfg.IPCAddr == "" {
+		cfg.IPCAddr = localipc.DefaultAddress(dataDir)
+	}
+	if cfg.Consent.GPUPolicy == "" {
+		cfg.Consent = types.DefaultConsentConfig()
+	}
+	if cfg.StorageMounts == nil {
+		cfg.StorageMounts = map[string]string{}
+	}
+	if cfg.ServicePorts == nil {
+		cfg.ServicePorts = map[string]int{}
+	}
+	if cfg.Consent.ServicesEnabled == nil {
+		cfg.Consent.ServicesEnabled = map[string]bool{}
+	}
+	if cfg.HeartbeatIntervalSec <= 0 {
+		cfg.HeartbeatIntervalSec = 3
+	}
+	if cfg.PollIntervalMS <= 0 {
+		cfg.PollIntervalMS = 500
+	}
+	if err := SaveConfig(dataDir, cfg); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// Agent runs the opt-in worker lifecycle: local IPC control, idle sensing, optional live services,
+// mTLS heartbeats, fail-closed job polling, cooperative yield, and hard process-group preemption.
+type Agent struct {
+	dataDir     string
+	cfgMu       sync.RWMutex
+	cfg         Config
+	client      *http.Client
+	detector    idle.Detector
+	mapper      *storage.PathMapper
+	modelCache  *cache.LRUCache
+	registry    *adapters.Registry
+	procRunner  procgroup.Runner
+	ipcSrv      localipc.Server
+	svcHosts    map[string]*services.WorkerServiceHost
+	activeMu    sync.Mutex
+	activeJobID string
+	activeYield chan struct{}
+	yieldReason string
+	revoked     bool
+	cancelFn    context.CancelFunc
+}
+
+// NewAgent constructs a worker Agent from a paired dataDir and Config.
+func NewAgent(dataDir string, cfg Config) (*Agent, error) {
+	caPEM, err := os.ReadFile(cfg.CACertPath)
+	if err != nil {
+		return nil, fmt.Errorf("read CA cert: %w", err)
+	}
+	certPEM, err := os.ReadFile(cfg.ClientCertPath)
+	if err != nil {
+		return nil, fmt.Errorf("read worker cert: %w", err)
+	}
+	keyPEM, err := os.ReadFile(cfg.ClientKeyPath)
+	if err != nil {
+		return nil, fmt.Errorf("read worker key: %w", err)
+	}
+	tlsCfg, err := pki.WorkerMTLSConfig(caPEM, certPEM, keyPEM)
+	if err != nil {
+		return nil, err
+	}
+	quotaBytes := int64(cfg.Consent.DiskCacheQuotaMB) * 1024 * 1024
+	if quotaBytes <= 0 {
+		quotaBytes = 1024 * 1024 * 1024
+	}
+	lru, err := cache.NewLRUCache(filepath.Join(dataDir, "model-cache"), quotaBytes)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.IPCAddr == "" {
+		cfg.IPCAddr = localipc.DefaultAddress(dataDir)
+	}
+	det := idle.NewDetector(idle.Options{
+		ThresholdSec:         cfg.Consent.IdleThresholdSec,
+		AssumeIdle:           cfg.AssumeIdle,
+		RequireTrayTelemetry: cfg.RequireTrayTelemetry,
+		QuietHours:           cfg.Consent.QuietHours,
+	})
+	svcHosts := make(map[string]*services.WorkerServiceHost)
+	drainWin := time.Duration(cfg.Consent.GracePeriodSec) * time.Second
+	if drainWin <= 0 {
+		drainWin = 5 * time.Second
+	}
+	for name, enabled := range cfg.Consent.ServicesEnabled {
+		if !enabled {
+			continue
+		}
+		port := cfg.ServicePorts[name]
+		svcHosts[name] = services.NewWorkerServiceHost(cfg.WorkerID, name, port, drainWin, true)
+	}
+	return &Agent{
+		dataDir:    dataDir,
+		cfg:        cfg,
+		client:     &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{TLSClientConfig: tlsCfg}},
+		detector:   det,
+		mapper:     storage.NewPathMapper(cfg.StorageMounts),
+		modelCache: lru,
+		registry:   adapters.NewDefaultRegistry(),
+		procRunner: procgroup.NewRunner(),
+		svcHosts:   svcHosts,
+	}, nil
+}
+
+// IPCAddr returns the worker's local IPC socket or named pipe address.
+func (a *Agent) IPCAddr() string {
+	a.cfgMu.RLock()
+	defer a.cfgMu.RUnlock()
+	return a.cfg.IPCAddr
+}
+
+// Run starts local IPC, optional enabled services, idle watcher, heartbeat loop, and job poll loop.
+func (a *Agent) Run(ctx context.Context) error {
+	ctx, cancel := context.WithCancel(ctx)
+	a.cancelFn = cancel
+	defer cancel()
+
+	ipcSrv, err := localipc.Listen(a.IPCAddr())
+	if err != nil {
+		return fmt.Errorf("start local IPC at %s: %w", a.IPCAddr(), err)
+	}
+	a.ipcSrv = ipcSrv
+	go func() {
+		if err := ipcSrv.Serve(ctx, a.handleIPC); err != nil {
+			log.Printf("worker IPC error: %v", err)
+		}
+	}()
+	defer ipcSrv.Close()
+
+	// Start explicitly owner-enabled services (disabled by default!).
+	a.startEnabledServicesIfIdle(ctx)
+	defer a.drainAllServices()
+
+	// Immediately send initial heartbeat so coordinator sees live capabilities right away.
+	if err := a.sendHeartbeat(ctx); errors.Is(err, ErrRevoked) {
+		return ErrRevoked
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() { defer wg.Done(); a.idleWatcherLoop(ctx) }()
+	go func() { defer wg.Done(); a.heartbeatLoop(ctx) }()
+	go func() { defer wg.Done(); a.pollLoop(ctx) }()
+
+	<-ctx.Done()
+	a.triggerPreemption("worker_shutdown")
+	a.drainAllServices()
+	wg.Wait()
+	return nil
+}
+
+func (a *Agent) startEnabledServicesIfIdle(ctx context.Context) {
+	a.cfgMu.RLock()
+	paused := a.cfg.Consent.Paused
+	a.cfgMu.RUnlock()
+	if paused {
+		return
+	}
+	for _, h := range a.svcHosts {
+		if err := h.Start(); err != nil {
+			log.Printf("failed to start opted-in service: %v", err)
+		}
+	}
+	_ = ctx
+}
+
+func (a *Agent) drainAllServices() {
+	for _, h := range a.svcHosts {
+		h.BeginDrain()
+	}
+}
+
+func (a *Agent) handleIPC(req types.LocalIPCRequest) types.LocalIPCResponse {
+	switch req.Action {
+	case "status":
+		return a.buildIPCStatus("ok")
+	case "pause":
+		a.cfgMu.Lock()
+		a.cfg.Consent.Paused = true
+		_ = SaveConfig(a.dataDir, a.cfg)
+		a.cfgMu.Unlock()
+		reason := req.Reason
+		if reason == "" {
+			reason = "owner_pause_now"
+		}
+		a.triggerPreemption(reason)
+		go a.drainAllServices()
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = a.sendHeartbeat(ctx)
+		}()
+		return a.buildIPCStatus("paused by owner")
+	case "resume":
+		a.cfgMu.Lock()
+		a.cfg.Consent.Paused = false
+		_ = SaveConfig(a.dataDir, a.cfg)
+		a.cfgMu.Unlock()
+		a.startEnabledServicesIfIdle(context.Background())
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = a.sendHeartbeat(ctx)
+		}()
+		return a.buildIPCStatus("resumed")
+	case "report_idle":
+		a.detector.ReportIdle(req.IdleSeconds, req.UserActive, req.Source)
+		if req.UserActive {
+			a.triggerPreemption("owner_activity_detected")
+			go a.drainAllServices()
+		}
+		return a.buildIPCStatus("idle updated")
+	case "simulate_activity":
+		src := req.Source
+		if src == "" {
+			src = "simulated_owner_activity"
+		}
+		a.detector.ReportActivity(src)
+		a.triggerPreemption(src)
+		go a.drainAllServices()
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = a.sendHeartbeat(ctx)
+		}()
+		return a.buildIPCStatus("owner activity triggered preemption")
+	case "revoke":
+		reason := req.Reason
+		if reason == "" {
+			reason = "worker_owner_ipc_revoke"
+		}
+		if err := a.SelfRevoke(context.Background(), reason); err != nil {
+			return types.LocalIPCResponse{OK: false, Error: err.Error()}
+		}
+		a.cfgMu.RLock()
+		wid := a.cfg.WorkerID
+		a.cfgMu.RUnlock()
+		return types.LocalIPCResponse{OK: true, WorkerID: wid, Status: types.WorkerRevoked, Message: "worker pairing revoked"}
+	default:
+		return types.LocalIPCResponse{OK: false, Error: "unknown IPC action: " + req.Action}
+	}
+}
+
+func (a *Agent) buildIPCStatus(msg string) types.LocalIPCResponse {
+	snap := a.detector.Snapshot(context.Background())
+	a.cfgMu.RLock()
+	cfg := a.cfg
+	a.cfgMu.RUnlock()
+	a.activeMu.Lock()
+	activeJob := a.activeJobID
+	revoked := a.revoked
+	a.activeMu.Unlock()
+	return types.LocalIPCResponse{
+		OK:          true,
+		Message:     msg,
+		WorkerID:    cfg.WorkerID,
+		Status:      a.currentStatus(cfg, snap, activeJob, revoked),
+		Paused:      cfg.Consent.Paused,
+		OptedIn:     cfg.Consent.OptedIn,
+		ActiveJobID: activeJob,
+		Idle:        &snap,
+	}
+}
+
+func (a *Agent) currentStatus(cfg Config, snap types.IdleSnapshot, activeJob string, revoked bool) types.WorkerStatus {
+	switch {
+	case revoked:
+		return types.WorkerRevoked
+	case cfg.Consent.Paused:
+		return types.WorkerPaused
+	case activeJob != "":
+		return types.WorkerBusy
+	case cfg.Consent.OptedIn && snap.IsIdle && !snap.UserActive && !snap.InQuietHours:
+		return types.WorkerIdle
+	default:
+		return types.WorkerPaired
+	}
+}
+
+func (a *Agent) triggerPreemption(reason string) {
+	a.activeMu.Lock()
+	defer a.activeMu.Unlock()
+	if a.activeYield != nil {
+		if a.yieldReason == "" {
+			a.yieldReason = reason
+		}
+		select {
+		case <-a.activeYield:
+		default:
+			close(a.activeYield)
+		}
+	}
+}
+
+// SelfRevoke revokes this worker's pairing on the coordinator, removes local certs, and stops the agent.
+func (a *Agent) SelfRevoke(ctx context.Context, reason string) error {
+	a.triggerPreemption(reason)
+	a.drainAllServices()
+	body, _ := json.Marshal(map[string]string{"reason": reason})
+	_ = a.postMTLS(ctx, "/api/v1/worker/self-revoke", body, nil)
+	a.activeMu.Lock()
+	a.revoked = true
+	a.activeMu.Unlock()
+	a.cfgMu.RLock()
+	certPath := a.cfg.ClientCertPath
+	keyPath := a.cfg.ClientKeyPath
+	a.cfgMu.RUnlock()
+	_ = os.Remove(certPath)
+	_ = os.Remove(keyPath)
+	if a.cancelFn != nil {
+		a.cancelFn()
+	}
+	return nil
+}
+
+func (a *Agent) idleWatcherLoop(ctx context.Context) {
+	ticker := time.NewTicker(200 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			snap := a.detector.Snapshot(ctx)
+			a.cfgMu.RLock()
+			paused := a.cfg.Consent.Paused
+			a.cfgMu.RUnlock()
+			if paused || !snap.IsIdle || snap.UserActive || snap.InQuietHours {
+				reason := "owner_activity"
+				if paused {
+					reason = "owner_pause_now"
+				} else if snap.InQuietHours {
+					reason = "quiet_hours"
+				}
+				a.triggerPreemption(reason)
+				if paused || snap.UserActive {
+					a.drainAllServices()
+				}
+			}
+		}
+	}
+}
+
+func (a *Agent) heartbeatLoop(ctx context.Context) {
+	a.cfgMu.RLock()
+	interval := time.Duration(a.cfg.HeartbeatIntervalSec) * time.Second
+	a.cfgMu.RUnlock()
+	if interval <= 0 {
+		interval = 3 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := a.sendHeartbeat(ctx); errors.Is(err, ErrRevoked) {
+				log.Printf("worker revoked by coordinator — halting immediately")
+				a.activeMu.Lock()
+				a.revoked = true
+				a.activeMu.Unlock()
+				a.triggerPreemption("certificate_revoked")
+				a.drainAllServices()
+				if a.cancelFn != nil {
+					a.cancelFn()
+				}
+				return
+			}
+		}
+	}
+}
+
+func (a *Agent) sendHeartbeat(ctx context.Context) error {
+	a.cfgMu.RLock()
+	cfg := a.cfg
+	a.cfgMu.RUnlock()
+	snap := a.detector.Snapshot(ctx)
+	caps := ProbeCapabilities(a.dataDir, a.mapper, a.modelCache)
+	a.activeMu.Lock()
+	activeJob := a.activeJobID
+	revoked := a.revoked
+	a.activeMu.Unlock()
+	svcs := make([]types.ServiceRegistration, 0, len(a.svcHosts))
+	for _, h := range a.svcHosts {
+		svcs = append(svcs, h.Registration())
+	}
+	req := types.HeartbeatRequest{
+		Status:       a.currentStatus(cfg, snap, activeJob, revoked),
+		Capabilities: caps,
+		Consent:      cfg.Consent,
+		Idle:         snap,
+		Services:     svcs,
+	}
+	body, _ := json.Marshal(req)
+	return a.postMTLS(ctx, "/api/v1/worker/heartbeat", body, nil)
+}
+
+func (a *Agent) pollLoop(ctx context.Context) {
+	a.cfgMu.RLock()
+	interval := time.Duration(a.cfg.PollIntervalMS) * time.Millisecond
+	a.cfgMu.RUnlock()
+	if interval <= 0 {
+		interval = 500 * time.Millisecond
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.cfgMu.RLock()
+			cfg := a.cfg
+			a.cfgMu.RUnlock()
+			snap := a.detector.Snapshot(ctx)
+			if !cfg.Consent.OptedIn || cfg.Consent.Paused || !snap.IsIdle || snap.UserActive || snap.InQuietHours {
+				continue
+			}
+			var resp types.PollResponse
+			if err := a.postMTLS(ctx, "/api/v1/worker/poll", []byte(`{}`), &resp); err != nil {
+				if errors.Is(err, ErrRevoked) {
+					if a.cancelFn != nil {
+						a.cancelFn()
+					}
+					return
+				}
+				continue
+			}
+			if resp.Assigned && resp.Job != nil && resp.Lease != nil {
+				a.executeLease(ctx, *resp.Job, *resp.Lease)
+			}
+		}
+	}
+}
+
+func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lease) {
+	yieldCh := make(chan struct{})
+	a.activeMu.Lock()
+	a.activeJobID = job.ID
+	a.activeYield = yieldCh
+	a.yieldReason = ""
+	a.activeMu.Unlock()
+
+	defer func() {
+		a.activeMu.Lock()
+		a.activeJobID = ""
+		a.activeYield = nil
+		a.yieldReason = ""
+		a.activeMu.Unlock()
+	}()
+
+	// Fail-closed local capability & consent re-check immediately before execution.
+	a.cfgMu.RLock()
+	cfg := a.cfg
+	a.cfgMu.RUnlock()
+	snap := a.detector.Snapshot(ctx)
+	caps := ProbeCapabilities(a.dataDir, a.mapper, a.modelCache)
+	localWorker := &types.Worker{
+		ID:           cfg.WorkerID,
+		Status:       types.WorkerIdle,
+		LastSeenAt:   &snap.UpdatedAt,
+		Capabilities: caps,
+		Consent:      cfg.Consent,
+		Idle:         snap,
+	}
+	if ok, reasons := scheduler.Match(localWorker, &job, time.Now().UTC(), 0); !ok {
+		a.reportYield(ctx, lease.ID, "local fail-closed mismatch: "+strings.Join(reasons, "; "), job.Checkpoint, nil)
+		return
+	}
+
+	ad, ok := a.registry.Get(job.Adapter)
+	if !ok {
+		ad, ok = a.registry.Get(string(job.Family))
+	}
+	if !ok {
+		a.reportFail(ctx, lease.ID, "unsupported adapter: "+job.Adapter, false, nil)
+		return
+	}
+
+	workDir := filepath.Join(a.dataDir, "work", fmt.Sprintf("%s_%d", job.ID, lease.ID))
+	stagingDir := storage.StagingDir(a.dataDir, job.ID, lease.ID)
+	defer os.RemoveAll(workDir)
+
+	var logMu sync.Mutex
+	var logs []types.LogChunk
+	var cpMu sync.Mutex
+	latestCP := job.Checkpoint
+
+	logFn := func(stream, line string) {
+		logMu.Lock()
+		logs = append(logs, types.LogChunk{Stream: stream, Content: line, CreatedAt: time.Now().UTC()})
+		logMu.Unlock()
+	}
+	cpFn := func(cp json.RawMessage) error {
+		cpMu.Lock()
+		latestCP = cp
+		cpMu.Unlock()
+		return nil
+	}
+
+	// Background lease heartbeat keeps lease alive and aborts immediately on revoke/cancel/stale lease.
+	hbStop := make(chan struct{})
+	hbDone := make(chan struct{})
+	leaseDur := time.Duration(job.RetryPolicy.LeaseDurationSec) * time.Second
+	if leaseDur <= 0 {
+		leaseDur = 60 * time.Second
+	}
+	hbInterval := leaseDur / 3
+	if hbInterval < 250*time.Millisecond {
+		hbInterval = 250 * time.Millisecond
+	}
+	if hbInterval > 2*time.Second {
+		hbInterval = 2 * time.Second
+	}
+	go func() {
+		defer close(hbDone)
+		t := time.NewTicker(hbInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-hbStop:
+				return
+			case <-t.C:
+				logMu.Lock()
+				batch := logs
+				logs = nil
+				logMu.Unlock()
+				cpMu.Lock()
+				cpSnap := latestCP
+				cpMu.Unlock()
+				body, _ := json.Marshal(types.LeaseHeartbeatRequest{Checkpoint: cpSnap, Logs: batch})
+				var hbResp types.LeaseHeartbeatResponse
+				err := a.postMTLS(ctx, fmt.Sprintf("/api/v1/worker/leases/%d/heartbeat", lease.ID), body, &hbResp)
+				if err != nil || hbResp.Cancel {
+					a.triggerPreemption("lease_lost_or_canceled")
+					return
+				}
+			}
+		}
+	}()
+
+	grace := time.Duration(cfg.Consent.GracePeriodSec) * time.Second
+	if grace <= 0 {
+		grace = 10 * time.Second
+	}
+
+	res, err := ad.Run(ctx, &adapters.ExecutionContext{
+		Job:        job,
+		Lease:      lease,
+		WorkDir:    workDir,
+		StagingDir: stagingDir,
+		YieldFile:  filepath.Join(stagingDir, ".yield"),
+		YieldCh:    yieldCh,
+		PathMapper: a.mapper,
+		ModelCache: a.modelCache,
+		ProcRunner: a.procRunner,
+		Limits: procgroup.Limits{
+			CPUPercent:  cfg.Consent.CPUPercentCap,
+			MemoryMB:    cfg.Consent.MemoryMBCap,
+			GracePeriod: grace,
+		},
+		RestrictedWindowsUser: cfg.RestrictedWindowsUser,
+		LogFunc:               logFn,
+		CheckpointFunc:        cpFn,
+	})
+
+	close(hbStop)
+	<-hbDone
+
+	logMu.Lock()
+	remainingLogs := logs
+	logs = nil
+	logMu.Unlock()
+	cpMu.Lock()
+	finalCP := latestCP
+	cpMu.Unlock()
+
+	if errors.Is(err, adapters.ErrYielded) || (res != nil && res.Yielded) {
+		a.activeMu.Lock()
+		reason := a.yieldReason
+		a.activeMu.Unlock()
+		if reason == "" {
+			reason = "owner_activity"
+		}
+		if res != nil && len(res.Checkpoint) > 0 {
+			finalCP = res.Checkpoint
+		}
+		a.reportYield(ctx, lease.ID, reason, finalCP, remainingLogs)
+		_ = os.RemoveAll(stagingDir)
+		return
+	}
+	if err != nil {
+		a.reportFail(ctx, lease.ID, err.Error(), true, remainingLogs)
+		_ = os.RemoveAll(stagingDir)
+		return
+	}
+
+	// Upload small HTTP artifacts before committing completion.
+	if res.Manifest != nil && res.Manifest.Kind == "small_http" {
+		for _, ent := range res.Manifest.Entries {
+			full := filepath.Join(res.StagingDir, filepath.FromSlash(ent.RelPath))
+			data, rErr := os.ReadFile(full)
+			if rErr != nil {
+				a.reportFail(ctx, lease.ID, "read artifact: "+rErr.Error(), true, remainingLogs)
+				return
+			}
+			u := fmt.Sprintf("/api/v1/worker/leases/%d/artifacts?name=%s", lease.ID, url.QueryEscape(ent.RelPath))
+			if err := a.postRawMTLS(ctx, u, data); err != nil {
+				a.reportFail(ctx, lease.ID, "upload artifact: "+err.Error(), true, remainingLogs)
+				return
+			}
+		}
+	}
+
+	compBody, _ := json.Marshal(types.CompleteRequest{Manifest: res.Manifest, Logs: remainingLogs})
+	if err := a.postMTLS(ctx, fmt.Sprintf("/api/v1/worker/leases/%d/complete", lease.ID), compBody, nil); err != nil {
+		log.Printf("complete lease %d rejected: %v", lease.ID, err)
+	}
+	_ = os.RemoveAll(stagingDir)
+}
+
+func (a *Agent) reportYield(ctx context.Context, leaseID int64, reason string, cp json.RawMessage, logs []types.LogChunk) {
+	body, _ := json.Marshal(types.YieldRequest{Reason: reason, Checkpoint: cp, Logs: logs})
+	_ = a.postMTLS(ctx, fmt.Sprintf("/api/v1/worker/leases/%d/yield", leaseID), body, nil)
+}
+
+func (a *Agent) reportFail(ctx context.Context, leaseID int64, errMsg string, retryable bool, logs []types.LogChunk) {
+	body, _ := json.Marshal(types.FailRequest{Error: errMsg, Retryable: retryable, Logs: logs})
+	_ = a.postMTLS(ctx, fmt.Sprintf("/api/v1/worker/leases/%d/fail", leaseID), body, nil)
+}
+
+func (a *Agent) postMTLS(ctx context.Context, path string, body []byte, out any) error {
+	a.cfgMu.RLock()
+	baseURL := a.cfg.CoordinatorURL
+	a.cfgMu.RUnlock()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+path, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return ErrRevoked
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	if out != nil && len(data) > 0 {
+		return json.Unmarshal(data, out)
+	}
+	return nil
+}
+
+func (a *Agent) postRawMTLS(ctx context.Context, path string, data []byte) error {
+	a.cfgMu.RLock()
+	baseURL := a.cfg.CoordinatorURL
+	a.cfgMu.RUnlock()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+path, bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	respData, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return ErrRevoked
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respData)))
+	}
+	return nil
+}

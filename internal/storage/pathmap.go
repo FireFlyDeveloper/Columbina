@@ -1,0 +1,409 @@
+package storage
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"columbina/internal/types"
+)
+
+const (
+	ShareScheme    = "share://"
+	PromotedMarker = ".columbina_promoted"
+)
+
+var (
+	ErrNotSharedPath    = errors.New("path must use share://<mount>/... logical shared storage URI")
+	ErrMountNotMapped   = errors.New("logical storage mount is not mapped on this host")
+	ErrPathTraversal    = errors.New("path escapes root boundary")
+	ErrAlreadyPromoted  = errors.New("destination already has promoted outputs")
+	ErrManifestMismatch = errors.New("output manifest verification failed")
+)
+
+// PathMapper maps logical shared storage mount names (e.g. "media") to local OS paths.
+type PathMapper struct {
+	mounts map[string]string
+}
+
+// NewPathMapper constructs a PathMapper with cleaned absolute mount roots.
+func NewPathMapper(mounts map[string]string) *PathMapper {
+	clean := make(map[string]string, len(mounts))
+	for k, v := range mounts {
+		key := strings.ToLower(strings.TrimSpace(k))
+		val := strings.TrimSpace(v)
+		if key == "" || val == "" {
+			continue
+		}
+		clean[key] = filepath.Clean(val)
+	}
+	return &PathMapper{mounts: clean}
+}
+
+// MountNames returns a sorted list of configured logical mount names.
+func (m *PathMapper) MountNames() []string {
+	if m == nil {
+		return nil
+	}
+	names := make([]string, 0, len(m.mounts))
+	for k := range m.mounts {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// AvailableMountNames returns sorted logical mount names that currently exist as directories on disk.
+func (m *PathMapper) AvailableMountNames() []string {
+	if m == nil {
+		return nil
+	}
+	names := make([]string, 0, len(m.mounts))
+	for k, root := range m.mounts {
+		if st, err := os.Stat(root); err == nil && st.IsDir() {
+			names = append(names, k)
+		}
+	}
+	sort.Strings(names)
+	return names
+}
+
+// MountRoot returns the local root directory for a logical mount name.
+func (m *PathMapper) MountRoot(mountName string) (string, bool) {
+	if m == nil {
+		return "", false
+	}
+	root, ok := m.mounts[strings.ToLower(strings.TrimSpace(mountName))]
+	return root, ok
+}
+
+// AllRoots returns a copy of all configured mount root paths.
+func (m *PathMapper) AllRoots() map[string]string {
+	out := make(map[string]string)
+	if m == nil {
+		return out
+	}
+	for k, v := range m.mounts {
+		out[k] = v
+	}
+	return out
+}
+
+// ParseLogicalURI parses "share://<mount>/<rel>" without resolving to disk.
+func ParseLogicalURI(logicalPath string) (mountName string, relPath string, err error) {
+	raw := strings.TrimSpace(logicalPath)
+	if !strings.HasPrefix(raw, ShareScheme) {
+		return "", "", fmt.Errorf("%w: %q", ErrNotSharedPath, logicalPath)
+	}
+	rest := strings.TrimPrefix(raw, ShareScheme)
+	// Normalize Windows separators if someone wrote them.
+	rest = strings.ReplaceAll(rest, "\\", "/")
+	if rest == "" {
+		return "", "", fmt.Errorf("%w: empty mount in %q", ErrNotSharedPath, logicalPath)
+	}
+	parts := strings.SplitN(rest, "/", 2)
+	mountName = strings.ToLower(strings.TrimSpace(parts[0]))
+	if mountName == "" || mountName == "." || mountName == ".." {
+		return "", "", fmt.Errorf("%w: invalid mount %q", ErrNotSharedPath, mountName)
+	}
+	if len(parts) == 2 {
+		relPath = strings.TrimLeft(parts[1], "/")
+	}
+	// Reject traversal segments before joining.
+	if relPath != "" {
+		for _, seg := range strings.Split(relPath, "/") {
+			if seg == ".." {
+				return "", "", fmt.Errorf("%w: %q", ErrPathTraversal, logicalPath)
+			}
+		}
+	}
+	return mountName, relPath, nil
+}
+
+// Resolve translates share://<mount>/<rel> to a safe local filesystem path, failing closed
+// if the mount is unmapped or if the path attempts traversal outside the mount root.
+func (m *PathMapper) Resolve(logicalPath string) (mountName, localPath, relPath string, err error) {
+	mountName, relPath, err = ParseLogicalURI(logicalPath)
+	if err != nil {
+		return "", "", "", err
+	}
+	root, ok := m.MountRoot(mountName)
+	if !ok {
+		return "", "", "", fmt.Errorf("%w: %q", ErrMountNotMapped, mountName)
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", "", "", fmt.Errorf("abs mount root: %w", err)
+	}
+	joined := absRoot
+	if relPath != "" {
+		joined = filepath.Join(absRoot, filepath.FromSlash(relPath))
+	}
+	absJoined, err := filepath.Abs(joined)
+	if err != nil {
+		return "", "", "", fmt.Errorf("abs target path: %w", err)
+	}
+	relCheck, err := filepath.Rel(absRoot, absJoined)
+	if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) {
+		return "", "", "", fmt.Errorf("%w: %q escapes %q", ErrPathTraversal, logicalPath, absRoot)
+	}
+	return mountName, absJoined, filepath.ToSlash(relPath), nil
+}
+
+// VerifyMounts verifies every required logical mount is mapped and accessible as a directory.
+func (m *PathMapper) VerifyMounts(required []string) error {
+	for _, req := range required {
+		name := strings.ToLower(strings.TrimSpace(req))
+		if name == "" {
+			continue
+		}
+		root, ok := m.MountRoot(name)
+		if !ok {
+			return fmt.Errorf("%w: %q", ErrMountNotMapped, name)
+		}
+		st, err := os.Stat(root)
+		if err != nil {
+			return fmt.Errorf("mount %q (%s) inaccessible: %w", name, root, err)
+		}
+		if !st.IsDir() {
+			return fmt.Errorf("mount %q (%s) is not a directory", name, root)
+		}
+	}
+	return nil
+}
+
+// StagingDir returns the lease-scoped fencing directory path: <baseDir>/.staging/<jobID>_<leaseID>.
+func StagingDir(baseDir, jobID string, leaseID int64) string {
+	return filepath.Join(baseDir, ".staging", fmt.Sprintf("%s_%d", sanitizeToken(jobID), leaseID))
+}
+
+// StagingRelPath returns the relative staging path string recorded on leases.
+func StagingRelPath(jobID string, leaseID int64) string {
+	return filepath.ToSlash(filepath.Join(".staging", fmt.Sprintf("%s_%d", sanitizeToken(jobID), leaseID)))
+}
+
+func sanitizeToken(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "unknown"
+	}
+	return b.String()
+}
+
+// BuildManifest walks stagingDir and builds a SHA-256 verified OutputManifest.
+func BuildManifest(jobID string, leaseID int64, stagingDir, kind, logicalBase, destDir string) (*types.OutputManifest, error) {
+	absStaging, err := filepath.Abs(stagingDir)
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]types.ArtifactEntry, 0)
+	err = filepath.WalkDir(absStaging, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		// Skip internal staging metadata marker.
+		if d.Name() == PromotedMarker {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink %q not allowed in staging", ErrPathTraversal, d.Name())
+		}
+		rel, err := filepath.Rel(absStaging, path)
+		if err != nil {
+			return err
+		}
+		if rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			return fmt.Errorf("%w: %q", ErrPathTraversal, rel)
+		}
+		digest, size, err := FileSHA256(path)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		logicalPath := ""
+		if logicalBase != "" {
+			logicalPath = strings.TrimRight(logicalBase, "/") + "/" + relSlash
+		}
+		entries = append(entries, types.ArtifactEntry{
+			Name:        relSlash,
+			Kind:        kind,
+			RelPath:     relSlash,
+			LogicalPath: logicalPath,
+			SizeBytes:   size,
+			SHA256:      digest,
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("build manifest: %w", err)
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].RelPath < entries[j].RelPath })
+	return &types.OutputManifest{
+		JobID:          jobID,
+		LeaseID:        leaseID,
+		Kind:           kind,
+		DestinationDir: destDir,
+		StagingLogical: logicalBase,
+		Entries:        entries,
+		CreatedAt:      time.Now().UTC(),
+	}, nil
+}
+
+// VerifyManifest validates every artifact listed in manifest exists inside stagingDir,
+// does not escape stagingDir (via .. or symlinks), and matches exact byte size and SHA-256 digest.
+func VerifyManifest(stagingDir string, manifest *types.OutputManifest) error {
+	if manifest == nil {
+		return fmt.Errorf("%w: nil manifest", ErrManifestMismatch)
+	}
+	absStaging, err := filepath.Abs(stagingDir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range manifest.Entries {
+		if entry.RelPath == "" {
+			return fmt.Errorf("%w: empty rel_path", ErrManifestMismatch)
+		}
+		cleanRel := filepath.Clean(filepath.FromSlash(entry.RelPath))
+		if filepath.IsAbs(cleanRel) || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(os.PathSeparator)) {
+			return fmt.Errorf("%w: %q", ErrPathTraversal, entry.RelPath)
+		}
+		full := filepath.Join(absStaging, cleanRel)
+		relCheck, err := filepath.Rel(absStaging, full)
+		if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) {
+			return fmt.Errorf("%w: %q", ErrPathTraversal, entry.RelPath)
+		}
+		lst, err := os.Lstat(full)
+		if err != nil {
+			return fmt.Errorf("%w: missing artifact %q: %v", ErrManifestMismatch, entry.RelPath, err)
+		}
+		if lst.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink artifact %q forbidden", ErrPathTraversal, entry.RelPath)
+		}
+		if !lst.Mode().IsRegular() {
+			return fmt.Errorf("%w: non-regular artifact %q", ErrManifestMismatch, entry.RelPath)
+		}
+		digest, size, err := FileSHA256(full)
+		if err != nil {
+			return fmt.Errorf("%w: hash %q: %v", ErrManifestMismatch, entry.RelPath, err)
+		}
+		if size != entry.SizeBytes {
+			return fmt.Errorf("%w: size mismatch for %q: got %d want %d", ErrManifestMismatch, entry.RelPath, size, entry.SizeBytes)
+		}
+		if !strings.EqualFold(digest, entry.SHA256) {
+			return fmt.Errorf("%w: sha256 mismatch for %q: got %s want %s", ErrManifestMismatch, entry.RelPath, digest, entry.SHA256)
+		}
+	}
+	return nil
+}
+
+// AtomicPromote verifies the manifest inside stagingDir, ensures destDir has not already
+// been promoted, atomically moves each artifact into destDir, writes a promotion marker,
+// and cleans up the staging directory.
+func AtomicPromote(stagingDir, destDir string, manifest *types.OutputManifest) error {
+	if err := VerifyManifest(stagingDir, manifest); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return fmt.Errorf("create dest dir: %w", err)
+	}
+	markerPath := filepath.Join(destDir, PromotedMarker)
+	if _, err := os.Stat(markerPath); err == nil {
+		return fmt.Errorf("%w: %s", ErrAlreadyPromoted, destDir)
+	}
+
+	absStaging, _ := filepath.Abs(stagingDir)
+	absDest, _ := filepath.Abs(destDir)
+
+	for _, entry := range manifest.Entries {
+		src := filepath.Join(absStaging, filepath.FromSlash(entry.RelPath))
+		dst := filepath.Join(absDest, filepath.FromSlash(entry.RelPath))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return fmt.Errorf("create artifact parent dir: %w", err)
+		}
+		if err := os.Rename(src, dst); err != nil {
+			// Cross-device fallback only if Rename fails with EXDEV-style error: copy to temp + atomic rename.
+			if cpErr := copyAndAtomicRename(src, dst); cpErr != nil {
+				return fmt.Errorf("promote %q: rename=%v fallback=%v", entry.RelPath, err, cpErr)
+			}
+			_ = os.Remove(src)
+		}
+	}
+
+	markerContent := fmt.Sprintf("job_id=%s\nlease_id=%d\npromoted_at=%s\n",
+		manifest.JobID, manifest.LeaseID, time.Now().UTC().Format(time.RFC3339Nano))
+	tmpMarker := markerPath + ".tmp"
+	if err := os.WriteFile(tmpMarker, []byte(markerContent), 0o644); err != nil {
+		return fmt.Errorf("write promoted marker tmp: %w", err)
+	}
+	if err := os.Rename(tmpMarker, markerPath); err != nil {
+		_ = os.Remove(tmpMarker)
+		return fmt.Errorf("commit promoted marker: %w", err)
+	}
+	_ = os.RemoveAll(absStaging)
+	return nil
+}
+
+func copyAndAtomicRename(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	tmp := dst + ".columbina_tmp"
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		out.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// FileSHA256 computes the lowercase hex SHA-256 digest and byte size of a file.
+func FileSHA256(path string) (string, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", 0, err
+	}
+	return hex.EncodeToString(h.Sum(nil)), n, nil
+}

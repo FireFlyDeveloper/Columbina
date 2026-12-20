@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Columbina — LAN-First Compute Pool</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">C</div>
+      <div>
+        <h1>Columbina</h1>
+        <p class="subtitle">LAN-First Consent-Based Compute Pool</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span id="ca-fp" class="badge badge-mono" title="Local CA SHA-256 fingerprint">CA: loading…</span>
+      <button type="button" class="btn btn-primary" id="btn-open-pair">Pair Worker</button>
+      <button type="button" class="btn btn-secondary" id="btn-open-job">Submit Job</button>
+    </div>
+  </header>
+
+  <nav class="subnav" aria-label="Dashboard sections">
+    <a href="#overview">Overview</a>
+    <a href="#workers">Workers</a>
+    <a href="#jobs">Jobs</a>
+    <a href="#services">Live Services</a>
+    <a href="#audit">Audit &amp; Maintenance</a>
+  </nav>
+
+  <main class="container">
+    <div id="outage-banner" class="alert alert-warning" role="alert" hidden></div>
+
+    <section id="overview" class="section" aria-labelledby="overview-heading">
+      <h2 id="overview-heading" class="section-title">Cluster Overview</h2>
+      <div class="metrics-grid">
+        <article class="metric-card">
+          <span class="metric-label">Paired Workers</span>
+          <strong id="m-workers-total" class="metric-value">0</strong>
+          <span id="m-workers-sub" class="metric-sub">0 idle · 0 busy · 0 paused</span>
+        </article>
+        <article class="metric-card">
+          <span class="metric-label">Queue Depth</span>
+          <strong id="m-jobs-queued" class="metric-value">0</strong>
+          <span id="m-jobs-running" class="metric-sub">0 leased / running</span>
+        </article>
+        <article class="metric-card">
+          <span class="metric-label">Completed Jobs</span>
+          <strong id="m-jobs-completed" class="metric-value">0</strong>
+          <span id="m-jobs-failed" class="metric-sub">0 failed</span>
+        </article>
+        <article class="metric-card">
+          <span class="metric-label">Log Retention</span>
+          <strong id="m-retention" class="metric-value">14d</strong>
+          <span class="metric-sub">Job metadata kept indefinitely</span>
+        </article>
+      </div>
+    </section>
+
+    <section id="workers" class="section" aria-labelledby="workers-heading">
+      <div class="section-header">
+        <h2 id="workers-heading" class="section-title">Paired Workers &amp; Consent State</h2>
+        <span class="hint">Local owner activity always wins</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Worker</th>
+              <th>Platform</th>
+              <th>Status</th>
+              <th>Consent &amp; Caps</th>
+              <th>GPU Policy</th>
+              <th>Idle State</th>
+              <th>Mounts / Sandbox</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="workers-tbody">
+            <tr><td colspan="8" class="empty">No paired workers yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="jobs" class="section" aria-labelledby="jobs-heading">
+      <div class="section-header">
+        <h2 id="jobs-heading" class="section-title">Durable Job Queue</h2>
+        <span class="hint">Monotonic lease fencing &amp; atomic promotion</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Job</th>
+              <th>Family</th>
+              <th>Status</th>
+              <th>Active Lease</th>
+              <th>Attempts</th>
+              <th>Updated</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="jobs-tbody">
+            <tr><td colspan="7" class="empty">No jobs submitted yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="services" class="section" aria-labelledby="services-heading">
+      <div class="section-header">
+        <h2 id="services-heading" class="section-title">Optional Always-On Services</h2>
+        <span class="hint">Disabled by default; single replicas warn of outage risk</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Service</th>
+              <th>Enabled</th>
+              <th>Healthy</th>
+              <th>Draining</th>
+              <th>Failover Warning</th>
+            </tr>
+          </thead>
+          <tbody id="services-tbody">
+            <tr><td colspan="5" class="empty">No live services enabled.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="audit" class="section" aria-labelledby="audit-heading">
+      <div class="section-header">
+        <h2 id="audit-heading" class="section-title">Audit Log &amp; Maintenance</h2>
+        <div class="inline-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-backup">SQLite Backup</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-prune">Prune Old Logs</button>
+        </div>
+      </div>
+      <div id="maint-status" class="hint" aria-live="polite"></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Actor</th>
+              <th>Action</th>
+              <th>Target</th>
+              <th>Details</th>
+            </tr>
+          </thead>
+          <tbody id="audit-tbody">
+            <tr><td colspan="5" class="empty">No audit events recorded yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- Native modal dialog: Pair Worker (no redundant role="dialog" / aria-modal) -->
+  <dialog id="dlg-pair" aria-labelledby="dlg-pair-title">
+    <h1 id="dlg-pair-title" class="dialog-title">Generate One-Time Pairing Token</h1>
+    <form id="form-pair" class="dialog-form">
+      <label class="field">
+        <span>Device label</span>
+        <input type="text" name="label" required placeholder="e.g. desk-win-01" autofocus>
+      </label>
+      <label class="field">
+        <span>Token TTL (minutes)</span>
+        <input type="number" name="ttl_minutes" min="1" max="60" value="10" required>
+      </label>
+      <div id="pair-result" class="code-box" hidden></div>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-secondary" id="btn-pair-close">Close</button>
+        <button type="submit" class="btn btn-primary">Generate Token</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Native modal dialog: Submit Job -->
+  <dialog id="dlg-job" aria-labelledby="dlg-job-title">
+    <h1 id="dlg-job-title" class="dialog-title">Submit Compute Job</h1>
+    <form id="form-job" class="dialog-form">
+      <label class="field">
+        <span>Job name</span>
+        <input type="text" name="name" required placeholder="sample-ci-tests" autofocus>
+      </label>
+      <label class="field">
+        <span>Workload family</span>
+        <select name="family" id="job-family">
+          <option value="ci_dev">CI / Dev (sandboxed)</option>
+          <option value="ai">AI (batch / LRU model cache)</option>
+          <option value="media">Media (shared storage)</option>
+          <option value="data_batch">Data / Batch (shared storage)</option>
+          <option value="large_files">Large Files (strict locality)</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>Spec JSON</span>
+        <textarea name="spec" id="job-spec" rows="8" required spellcheck="false"></textarea>
+      </label>
+      <div id="job-error" class="form-error" hidden></div>
+      <div class="dialog-actions">
+        <button type="button" class="btn btn-secondary" id="btn-job-cancel">Cancel</button>
+        <button type="submit" class="btn btn-primary">Enqueue Job</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Native modal dialog: Revoke Confirmation (autofocus safe Cancel button) -->
+  <dialog id="dlg-revoke" aria-labelledby="dlg-revoke-title">
+    <h1 id="dlg-revoke-title" class="dialog-title">Revoke Worker Certificate?</h1>
+    <p id="revoke-desc" class="dialog-copy"></p>
+    <form method="dialog" class="dialog-actions">
+      <button value="cancel" class="btn btn-secondary" autofocus>Cancel</button>
+      <button value="confirm" class="btn btn-danger">Revoke Immediately</button>
+    </form>
+  </dialog>
+
+  <!-- Native modal dialog: Job Inspector -->
+  <dialog id="dlg-inspect" class="dialog-wide" aria-labelledby="dlg-inspect-title">
+    <h1 id="dlg-inspect-title" class="dialog-title">Job Details</h1>
+    <pre id="inspect-content" class="code-box code-scroll"></pre>
+    <form method="dialog" class="dialog-actions">
+      <button value="close" class="btn btn-secondary" autofocus>Close</button>
+    </form>
+  </dialog>
+
+  <script src="/app.js"></script>
+</body>
+</html>
