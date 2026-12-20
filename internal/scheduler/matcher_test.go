@@ -243,3 +243,93 @@ func TestAllowDispatchPolicies(t *testing.T) {
 		t.Fatal("expected invalid execution policy rejection")
 	}
 }
+
+func TestMatchResourcePressureAndFallback(t *testing.T) {
+	now := time.Now().UTC()
+	baseJob := &types.Job{
+		CreatedAt: now,
+		UpdatedAt: now,
+		Requirements: types.JobRequirements{
+			OS: "linux",
+		},
+	}
+
+	// Legacy worker without LiveResourcesSampled is never falsely rejected.
+	legacy := baseWorker(now)
+	legacy.Capabilities.LiveResourcesSampled = false
+	legacy.Capabilities.CPUUsagePercent = 99
+	legacy.Capabilities.AvailableRAMMB = 100
+	if ok, reasons := Match(legacy, baseJob, now, 30*time.Second); !ok {
+		t.Fatalf("expected legacy unsampled worker to match, got %v", reasons)
+	}
+
+	// Healthy sampled worker matches.
+	healthy := baseWorker(now)
+	healthy.ID = "wrk_local_healthy"
+	healthy.Capabilities.IsLocal = true
+	healthy.Capabilities.LiveResourcesSampled = true
+	healthy.Capabilities.CPUUsagePercent = 25
+	healthy.Capabilities.AvailableRAMMB = 8192
+	healthy.Capabilities.FreeDiskMB = 10240
+	if ok, reasons := Match(healthy, baseJob, now, 30*time.Second); !ok {
+		t.Fatalf("expected healthy sampled worker to match, got %v", reasons)
+	}
+
+	// High host CPU (>= 90%) rejected.
+	highCPU := *healthy
+	highCPU.Capabilities.CPUUsagePercent = 92
+	if ok, _ := Match(&highCPU, baseJob, now, 30*time.Second); ok {
+		t.Fatal("expected high host CPU rejection")
+	}
+
+	// High host RAM (>= 90%) rejected.
+	highRAM := *healthy
+	highRAM.Capabilities.AvailableRAMMB = 1000 // 15384/16384 = 93% used
+	if ok, _ := Match(&highRAM, baseJob, now, 30*time.Second); ok {
+		t.Fatal("expected high host RAM rejection")
+	}
+
+	// Low free disk (< 512 MB safety floor) rejected even with no job MinFreeDiskMB.
+	lowDisk := *healthy
+	lowDisk.Capabilities.FreeDiskMB = 256
+	if ok, _ := Match(&lowDisk, baseJob, now, 30*time.Second); ok {
+		t.Fatal("expected low free disk safety floor rejection")
+	}
+
+	// Job MinRAMMB rejected against AvailableRAMMB even when total RAMMB suffices.
+	lowAvail := *healthy
+	lowAvail.Capabilities.AvailableRAMMB = 2048 // 87% used, passes 90% host pressure check
+	ramJob := *baseJob
+	ramJob.Requirements.MinRAMMB = 4096
+	if ok, _ := Match(&lowAvail, &ramJob, now, 30*time.Second); ok {
+		t.Fatal("expected insufficient available RAM rejection")
+	}
+
+	// Under prefer_remote, overloaded remote worker is skipped and falls back to healthy local after fallbackWait.
+	remoteOverloaded := baseWorker(now)
+	remoteOverloaded.ID = "wrk_remote_hot"
+	remoteOverloaded.Capabilities.LiveResourcesSampled = true
+	remoteOverloaded.Capabilities.CPUUsagePercent = 95
+	remoteOverloaded.Capabilities.AvailableRAMMB = 8192
+	remoteOverloaded.Capabilities.FreeDiskMB = 10240
+
+	cfg := RoutingConfig{
+		DefaultPolicy:      types.PolicyPreferRemote,
+		DefaultFallbackSec: 10,
+		StaleWorkerAfter:   20 * time.Second,
+	}
+	all := []types.Worker{*remoteOverloaded, *healthy}
+	if ok, _ := AllowDispatch(remoteOverloaded, baseJob, all, cfg, now); ok {
+		t.Fatal("expected overloaded remote worker rejected by AllowDispatch")
+	}
+	agedJob := *baseJob
+	agedJob.CreatedAt = now.Add(-12 * time.Second)
+	agedJob.UpdatedAt = agedJob.CreatedAt
+	if ok, reasons := AllowDispatch(healthy, &agedJob, all, cfg, now); !ok {
+		t.Fatalf("expected healthy local worker fallback after wait, got %v", reasons)
+	}
+	// Overloaded local worker is also rejected.
+	if ok, _ := AllowDispatch(&highCPU, &agedJob, []types.Worker{*remoteOverloaded, highCPU}, cfg, now); ok {
+		t.Fatal("expected overloaded local worker rejected")
+	}
+}

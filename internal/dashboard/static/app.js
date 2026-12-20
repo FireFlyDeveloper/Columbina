@@ -252,13 +252,29 @@
       const idle = w.idle || {};
       const mounts = (cap.storage_mounts || []).join(', ') || 'none';
       const sb = (cap.sandbox_backends || []).join(', ') || 'none';
+      let overloaded = false;
+      if (cap.live_resources_sampled) {
+        const maxCPU = con.max_host_cpu_percent || 90;
+        const maxRAM = con.max_host_ram_percent || 90;
+        const minDisk = con.min_free_disk_mb || 512;
+        if (maxCPU < 100 && (cap.cpu_usage_percent || 0) >= maxCPU) overloaded = true;
+        if ((cap.ram_mb || 0) > 0 && maxRAM < 100) {
+          const avail = Math.max(0, Math.min(cap.ram_mb, cap.available_ram_mb || 0));
+          if (Math.floor(((cap.ram_mb - avail) * 100) / cap.ram_mb) >= maxRAM) overloaded = true;
+        }
+        if (minDisk > 0 && (cap.free_disk_mb || 0) < minDisk) overloaded = true;
+      }
+      const resLine = cap.live_resources_sampled
+        ? `<div class="hint" title="${esc(cap.available_ram_mb ?? 0)} of ${esc(cap.ram_mb || 0)} MB RAM available">CPU ${esc(cap.cpu_usage_percent ?? 0)}%, ${esc(cap.available_ram_mb ?? 0)} MB free</div>`
+        : `<div class="hint">${cap.cpu_cores || 0}c, ${cap.ram_mb || 0} MB</div>`;
+      const loadBadge = overloaded ? '<span class="badge badge-warn">high load</span>' : '';
       const action = w.status === 'revoked'
         ? '<span class="hint">revoked</span>'
         : `<button type="button" class="btn btn-danger btn-sm" data-revoke="${esc(w.id)}" data-name="${esc(w.name)}">Revoke</button>`;
       return `<tr>
         <td><strong>${esc(w.name)}</strong>${cap.is_local ? ' <span class="badge badge-info">local</span>' : ''}<div class="hint mono">${esc(w.id)}</div></td>
-        <td class="mono">${esc(w.os)}/${esc(w.arch)}<div class="hint">${cap.cpu_cores || 0}c, ${cap.ram_mb || 0} MB</div></td>
-        <td>${statusBadge(w.status)}</td>
+        <td class="mono">${esc(w.os)}/${esc(w.arch)}${resLine}</td>
+        <td><div class="status-stack">${statusBadge(w.status)}${loadBadge}</div></td>
         <td>opt-in: <strong>${con.opted_in ? 'yes' : 'no'}</strong><div class="hint">CPU ${con.cpu_percent_cap || 0}%, RAM ${con.memory_mb_cap || 0} MB</div></td>
         <td><span class="badge">${esc(con.gpu_policy || 'idle_only')}</span></td>
         <td class="mono">${idle.is_idle ? 'idle' : 'active'} (${idle.idle_seconds || 0}s)<div class="hint">${esc(idle.source || '')}${idle.in_quiet_hours ? ', quiet hours' : ''}</div></td>

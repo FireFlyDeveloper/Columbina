@@ -107,9 +107,31 @@ func TestDesktopAppLifecycle(t *testing.T) {
 	})
 
 	// 4. Enable opt-in & start worker, then pause & resume.
-	putJSON(t, base+"/api/app/worker/config", map[string]any{"opted_in": true, "assume_idle": true})
+	putJSON(t, base+"/api/app/worker/config", map[string]any{
+		"opted_in":             true,
+		"assume_idle":          true,
+		"max_host_cpu_percent": 85,
+		"max_host_ram_percent": 88,
+		"min_free_disk_mb":     1024,
+	})
 	postJSON(t, base+"/api/app/worker/start", nil)
 	time.Sleep(300 * time.Millisecond)
+
+	stateCheck := getJSON(t, base+"/api/app/state")
+	wCheck := stateCheck["worker"].(map[string]any)
+	wConsent := wCheck["config"].(map[string]any)["consent"].(map[string]any)
+	if int(wConsent["max_host_cpu_percent"].(float64)) != 85 ||
+		int(wConsent["max_host_ram_percent"].(float64)) != 88 ||
+		int(wConsent["min_free_disk_mb"].(float64)) != 1024 {
+		t.Fatalf("unexpected persisted worker pressure limits: %+v", wConsent)
+	}
+	wCaps := wCheck["capabilities"].(map[string]any)
+	if sampled, _ := wCaps["live_resources_sampled"].(bool); !sampled {
+		t.Fatalf("expected live_resources_sampled=true in capabilities, got %+v", wCaps)
+	}
+	if _, ok := wCaps["available_ram_mb"]; !ok {
+		t.Fatalf("expected available_ram_mb in capabilities, got %+v", wCaps)
+	}
 
 	postJSON(t, base+"/api/app/worker/pause", nil)
 	stateAfterPause := getJSON(t, base+"/api/app/state")

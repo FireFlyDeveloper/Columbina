@@ -84,6 +84,15 @@ func LoadConfig(dataDir string) (Config, error) {
 	if cfg.Consent.GPUPolicy == "" {
 		cfg.Consent.GPUPolicy = types.GPUPolicyIdleOnly
 	}
+	if cfg.Consent.MaxHostCPUPercent <= 0 {
+		cfg.Consent.MaxHostCPUPercent = 90
+	}
+	if cfg.Consent.MaxHostRAMPercent <= 0 {
+		cfg.Consent.MaxHostRAMPercent = 90
+	}
+	if cfg.Consent.MinFreeDiskMB <= 0 {
+		cfg.Consent.MinFreeDiskMB = 512
+	}
 	if cfg.HeartbeatIntervalSec <= 0 {
 		cfg.HeartbeatIntervalSec = 3
 	}
@@ -115,7 +124,7 @@ func SaveConfig(dataDir string, cfg Config) error {
 // heartbeats and local IPC remain sub-millisecond.
 func ProbeCapabilities(dataDir string, mapper *storage.PathMapper, modelCache *cache.LRUCache) types.CapabilityRecord {
 	hn, _ := os.Hostname()
-	ramMB, freeDiskMB := probeMemAndDisk(dataDir)
+	ramMB, availRAMMB, freeDiskMB, cpuUsagePct, sampled := probeSystemResources(dataDir)
 
 	staticProbeMu.Lock()
 	if time.Since(staticProbeAt) >= 30*time.Second || len(cachedRuntimes) == 0 && len(cachedBackends) == 0 {
@@ -135,9 +144,12 @@ func ProbeCapabilities(dataDir string, mapper *storage.PathMapper, modelCache *c
 		OS:              runtime.GOOS,
 		Arch:            runtime.GOARCH,
 		Hostname:        hn,
-		CPUCores:        runtime.NumCPU(),
-		RAMMB:           ramMB,
-		FreeDiskMB:      freeDiskMB,
+		CPUCores:             runtime.NumCPU(),
+		RAMMB:                ramMB,
+		AvailableRAMMB:       availRAMMB,
+		CPUUsagePercent:      cpuUsagePct,
+		LiveResourcesSampled: sampled,
+		FreeDiskMB:           freeDiskMB,
 		GPUs:            gpus,
 		Runtimes:        runtimes,
 		Codecs:          codecs,

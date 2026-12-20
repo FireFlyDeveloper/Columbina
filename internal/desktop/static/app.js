@@ -390,7 +390,9 @@
 
     // Capabilities
     const caps = w.capabilities || {};
-    document.getElementById('cap-cpu-ram').textContent = `${caps.cpu_cores || 0} cores, ${caps.ram_mb || 0} MB RAM`;
+    document.getElementById('cap-cpu-ram').textContent = caps.live_resources_sampled
+      ? `${caps.cpu_cores || 0} cores (${caps.cpu_usage_percent ?? 0}% load), ${caps.available_ram_mb ?? 0} / ${caps.ram_mb || 0} MB RAM free`
+      : `${caps.cpu_cores || 0} cores, ${caps.ram_mb || 0} MB RAM`;
     document.getElementById('cap-disk').textContent = `${caps.free_disk_mb || 0} MB free`;
     document.getElementById('cap-gpus').textContent = (caps.gpus || []).map((g) => `${g.name} (${g.vram_mb} MB)`).join(', ') || 'None';
     document.getElementById('cap-runtimes').textContent = (caps.runtimes || []).join(', ') || 'None';
@@ -425,6 +427,9 @@
       fw.gpu_policy.value = con.gpu_policy || 'idle_only';
       fw.disk_cache_quota_mb.value = con.disk_cache_quota_mb || 10240;
       fw.grace_period_sec.value = con.grace_period_sec || 10;
+      fw.max_host_cpu_percent.value = con.max_host_cpu_percent || 90;
+      fw.max_host_ram_percent.value = con.max_host_ram_percent || 90;
+      fw.min_free_disk_mb.value = con.min_free_disk_mb || 512;
       fw.quiet_enabled.checked = !!qh.enabled;
       fw.quiet_start.value = qh.start || '22:00';
       fw.quiet_end.value = qh.end || '07:00';
@@ -463,14 +468,38 @@
 
     const wtb = document.getElementById('workers-tbody');
     const wList = workers.workers || [];
-    wtb.innerHTML = wList.length ? wList.map((w) => `<tr>
-      <td><strong>${esc(w.name)}</strong>${w.capabilities && w.capabilities.is_local ? ' <span class="status-tag status-info">local</span>' : ''}<div class="hint mono">${esc(w.id)}</div></td>
-      <td class="mono">${esc(w.os)}/${esc(w.arch)}</td>
-      <td>${statusBadge(w.status)}</td>
+    const isHostOverloaded = (w) => {
+      const cap = w.capabilities || {};
+      if (!cap.live_resources_sampled) return false;
+      const con = w.consent || {};
+      const maxCPU = con.max_host_cpu_percent || 90;
+      const maxRAM = con.max_host_ram_percent || 90;
+      const minDisk = con.min_free_disk_mb || 512;
+      if (maxCPU < 100 && (cap.cpu_usage_percent || 0) >= maxCPU) return true;
+      if ((cap.ram_mb || 0) > 0 && maxRAM < 100) {
+        const avail = Math.max(0, Math.min(cap.ram_mb, cap.available_ram_mb || 0));
+        const usedPct = Math.floor(((cap.ram_mb - avail) * 100) / cap.ram_mb);
+        if (usedPct >= maxRAM) return true;
+      }
+      if (minDisk > 0 && (cap.free_disk_mb || 0) < minDisk) return true;
+      return false;
+    };
+
+    wtb.innerHTML = wList.length ? wList.map((w) => {
+      const cap = w.capabilities || {};
+      const liveRes = cap.live_resources_sampled
+        ? `<div class="hint mono">CPU ${esc(cap.cpu_usage_percent ?? 0)}%, ${esc(cap.available_ram_mb ?? 0)}/${esc(cap.ram_mb || 0)} MB free</div>`
+        : '';
+      const loadTag = isHostOverloaded(w) ? ' <span class="status-tag status-warn">high load</span>' : '';
+      return `<tr>
+      <td><strong>${esc(w.name)}</strong>${cap.is_local ? ' <span class="status-tag status-info">local</span>' : ''}<div class="hint mono">${esc(w.id)}</div></td>
+      <td class="mono">${esc(w.os)}/${esc(w.arch)}${liveRes}</td>
+      <td>${statusBadge(w.status)}${loadTag}</td>
       <td>opt-in: <strong>${w.consent && w.consent.opted_in ? 'yes' : 'no'}</strong><div class="hint">GPU: ${esc((w.consent && w.consent.gpu_policy) || 'idle_only')}</div></td>
       <td class="mono">${w.idle && w.idle.is_idle ? 'idle' : 'active'} (${(w.idle && w.idle.idle_seconds) || 0}s)</td>
       <td>${w.status === 'revoked' ? '<span class="hint">revoked</span>' : `<button type="button" class="btn btn-danger btn-sm" data-revoke="${esc(w.id)}" data-name="${esc(w.name)}">Revoke</button>`}</td>
-    </tr>`).join('') : '<tr><td colspan="6" class="empty">No paired workers yet. Generate a pairing token to connect a LAN PC.</td></tr>';
+    </tr>`;
+    }).join('') : '<tr><td colspan="6" class="empty">No paired workers yet. Generate a pairing token to connect a LAN PC.</td></tr>';
     wtb.querySelectorAll('[data-revoke]').forEach((btn) => {
       btn.addEventListener('click', () => {
         askConfirm('Revoke worker certificate?', `Revoking ${btn.dataset.name} immediately invalidates its mTLS certificate.`, async () => {
@@ -667,6 +696,9 @@
           gpu_policy: fd.get('gpu_policy'),
           disk_cache_quota_mb: Number(fd.get('disk_cache_quota_mb')),
           grace_period_sec: Number(fd.get('grace_period_sec')),
+          max_host_cpu_percent: Number(fd.get('max_host_cpu_percent')),
+          max_host_ram_percent: Number(fd.get('max_host_ram_percent')),
+          min_free_disk_mb: Number(fd.get('min_free_disk_mb')),
           quiet_hours: {
             enabled: !!fd.get('quiet_enabled'),
             start: String(fd.get('quiet_start') || '22:00'),

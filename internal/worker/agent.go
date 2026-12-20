@@ -571,6 +571,11 @@ func (a *Agent) pollLoop(ctx context.Context) {
 			if !cfg.Consent.OptedIn || cfg.Consent.Paused || !snap.IsIdle || snap.UserActive || snap.InQuietHours {
 				continue
 			}
+			caps := ProbeCapabilities(a.dataDir, a.mapper, a.modelCache)
+			caps.IsLocal = cfg.LocalToCoordinator
+			if overloaded, _ := scheduler.CheckResourcePressure(&types.Worker{Capabilities: caps, Consent: cfg.Consent}); overloaded {
+				continue
+			}
 			var resp types.PollResponse
 			if err := a.postMTLS(ctx, "/api/v1/worker/poll", []byte(`{}`), &resp); err != nil {
 				if errors.Is(err, ErrRevoked) {
@@ -672,11 +677,21 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 		defer close(hbDone)
 		t := time.NewTicker(hbInterval)
 		defer t.Stop()
+		pressureStrikes := 0
 		for {
 			select {
 			case <-hbStop:
 				return
 			case <-t.C:
+				if reason := criticalPressureReason(ProbeCapabilities(a.dataDir, a.mapper, a.modelCache)); reason != "" {
+					pressureStrikes++
+					if pressureStrikes >= 2 {
+						a.triggerPreemption("resource_pressure: " + reason)
+						return
+					}
+				} else {
+					pressureStrikes = 0
+				}
 				logMu.Lock()
 				batch := logs
 				logs = nil
@@ -834,4 +849,26 @@ func (a *Agent) postRawMTLS(ctx context.Context, path string, data []byte) error
 		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respData)))
 	}
 	return nil
+}
+
+func criticalPressureReason(caps types.CapabilityRecord) string {
+	if !caps.LiveResourcesSampled {
+		return ""
+	}
+	if caps.RAMMB > 0 {
+		avail := caps.AvailableRAMMB
+		if avail < 0 {
+			avail = 0
+		} else if avail > caps.RAMMB {
+			avail = caps.RAMMB
+		}
+		usedPct := ((caps.RAMMB - avail) * 100) / caps.RAMMB
+		if usedPct >= 95 && avail < 256 {
+			return fmt.Sprintf("critical host memory pressure (%d%% used, %d MB available)", usedPct, avail)
+		}
+	}
+	if caps.FreeDiskMB < 256 {
+		return fmt.Sprintf("critical low disk space (%d MB free)", caps.FreeDiskMB)
+	}
+	return ""
 }

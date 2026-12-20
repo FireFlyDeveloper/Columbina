@@ -470,6 +470,18 @@
                   <span>Preemption grace period (sec)</span>
                   <input type="number" name="grace_period_sec" min="1" max="120" value="10" required>
                 </label>
+                <label class="field">
+                  <span>Max host CPU load before skipping jobs (%)</span>
+                  <input type="number" name="max_host_cpu_percent" min="20" max="100" value="90" required>
+                </label>
+                <label class="field">
+                  <span>Max host RAM usage before skipping jobs (%)</span>
+                  <input type="number" name="max_host_ram_percent" min="20" max="100" value="90" required>
+                </label>
+                <label class="field">
+                  <span>Min free disk floor (MB)</span>
+                  <input type="number" name="min_free_disk_mb" min="128" max="1048576" value="512" required>
+                </label>
                 <label class="check-row span-2">
                   <input type="checkbox" name="quiet_enabled" id="wc-quiet-enabled">
                   <span>Enable quiet hours (refuse jobs during this local time window)</span>

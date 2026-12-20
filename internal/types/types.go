@@ -111,24 +111,30 @@ type ConsentConfig struct {
 	MemoryMBCap      int             `json:"memory_mb_cap"`
 	GPUPolicy        GPUPolicy       `json:"gpu_policy"`
 	DiskCacheQuotaMB int             `json:"disk_cache_quota_mb"`
-	QuietHours       QuietHours      `json:"quiet_hours"`
-	GracePeriodSec   int             `json:"grace_period_sec"`
-	ServicesEnabled  map[string]bool `json:"services_enabled"`
+	QuietHours        QuietHours      `json:"quiet_hours"`
+	GracePeriodSec    int             `json:"grace_period_sec"`
+	MaxHostCPUPercent int             `json:"max_host_cpu_percent,omitempty"`
+	MaxHostRAMPercent int             `json:"max_host_ram_percent,omitempty"`
+	MinFreeDiskMB     int             `json:"min_free_disk_mb,omitempty"`
+	ServicesEnabled   map[string]bool `json:"services_enabled"`
 }
 
 // DefaultConsentConfig returns conservative owner-first defaults.
 func DefaultConsentConfig() ConsentConfig {
 	return ConsentConfig{
-		OptedIn:          false,
-		Paused:           false,
-		IdleThresholdSec: 300,
-		CPUPercentCap:    50,
-		MemoryMBCap:      4096,
-		GPUPolicy:        GPUPolicyIdleOnly,
-		DiskCacheQuotaMB: 10240,
-		GracePeriodSec:   10,
-		QuietHours:       QuietHours{Enabled: false, Start: "22:00", End: "07:00"},
-		ServicesEnabled:  map[string]bool{},
+		OptedIn:           false,
+		Paused:            false,
+		IdleThresholdSec:  300,
+		CPUPercentCap:     50,
+		MemoryMBCap:       4096,
+		GPUPolicy:         GPUPolicyIdleOnly,
+		DiskCacheQuotaMB:  10240,
+		GracePeriodSec:    10,
+		MaxHostCPUPercent: 90,
+		MaxHostRAMPercent: 90,
+		MinFreeDiskMB:     512,
+		QuietHours:        QuietHours{Enabled: false, Start: "22:00", End: "07:00"},
+		ServicesEnabled:   map[string]bool{},
 	}
 }
 
@@ -144,9 +150,12 @@ type CapabilityRecord struct {
 	OS              string    `json:"os"`
 	Arch            string    `json:"arch"`
 	Hostname        string    `json:"hostname"`
-	CPUCores        int       `json:"cpu_cores"`
-	RAMMB           int       `json:"ram_mb"`
-	FreeDiskMB      int       `json:"free_disk_mb"`
+	CPUCores             int       `json:"cpu_cores"`
+	RAMMB                int       `json:"ram_mb"`
+	AvailableRAMMB       int       `json:"available_ram_mb,omitempty"`
+	CPUUsagePercent      int       `json:"cpu_usage_percent,omitempty"`
+	LiveResourcesSampled bool      `json:"live_resources_sampled,omitempty"`
+	FreeDiskMB           int       `json:"free_disk_mb"`
 	GPUs            []GPUInfo `json:"gpus"`
 	Runtimes        []string  `json:"runtimes"`
 	Codecs          []string  `json:"codecs"`

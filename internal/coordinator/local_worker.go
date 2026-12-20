@@ -99,6 +99,9 @@ func (s *Server) startLocalWorker() error {
 	cfg.Consent.CPUPercentCap = s.cfg.LocalWorkerCPUCap
 	cfg.Consent.MemoryMBCap = s.cfg.LocalWorkerMemoryMB
 	cfg.Consent.GPUPolicy = types.GPUPolicyIdleOnly
+	cfg.Consent.MaxHostCPUPercent = 90
+	cfg.Consent.MaxHostRAMPercent = 90
+	cfg.Consent.MinFreeDiskMB = 512
 	cfg.Consent.QuietHours = types.QuietHours{Enabled: false, Start: "22:00", End: "07:00"}
 	cfg.Consent.ServicesEnabled = map[string]bool{}
 	cfg.ServicePorts = map[string]int{}

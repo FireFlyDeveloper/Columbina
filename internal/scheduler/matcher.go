@@ -17,6 +17,59 @@ var validStrictSandboxBackends = []string{
 	"windows_restricted_user",
 }
 
+const (
+	// DefaultMaxHostCPUPercent skips dispatch when live host CPU usage meets or exceeds this value.
+	DefaultMaxHostCPUPercent = 90
+	// DefaultMaxHostRAMPercent skips dispatch when live host RAM usage meets or exceeds this value.
+	DefaultMaxHostRAMPercent = 90
+	// DefaultMinFreeDiskMB skips dispatch when worker free disk falls below this safety floor.
+	DefaultMinFreeDiskMB = 512
+)
+
+// CheckResourcePressure evaluates live host CPU, available RAM, and free disk against the
+// worker's consent safety limits. Legacy or synthetic workers with LiveResourcesSampled=false
+// are never falsely rejected.
+func CheckResourcePressure(worker *types.Worker) (bool, []string) {
+	if worker == nil || !worker.Capabilities.LiveResourcesSampled {
+		return false, nil
+	}
+	var reasons []string
+	cap := worker.Capabilities
+
+	maxCPU := worker.Consent.MaxHostCPUPercent
+	if maxCPU <= 0 {
+		maxCPU = DefaultMaxHostCPUPercent
+	}
+	maxRAM := worker.Consent.MaxHostRAMPercent
+	if maxRAM <= 0 {
+		maxRAM = DefaultMaxHostRAMPercent
+	}
+	minDisk := worker.Consent.MinFreeDiskMB
+	if minDisk <= 0 {
+		minDisk = DefaultMinFreeDiskMB
+	}
+
+	if maxCPU < 100 && cap.CPUUsagePercent >= maxCPU {
+		reasons = append(reasons, fmt.Sprintf("host CPU usage %d%% >= limit %d%%", cap.CPUUsagePercent, maxCPU))
+	}
+	if cap.RAMMB > 0 && maxRAM < 100 {
+		avail := cap.AvailableRAMMB
+		if avail < 0 {
+			avail = 0
+		} else if avail > cap.RAMMB {
+			avail = cap.RAMMB
+		}
+		usedPct := ((cap.RAMMB - avail) * 100) / cap.RAMMB
+		if usedPct >= maxRAM {
+			reasons = append(reasons, fmt.Sprintf("host RAM usage %d%% >= limit %d%% (%d MB available)", usedPct, maxRAM, avail))
+		}
+	}
+	if minDisk > 0 && cap.FreeDiskMB < minDisk {
+		reasons = append(reasons, fmt.Sprintf("host free disk %d MB < safety floor %d MB", cap.FreeDiskMB, minDisk))
+	}
+	return len(reasons) > 0, reasons
+}
+
 // Match performs strict fail-closed compatibility and owner-consent matching.
 // It returns true only when every constraint passes; otherwise it returns all rejection reasons.
 func Match(worker *types.Worker, job *types.Job, now time.Time, staleAfter time.Duration) (bool, []string) {
@@ -43,6 +96,12 @@ func Match(worker *types.Worker, job *types.Job, now time.Time, staleAfter time.
 	}
 	if worker.Idle.InQuietHours {
 		reasons = append(reasons, "host is in owner quiet hours")
+	}
+	if overloaded, pReasons := CheckResourcePressure(worker); overloaded {
+		reasons = append(reasons, pReasons...)
+	}
+	if worker.Capabilities.LiveResourcesSampled && job.Requirements.MinRAMMB > 0 && worker.Capabilities.AvailableRAMMB < job.Requirements.MinRAMMB {
+		reasons = append(reasons, fmt.Sprintf("insufficient available RAM MB: need %d got %d", job.Requirements.MinRAMMB, worker.Capabilities.AvailableRAMMB))
 	}
 
 	req := job.Requirements

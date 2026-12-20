@@ -6,6 +6,6 @@ import "os/exec"
 
 func hideCommandWindow(_ *exec.Cmd) {}
 
-func probeMemAndDisk(_ string) (ramMB, freeDiskMB int) {
-	return 0, 0
+func probeSystemResources(_ string) (ramMB, availRAMMB, freeDiskMB, cpuUsagePct int, sampled bool) {
+	return 0, 0, 0, 0, false
 }

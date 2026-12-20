@@ -645,9 +645,12 @@ func (c *Controller) handleWorkerConfig(w http.ResponseWriter, r *http.Request) 
 		CPUPercentCap    *int              `json:"cpu_percent_cap"`
 		MemoryMBCap      *int              `json:"memory_mb_cap"`
 		GPUPolicy        *types.GPUPolicy  `json:"gpu_policy"`
-		DiskCacheQuotaMB *int              `json:"disk_cache_quota_mb"`
-		GracePeriodSec   *int              `json:"grace_period_sec"`
-		QuietHours       *types.QuietHours `json:"quiet_hours"`
+		DiskCacheQuotaMB  *int              `json:"disk_cache_quota_mb"`
+		GracePeriodSec    *int              `json:"grace_period_sec"`
+		MaxHostCPUPercent *int              `json:"max_host_cpu_percent"`
+		MaxHostRAMPercent *int              `json:"max_host_ram_percent"`
+		MinFreeDiskMB     *int              `json:"min_free_disk_mb"`
+		QuietHours        *types.QuietHours `json:"quiet_hours"`
 		StorageMounts    map[string]string `json:"storage_mounts"`
 		ServicePorts     map[string]int    `json:"service_ports"`
 	}
@@ -696,6 +699,15 @@ func (c *Controller) handleWorkerConfig(w http.ResponseWriter, r *http.Request) 
 	}
 	if body.GracePeriodSec != nil && *body.GracePeriodSec > 0 {
 		cfg.Consent.GracePeriodSec = *body.GracePeriodSec
+	}
+	if body.MaxHostCPUPercent != nil && *body.MaxHostCPUPercent >= 20 && *body.MaxHostCPUPercent <= 100 {
+		cfg.Consent.MaxHostCPUPercent = *body.MaxHostCPUPercent
+	}
+	if body.MaxHostRAMPercent != nil && *body.MaxHostRAMPercent >= 20 && *body.MaxHostRAMPercent <= 100 {
+		cfg.Consent.MaxHostRAMPercent = *body.MaxHostRAMPercent
+	}
+	if body.MinFreeDiskMB != nil && *body.MinFreeDiskMB >= 128 && *body.MinFreeDiskMB <= 1048576 {
+		cfg.Consent.MinFreeDiskMB = *body.MinFreeDiskMB
 	}
 	if body.QuietHours != nil {
 		cfg.Consent.QuietHours = *body.QuietHours
