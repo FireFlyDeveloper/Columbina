@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/FireFlyDeveloper/Columbina/releases/tag/v0.1.0"><img src="https://img.shields.io/github/v/release/FireFlyDeveloper/Columbina?style=flat-square&color=4c9aff" alt="Latest Release"></a>
+  <a href="https://github.com/FireFlyDeveloper/Columbina/releases/latest"><img src="https://img.shields.io/github/v/release/FireFlyDeveloper/Columbina?style=flat-square&color=4c9aff" alt="Latest Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2ecc71?style=flat-square" alt="MIT License"></a>
   <img src="https://img.shields.io/badge/Go-1.24%20(CGO__ENABLED%3D0)-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.24 Zero-CGo">
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-141a23?style=flat-square" alt="Linux and Windows">
@@ -28,7 +28,7 @@
 
 ---
 
-**Columbina** is a self-hosted, LAN-first compute pool built as a single zero-CGo Go codebase producing static binaries for **Linux** and **Windows**. It pairs a main-PC coordinator (with a strictly local SQLite queue and embedded offline web dashboard) with opt-in worker agents across a trusted local network.
+**Columbina** is a self-hosted, LAN-first compute pool shipped as a **single static binary** (`columbina` / `columbina.exe`) with zero CGo dependencies for **Linux** and **Windows**. It pairs a main-PC coordinator (with a strictly local SQLite queue and embedded offline web dashboard) with opt-in worker agents across a trusted local network.
 
 > **Why Columbina?** Most distributed schedulers assume dedicated servers and always-on availability. Columbina is designed for *real desks and home/lab PCs*: explicit owner opt-in, interactive idle sensing, instant **Pause Now**, hard process-group preemption, and zero public network exposure.
 
@@ -50,12 +50,12 @@
   <img src="docs/assets/architecture.jpg" alt="Columbina Architecture Diagram" width="100%">
 </p>
 
-| Component | Binary | Responsibility |
+| Role | Subcommand | Responsibility |
 | --- | --- | --- |
-| **Coordinator** | `columbina-coordinator` | Local ECDSA CA, TLS 1.3 mTLS control plane, local-only SQLite queue, lease sweeper, log pruner, backup/restore, and embedded offline web dashboard |
-| **Worker Agent** | `columbina-worker` | Opt-in job runner with live capability probing, LRU model cache, OS sandboxing, process-group caps, and local IPC control |
-| **Tray / Companion** | `columbina-tray` | Windows interactive user-session helper (`GetLastInputInfo` → Named Pipe `\\.\pipe\columbina-worker` + **Pause Now** tray menu) & Linux Unix-socket monitor |
-| **Operator CLI** | `columbina` | Pairing tokens, worker inspection/revocation, job submission, live services, audit logs, SQLite backup/restore, inventory validation, and Ed25519 signed updates |
+| **Coordinator** | `columbina coordinator` | Local ECDSA CA, TLS 1.3 mTLS control plane, local-only SQLite queue, lease sweeper, log pruner, backup/restore, and embedded offline web dashboard |
+| **Worker Agent** | `columbina worker` | Opt-in job runner with live capability probing, LRU model cache, OS sandboxing, process-group caps, and local IPC control |
+| **Tray / Companion** | `columbina tray` | Windows interactive user-session helper (`GetLastInputInfo` → Named Pipe `\\.\pipe\columbina-worker` + **Pause Now** tray menu) & Linux Unix-socket monitor |
+| **Operator CLI** | `columbina <cmd>` | Pairing tokens, worker inspection/revocation, job submission, live services, audit logs, SQLite backup/restore, inventory validation, and Ed25519 signed updates |
 
 ---
 
@@ -89,19 +89,33 @@ Live service mode is **disabled by default**. When a worker owner explicitly opt
 
 ## Installation
 
-### Option 1: Prebuilt Static Binaries
+### Option 1: Single-File Binary Download (Recommended)
 
-Download the latest archive from [**GitHub Releases**](https://github.com/FireFlyDeveloper/Columbina/releases/tag/v0.1.0) and verify against `SHA256SUMS.txt`:
+One executable per platform (~11 MB), zero dependencies, no unzipping required. Download from [**GitHub Releases**](https://github.com/FireFlyDeveloper/Columbina/releases/latest):
+
+| Platform | Direct Download |
+| --- | --- |
+| **Linux (amd64)** | [`columbina-linux-amd64`](https://github.com/FireFlyDeveloper/Columbina/releases/latest/download/columbina-linux-amd64) |
+| **Linux (arm64)** | [`columbina-linux-arm64`](https://github.com/FireFlyDeveloper/Columbina/releases/latest/download/columbina-linux-arm64) |
+| **Windows (amd64)** | [`columbina-windows-amd64.exe`](https://github.com/FireFlyDeveloper/Columbina/releases/latest/download/columbina-windows-amd64.exe) |
+| **Windows (arm64)** | [`columbina-windows-arm64.exe`](https://github.com/FireFlyDeveloper/Columbina/releases/latest/download/columbina-windows-arm64.exe) |
 
 ```bash
-# Linux (amd64)
-curl -LO https://github.com/FireFlyDeveloper/Columbina/releases/download/v0.1.0/columbina-v0.1.0-linux-amd64.tar.gz
-curl -LO https://github.com/FireFlyDeveloper/Columbina/releases/download/v0.1.0/SHA256SUMS.txt
-sha256sum -c SHA256SUMS.txt --ignore-missing
-tar -xzf columbina-v0.1.0-linux-amd64.tar.gz
+# Linux (amd64) — download & verify
+curl -fLo columbina https://github.com/FireFlyDeveloper/Columbina/releases/latest/download/columbina-linux-amd64
+chmod +x columbina
+./columbina version
+
+# Optional SHA-256 verification
+curl -fsSLO https://github.com/FireFlyDeveloper/Columbina/releases/latest/download/SHA256SUMS.txt
+grep columbina-linux-amd64 SHA256SUMS.txt | sed 's/columbina-linux-amd64/columbina/' | sha256sum -c -
 ```
 
-Windows users can extract `columbina-v0.1.0-windows-amd64.zip` and verify its SHA-256 hash using `Get-FileHash`.
+```powershell
+# Windows (amd64) — download & verify in PowerShell
+Invoke-WebRequest -Uri "https://github.com/FireFlyDeveloper/Columbina/releases/latest/download/columbina-windows-amd64.exe" -OutFile "columbina.exe"
+.\columbina.exe version
+```
 
 ### Option 2: Build from Source
 
@@ -110,7 +124,7 @@ Requires **Go 1.24+**. Zero CGo dependencies are needed.
 ```bash
 git clone https://github.com/FireFlyDeveloper/Columbina.git
 cd Columbina
-make build        # builds bin/linux/* and bin/windows/*.exe
+make build        # produces bin/linux/columbina and bin/windows/columbina.exe
 ```
 
 ---
@@ -120,7 +134,7 @@ make build        # builds bin/linux/* and bin/windows/*.exe
 ### 1. Start the Coordinator (Main PC)
 
 ```bash
-./columbina-coordinator \
+./columbina coordinator \
   --data-dir ./data/coordinator \
   --mtls-listen 0.0.0.0:8443 \
   --admin-listen 127.0.0.1:8080 \
@@ -139,7 +153,7 @@ Open **`http://127.0.0.1:8080`** for the embedded offline LAN dashboard (no exte
 ./columbina pair-token --label worker-01 --ttl 10
 
 # On the worker PC: pair using the token (optional --ca-fingerprint pinning)
-./columbina-worker pair \
+./columbina worker pair \
   --data-dir ./data/worker \
   --coordinator https://192.168.1.10:8443 \
   --token XXXX-XXXX-XXXX-XXXX
@@ -149,7 +163,7 @@ Open **`http://127.0.0.1:8080`** for the embedded offline LAN dashboard (no exte
 
 ```bash
 # Linux
-./columbina-worker run \
+./columbina worker run \
   --data-dir ./data/worker \
   --opt-in \
   --cpu-cap 50 \
@@ -161,7 +175,7 @@ Open **`http://127.0.0.1:8080`** for the embedded offline LAN dashboard (no exte
   --share files=/mnt/files
 ```
 
-> **Windows Session 0 Note:** Windows background services cannot read interactive desktop idle time via `GetLastInputInfo`. Run `columbina-worker.exe run --require-tray` as the background service and run `columbina-tray.exe` inside the interactive desktop session. They communicate locally over `\\.\pipe\columbina-worker` for idle telemetry and the one-click **Pause Now** menu.
+> **Windows Session 0 Note:** Windows background services cannot read interactive desktop idle time via `GetLastInputInfo`. Using the same `columbina.exe`, run `columbina.exe worker run --require-tray` as the background service and run `columbina.exe tray` inside the interactive desktop session. They communicate locally over `\\.\pipe\columbina-worker` for idle telemetry and the one-click **Pause Now** menu.
 
 ### 4. Submit a Sandboxed CI Job
 
@@ -189,10 +203,7 @@ Open **`http://127.0.0.1:8080`** for the embedded offline LAN dashboard (no exte
 ```text
 Columbina/
 ├── cmd/
-│   ├── columbina/              # Operator CLI
-│   ├── columbina-coordinator/  # Main-PC coordinator server
-│   ├── columbina-worker/       # Opt-in worker agent
-│   └── columbina-tray/         # Windows tray helper & Linux IPC companion
+│   └── columbina/              # Unified single binary (coordinator, worker, tray, CLI)
 ├── internal/
 │   ├── adapters/               # ci_dev, ai, media, data_batch, large_files
 │   ├── cache/                  # Hard-quota LRU disk cache

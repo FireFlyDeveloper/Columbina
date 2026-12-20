@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
@@ -18,6 +19,8 @@ import (
 	"columbina/internal/types"
 	"columbina/internal/updater"
 )
+
+var version = "dev"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -27,6 +30,14 @@ func main() {
 	cmd := os.Args[1]
 	args := os.Args[2:]
 	switch cmd {
+	case "coordinator":
+		cmdCoordinator(args)
+	case "worker":
+		cmdWorker(args)
+	case "tray":
+		cmdTray(args)
+	case "version", "--version", "-v":
+		fmt.Printf("columbina %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 	case "status":
 		adminGet(args, "/api/v1/status")
 	case "pair-token":
@@ -70,9 +81,17 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Fprintln(os.Stderr, `Columbina operator CLI
+	fmt.Fprintln(os.Stderr, `Columbina — A LAN-First Pool of Consent-Based Compute
 
-Commands:
+Daemon & Agent Commands:
+  coordinator [flags]                  Run main-PC coordinator (mTLS, SQLite, web dashboard)
+  coordinator backup --data-dir DIR --dest PATH
+  coordinator restore --backup PATH --dest DB_PATH
+  worker <pair|run|capabilities|revoke> [flags]
+  tray [--data-dir DIR] [--ipc-addr ADDR] [--action watch|run|status|pause|resume|revoke]
+
+Operator CLI Commands:
+  version
   status [--admin URL]
   pair-token [--admin URL] [--label NAME] [--ttl MIN]
   workers [--admin URL]

@@ -26,7 +26,7 @@ type lastInputInfo struct {
 }
 
 // GetInteractiveIdleDuration queries Win32 GetLastInputInfo + GetTickCount from an interactive
-// user desktop session (must run inside columbina-tray, NOT Session 0 worker service).
+// user desktop session (must run inside `columbina tray`, NOT Session 0 worker service).
 // Uses wraparound-safe uint32 subtraction to avoid 49.7-day tick overflow bugs.
 func GetInteractiveIdleDuration() (time.Duration, error) {
 	info := lastInputInfo{

@@ -38,7 +38,7 @@ func Run(ctx context.Context, opts Options) error {
 		for {
 			resp, err := localipc.Send(ctx, opts.IPCAddr, types.LocalIPCRequest{Action: "status"})
 			if err != nil {
-				fmt.Printf("[columbina-tray] waiting for worker at %s: %v\n", opts.IPCAddr, err)
+				fmt.Printf("[columbina tray] waiting for worker at %s: %v\n", opts.IPCAddr, err)
 			} else {
 				idleSec := 0
 				isIdle := false
@@ -46,7 +46,7 @@ func Run(ctx context.Context, opts Options) error {
 					idleSec = resp.Idle.IdleSeconds
 					isIdle = resp.Idle.IsIdle
 				}
-				fmt.Printf("[columbina-tray] worker=%s status=%s paused=%v idle=%v (%ds) active_job=%s\n",
+				fmt.Printf("[columbina tray] worker=%s status=%s paused=%v idle=%v (%ds) active_job=%s\n",
 					resp.WorkerID, resp.Status, resp.Paused, isIdle, idleSec, resp.ActiveJobID)
 			}
 			select {

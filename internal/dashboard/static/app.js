@@ -207,7 +207,7 @@
       });
       const box = document.getElementById('pair-result');
       box.hidden = false;
-      box.textContent = `Token: ${res.token}\nExpires: ${res.expires_at}\nRun on worker: columbina-worker pair --coordinator https://<lan-ip>:8443 --token ${res.token}`;
+      box.textContent = `Token: ${res.token}\nExpires: ${res.expires_at}\nRun on worker: columbina worker pair --coordinator https://<lan-ip>:8443 --token ${res.token}`;
       refresh();
     } catch (err) {
       const box = document.getElementById('pair-result');

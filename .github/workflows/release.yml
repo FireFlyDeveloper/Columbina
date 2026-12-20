@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and upload assets for (e.g. v0.1.0)"
+        description: "Release tag to build and upload assets for (e.g. v0.2.0)"
         required: true
         type: string
 
@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-and-release:
-    name: Build Static Binaries & Publish Release
+    name: Build Single Static Binary & Publish Release
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
@@ -30,37 +30,25 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Build & package Linux and Windows archives
+      - name: Build Linux and Windows single-file binaries
         env:
           VERSION: ${{ inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          CMDS="columbina columbina-coordinator columbina-worker columbina-tray"
+          LDFLAGS="-s -w -X main.version=${VERSION}"
 
           for ARCH in amd64 arm64; do
-            STAGE="dist/stage-linux-${ARCH}"
-            mkdir -p "$STAGE"
-            for cmd in $CMDS; do
-              echo "Building linux/${ARCH} ${cmd}"
-              CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -trimpath -ldflags "-s -w" -o "${STAGE}/${cmd}" "./cmd/${cmd}"
-            done
-            tar -czf "dist/columbina-${VERSION}-linux-${ARCH}.tar.gz" -C "$STAGE" $CMDS
-            rm -rf "$STAGE"
+            echo "Building linux/${ARCH} columbina (${VERSION})"
+            CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -trimpath -ldflags "$LDFLAGS" -o "dist/columbina-linux-${ARCH}" ./cmd/columbina
           done
 
           for ARCH in amd64 arm64; do
-            STAGE="dist/stage-windows-${ARCH}"
-            mkdir -p "$STAGE"
-            for cmd in $CMDS; do
-              echo "Building windows/${ARCH} ${cmd}.exe"
-              CGO_ENABLED=0 GOOS=windows GOARCH="$ARCH" go build -trimpath -ldflags "-s -w" -o "${STAGE}/${cmd}.exe" "./cmd/${cmd}"
-            done
-            (cd "$STAGE" && zip -q "../columbina-${VERSION}-windows-${ARCH}.zip" *.exe)
-            rm -rf "$STAGE"
+            echo "Building windows/${ARCH} columbina.exe (${VERSION})"
+            CGO_ENABLED=0 GOOS=windows GOARCH="$ARCH" go build -trimpath -ldflags "$LDFLAGS" -o "dist/columbina-windows-${ARCH}.exe" ./cmd/columbina
           done
 
-          (cd dist && sha256sum columbina-*.tar.gz columbina-*.zip > SHA256SUMS.txt)
+          (cd dist && sha256sum columbina-linux-* columbina-windows-*.exe > SHA256SUMS.txt)
           ls -lh dist/
           cat dist/SHA256SUMS.txt
 
@@ -70,6 +58,6 @@ jobs:
           tag_name: ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true
           files: |
-            dist/columbina-*.tar.gz
-            dist/columbina-*.zip
+            dist/columbina-linux-*
+            dist/columbina-windows-*.exe
             dist/SHA256SUMS.txt

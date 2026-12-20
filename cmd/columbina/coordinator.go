@@ -16,6 +16,7 @@ import (
 	"columbina/internal/store"
 )
 
+// kvFlags parses repeatable name=value CLI flags.
 type kvFlags map[string]string
 
 func (k kvFlags) String() string {
@@ -29,7 +30,7 @@ func (k kvFlags) String() string {
 func (k kvFlags) Set(val string) error {
 	parts := strings.SplitN(val, "=", 2)
 	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
-		return fmt.Errorf("expected name=path, got %q", val)
+		return fmt.Errorf("expected name=value, got %q", val)
 	}
 	k[strings.ToLower(strings.TrimSpace(parts[0]))] = strings.TrimSpace(parts[1])
 	return nil
@@ -43,19 +44,19 @@ func (s *strSlice) Set(v string) error {
 	return nil
 }
 
-func main() {
-	if len(os.Args) > 1 {
-		switch os.Args[1] {
+func cmdCoordinator(args []string) {
+	if len(args) > 0 {
+		switch args[0] {
 		case "backup":
-			runBackup(os.Args[2:])
+			cmdCoordinatorBackup(args[1:])
 			return
 		case "restore":
-			runRestore(os.Args[2:])
+			cmdCoordinatorRestore(args[1:])
 			return
 		}
 	}
 
-	fs := flag.NewFlagSet("columbina-coordinator", flag.ExitOnError)
+	fs := flag.NewFlagSet("coordinator", flag.ExitOnError)
 	dataDir := fs.String("data-dir", "./data/coordinator", "local coordinator data directory (must not be SMB/NFS)")
 	mtlsListen := fs.String("mtls-listen", "0.0.0.0:8443", "mTLS worker/pairing listen address")
 	adminListen := fs.String("admin-listen", "127.0.0.1:8080", "local admin API & dashboard listen address")
@@ -65,7 +66,7 @@ func main() {
 	fs.Var(shares, "share", "logical shared storage mount mapping name=path (repeatable)")
 	var extraSANs strSlice
 	fs.Var(&extraSANs, "san", "extra DNS or IP SAN for coordinator TLS certificate (repeatable)")
-	_ = fs.Parse(os.Args[1:])
+	_ = fs.Parse(args)
 
 	if *retentionDays < 14 || *retentionDays > 30 {
 		log.Fatalf("retention-days must be between 14 and 30 (got %d)", *retentionDays)
@@ -87,7 +88,7 @@ func main() {
 		log.Fatalf("coordinator start failed: %v", err)
 	}
 
-	log.Printf("Columbina coordinator started")
+	log.Printf("Columbina coordinator (%s) started", version)
 	log.Printf("  mTLS worker plane : https://%s", srv.MTLSAddr())
 	log.Printf("  Dashboard & admin : http://%s", srv.AdminAddr())
 	log.Printf("  Local CA SHA-256  : %s", srv.CAFingerprint())
@@ -103,8 +104,8 @@ func main() {
 	}
 }
 
-func runBackup(args []string) {
-	fs := flag.NewFlagSet("backup", flag.ExitOnError)
+func cmdCoordinatorBackup(args []string) {
+	fs := flag.NewFlagSet("coordinator backup", flag.ExitOnError)
 	dataDir := fs.String("data-dir", "./data/coordinator", "coordinator data dir")
 	dest := fs.String("dest", "", "destination SQLite backup path")
 	_ = fs.Parse(args)
@@ -122,8 +123,8 @@ func runBackup(args []string) {
 	fmt.Printf("backup verified: %s\n", *dest)
 }
 
-func runRestore(args []string) {
-	fs := flag.NewFlagSet("restore", flag.ExitOnError)
+func cmdCoordinatorRestore(args []string) {
+	fs := flag.NewFlagSet("coordinator restore", flag.ExitOnError)
 	backup := fs.String("backup", "", "source SQLite backup path")
 	dest := fs.String("dest", "", "target live SQLite db path")
 	_ = fs.Parse(args)
