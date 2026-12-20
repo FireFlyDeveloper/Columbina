@@ -3,174 +3,247 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Columbina — Coordinator Dashboard</title>
+  <title>Columbina - Coordinator Dashboard</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="preload" href="/fonts/geist-latin.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/fonts/geist-mono-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-  <header class="topbar">
-    <div class="header-inner topbar-inner">
-      <div class="brand">
-        <svg viewBox="0 0 256 256" width="32" height="32" aria-hidden="true">
-          <rect x="8" y="8" width="240" height="240" rx="56" fill="#2e5bff"/>
-          <path d="M 173.2 82.8 A 64 64 0 1 0 173.2 173.2" fill="none" stroke="#fcfcfd" stroke-width="28" stroke-linecap="round"/>
-          <circle cx="128" cy="128" r="20" fill="#fcfcfd"/>
-        </svg>
-        <div>
-          <h1>Columbina</h1>
-          <p class="subtitle">Coordinator Dashboard · LAN-First Consent-Based Compute</p>
+  <a class="skip-link" href="#main-content">Skip to dashboard</a>
+
+  <div class="app-shell">
+    <div class="sidebar-backdrop" id="sidebar-backdrop" hidden></div>
+
+    <aside class="sidebar" id="dash-sidebar" aria-label="Dashboard navigation">
+      <div class="sidebar-head">
+        <div class="brand">
+          <svg class="brand-mark" viewBox="0 0 256 256" width="32" height="32" aria-hidden="true">
+            <rect x="8" y="8" width="240" height="240" rx="56" fill="#3459c7"/>
+            <path d="M 173.2 82.8 A 64 64 0 1 0 173.2 173.2" fill="none" stroke="#fcfcfd" stroke-width="28" stroke-linecap="round"/>
+            <circle cx="128" cy="128" r="20" fill="#fcfcfd"/>
+          </svg>
+          <div class="brand-copy">
+            <span class="brand-name">Columbina</span>
+            <span class="tag-mono">Coordinator</span>
+          </div>
         </div>
+        <button type="button" class="icon-btn drawer-close" id="btn-drawer-close" aria-label="Close navigation">
+          <svg class="ph-icon" viewBox="0 0 256 256" aria-hidden="true"><path d="M204.24,195.76a6,6,0,1,1-8.48,8.48L128,136.49,60.24,204.24a6,6,0,0,1-8.48-8.48L119.51,128,51.76,60.24a6,6,0,0,1,8.48-8.48L128,119.51l67.76-67.75a6,6,0,0,1,8.48,8.48L136.49,128Z"/></svg>
+        </button>
       </div>
-      <div class="topbar-actions">
-        <span id="ca-fp" class="badge badge-mono" title="Local CA SHA-256 fingerprint">CA: loading…</span>
-        <button type="button" class="btn btn-primary" id="btn-open-pair">Pair Worker</button>
-        <button type="button" class="btn btn-outline" id="btn-open-job">Submit Job</button>
+
+      <nav class="nav-list scrollspy-nav" aria-label="Dashboard sections">
+        <a href="#overview" class="nav-item" aria-current="true">
+          <svg class="ph-icon" viewBox="0 0 256 256" aria-hidden="true"><path d="M104,42H56A14,14,0,0,0,42,56v48a14,14,0,0,0,14,14h48a14,14,0,0,0,14-14V56A14,14,0,0,0,104,42Zm2,62a2,2,0,0,1-2,2H56a2,2,0,0,1-2-2V56a2,2,0,0,1,2-2h48a2,2,0,0,1,2,2Zm94-62H152a14,14,0,0,0-14,14v48a14,14,0,0,0,14,14h48a14,14,0,0,0,14-14V56A14,14,0,0,0,200,42Zm2,62a2,2,0,0,1-2,2H152a2,2,0,0,1-2-2V56a2,2,0,0,1,2-2h48a2,2,0,0,1,2,2Zm-98,34H56a14,14,0,0,0-14,14v48a14,14,0,0,0,14,14h48a14,14,0,0,0,14-14V152A14,14,0,0,0,104,138Zm2,62a2,2,0,0,1-2,2H56a2,2,0,0,1-2-2V152a2,2,0,0,1,2-2h48a2,2,0,0,1,2,2Zm94-62H152a14,14,0,0,0-14,14v48a14,14,0,0,0,14,14h48a14,14,0,0,0,14-14V152A14,14,0,0,0,200,138Zm2,62a2,2,0,0,1-2,2H152a2,2,0,0,1-2-2V152a2,2,0,0,1,2-2h48a2,2,0,0,1,2,2Z"/></svg>
+          <span>Overview</span>
+        </a>
+        <a href="#workers" class="nav-item">
+          <svg class="ph-icon" viewBox="0 0 256 256" aria-hidden="true"><path d="M152,98H104a6,6,0,0,0-6,6v48a6,6,0,0,0,6,6h48a6,6,0,0,0,6-6V104A6,6,0,0,0,152,98Zm-6,48H110V110h36Zm86,0H214V110h18a6,6,0,0,0,0-12H214V56a14,14,0,0,0-14-14H158V24a6,6,0,0,0-12,0V42H110V24a6,6,0,0,0-12,0V42H56A14,14,0,0,0,42,56V98H24a6,6,0,0,0,0,12H42v36H24a6,6,0,0,0,0,12H42v42a14,14,0,0,0,14,14H98v18a6,6,0,0,0,12,0V214h36v18a6,6,0,0,0,12,0V214h42a14,14,0,0,0,14-14V158h18a6,6,0,0,0,0-12Zm-30,54a2,2,0,0,1-2,2H56a2,2,0,0,1-2-2V56a2,2,0,0,1,2-2H200a2,2,0,0,1,2,2Z"/></svg>
+          <span>Workers</span>
+        </a>
+        <a href="#jobs" class="nav-item">
+          <svg class="ph-icon" viewBox="0 0 256 256" aria-hidden="true"><path d="M208,138H48a14,14,0,0,0-14,14v48a14,14,0,0,0,14,14H208a14,14,0,0,0,14-14V152A14,14,0,0,0,208,138Zm2,62a2,2,0,0,1-2,2H48a2,2,0,0,1-2-2V152a2,2,0,0,1,2-2H208a2,2,0,0,1,2,2ZM208,42H48A14,14,0,0,0,34,56v48a14,14,0,0,0,14,14H208a14,14,0,0,0,14-14V56A14,14,0,0,0,208,42Zm2,62a2,2,0,0,1-2,2H48a2,2,0,0,1-2-2V56a2,2,0,0,1,2-2H208a2,2,0,0,1,2,2ZM190,80a10,10,0,1,1-10-10A10,10,0,0,1,190,80Zm0,96a10,10,0,1,1-10-10A10,10,0,0,1,190,176Z"/></svg>
+          <span>Jobs</span>
+        </a>
+        <a href="#services" class="nav-item">
+          <svg class="ph-icon" viewBox="0 0 256 256" aria-hidden="true"><path d="M238,128a6,6,0,0,1-6,6H203.71l-38.34,76.68A6,6,0,0,1,160,214h-.3a6,6,0,0,1-5.31-3.85L95.51,55.57,61.46,130.48A6,6,0,0,1,56,134H24a6,6,0,0,1,0-12H52.14l38.4-84.48a6,6,0,0,1,11.07.34L160.74,193.1l33.89-67.78A6,6,0,0,1,200,122h32A6,6,0,0,1,238,128Z"/></svg>
+          <span>Live Services</span>
+        </a>
+        <a href="#audit" class="nav-item">
+          <svg class="ph-icon" viewBox="0 0 256 256" aria-hidden="true"><path d="M166,152a6,6,0,0,1-6,6H96a6,6,0,0,1,0-12h64A6,6,0,0,1,166,152Zm-6-38H96a6,6,0,0,0,0,12h64a6,6,0,0,0,0-12Zm54-66V216a14,14,0,0,1-14,14H56a14,14,0,0,1-14-14V48A14,14,0,0,1,56,34H93.17a45.91,45.91,0,0,1,69.66,0H200A14,14,0,0,1,214,48ZM94,64v2h68V64a34,34,0,0,0-68,0ZM202,48a2,2,0,0,0-2-2H170.33A45.77,45.77,0,0,1,174,64v8a6,6,0,0,1-6,6H88a6,6,0,0,1-6-6V64a45.77,45.77,0,0,1,3.67-18H56a2,2,0,0,0-2,2V216a2,2,0,0,0,2,2H200a2,2,0,0,0,2-2Z"/></svg>
+          <span>Audit &amp; Maintenance</span>
+        </a>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="ca-box">
+          <span class="ca-label">Local CA SHA-256</span>
+          <span id="ca-fp" class="ca-value mono" title="Local CA SHA-256 fingerprint">Loading...</span>
+        </div>
+
+        <button type="button" class="btn btn-primary btn-island full-width" id="btn-open-pair">
+          <span>Pair Worker</span>
+          <span class="btn-icon-well" aria-hidden="true">
+            <svg class="ph-icon" viewBox="0 0 256 256"><path d="M198,64V168a6,6,0,0,1-12,0V78.48L68.24,196.24a6,6,0,0,1-8.48-8.48L177.52,70H88a6,6,0,0,1,0-12H192A6,6,0,0,1,198,64Z"/></svg>
+          </span>
+        </button>
+
+        <button type="button" class="btn btn-outline full-width" id="btn-open-job">Submit Job</button>
+
+        <button type="button" class="btn btn-secondary btn-sm full-width" id="btn-theme" aria-label="Color theme: System. Click to change.">
+          <svg class="ph-icon" id="theme-icon-system" viewBox="0 0 256 256" aria-hidden="true"><path d="M208,42H48A22,22,0,0,0,26,64V176a22,22,0,0,0,22,22H208a22,22,0,0,0,22-22V64A22,22,0,0,0,208,42Zm10,134a10,10,0,0,1-10,10H48a10,10,0,0,1-10-10V64A10,10,0,0,1,48,54H208a10,10,0,0,1,10,10Zm-52,48a6,6,0,0,1-6,6H96a6,6,0,0,1,0-12h64A6,6,0,0,1,166,224Z"/></svg>
+          <svg class="ph-icon" id="theme-icon-light" viewBox="0 0 256 256" aria-hidden="true" hidden><path d="M122,40V16a6,6,0,0,1,12,0V40a6,6,0,0,1-12,0Zm68,88a62,62,0,1,1-62-62A62.07,62.07,0,0,1,190,128Zm-12,0a50,50,0,1,0-50,50A50.06,50.06,0,0,0,178,128ZM59.76,68.24a6,6,0,1,0,8.48-8.48l-16-16a6,6,0,0,0-8.48,8.48Zm0,119.52-16,16a6,6,0,1,0,8.48,8.48l16-16a6,6,0,1,0-8.48-8.48ZM192,70a6,6,0,0,0,4.24-1.76l16-16a6,6,0,0,0-8.48-8.48l-16,16A6,6,0,0,0,192,70Zm4.24,117.76a6,6,0,0,0-8.48,8.48l16,16a6,6,0,0,0,8.48-8.48ZM46,128a6,6,0,0,0-6-6H16a6,6,0,0,0,0,12H40A6,6,0,0,0,46,128Zm82,82a6,6,0,0,0-6,6v24a6,6,0,0,0,12,0V216A6,6,0,0,0,128,210Zm112-88H216a6,6,0,0,0,0,12h24a6,6,0,0,0,0-12Z"/></svg>
+          <svg class="ph-icon" id="theme-icon-dark" viewBox="0 0 256 256" aria-hidden="true" hidden><path d="M232.13,143.64a6,6,0,0,0-6-1.49A90.07,90.07,0,0,1,113.86,29.85a6,6,0,0,0-7.49-7.48A102.88,102.88,0,0,0,54.48,58.68,102,102,0,0,0,197.32,201.52a102.88,102.88,0,0,0,36.31-51.89A6,6,0,0,0,232.13,143.64Zm-42,48.29a90,90,0,0,1-126-126A90.9,90.9,0,0,1,99.65,37.66,102.06,102.06,0,0,0,218.34,156.35,90.9,90.9,0,0,1,190.1,191.93Z"/></svg>
+          <span id="theme-label">System</span>
+        </button>
       </div>
+    </aside>
+
+    <div class="workspace" id="workspace">
+      <header class="workspace-header">
+        <div class="header-left">
+          <button type="button" class="icon-btn drawer-open" id="btn-drawer-open" aria-label="Open navigation" aria-expanded="false" aria-controls="dash-sidebar">
+            <svg class="ph-icon" viewBox="0 0 256 256" aria-hidden="true"><path d="M222,128a6,6,0,0,1-6,6H40a6,6,0,0,1,0-12H216A6,6,0,0,1,222,128ZM40,70H216a6,6,0,0,0,0-12H40a6,6,0,0,0,0,12ZM216,186H40a6,6,0,0,0,0,12H216a6,6,0,0,0,0-12Z"/></svg>
+          </button>
+          <div>
+            <h1 class="page-title">Coordinator Operations</h1>
+            <p class="page-subtitle">LAN-first consent-based compute control plane and durable SQLite WAL queue.</p>
+          </div>
+        </div>
+      </header>
+
+      <main class="container" id="main-content" tabindex="-1">
+        <div id="outage-banner" class="alert alert-warning" role="alert" hidden></div>
+
+        <section id="overview" class="section" tabindex="-1" aria-labelledby="overview-heading">
+          <h2 id="overview-heading" class="section-title">Cluster overview</h2>
+          <div class="metrics-grid" id="metrics-strip" data-loading="true">
+            <article class="metric-card">
+              <span class="metric-label">Paired workers</span>
+              <strong id="m-workers-total" class="metric-value mono">0</strong>
+              <span id="m-workers-sub" class="metric-sub mono">0 idle, 0 busy, 0 paused</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Queue depth</span>
+              <strong id="m-jobs-queued" class="metric-value mono">0</strong>
+              <span id="m-jobs-running" class="metric-sub mono">0 leased or running</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Completed jobs</span>
+              <strong id="m-jobs-completed" class="metric-value mono">0</strong>
+              <span id="m-jobs-failed" class="metric-sub mono">0 failed</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Log retention</span>
+              <strong id="m-retention" class="metric-value mono">14d</strong>
+              <span class="metric-sub">Job metadata kept indefinitely</span>
+            </article>
+          </div>
+        </section>
+
+        <section id="workers" class="section" tabindex="-1" aria-labelledby="workers-heading">
+          <div class="section-header">
+            <h2 id="workers-heading" class="section-title">Paired workers and consent state</h2>
+            <span class="hint">Local owner activity always wins</span>
+          </div>
+          <div class="bezel">
+            <div class="bezel-core table-core">
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Worker</th>
+                      <th>Platform</th>
+                      <th>Status</th>
+                      <th>Consent and caps</th>
+                      <th>GPU policy</th>
+                      <th>Idle state</th>
+                      <th>Mounts / sandbox</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="workers-tbody">
+                    <tr><td colspan="8" class="empty">No paired workers yet.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="jobs" class="section" tabindex="-1" aria-labelledby="jobs-heading">
+          <div class="section-header">
+            <h2 id="jobs-heading" class="section-title">Durable job queue</h2>
+            <span class="hint">Monotonic lease fencing and atomic promotion</span>
+          </div>
+          <div class="bezel">
+            <div class="bezel-core table-core">
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Job</th>
+                      <th>Family</th>
+                      <th>Status</th>
+                      <th>Active lease</th>
+                      <th>Attempts</th>
+                      <th>Updated</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody id="jobs-tbody">
+                    <tr><td colspan="7" class="empty">No jobs submitted yet.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="services" class="section" tabindex="-1" aria-labelledby="services-heading">
+          <div class="section-header">
+            <h2 id="services-heading" class="section-title">Optional always-on services</h2>
+            <span class="hint">Disabled by default; single replicas warn of outage risk</span>
+          </div>
+          <div class="bezel">
+            <div class="bezel-core table-core">
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Service</th>
+                      <th>Enabled</th>
+                      <th>Healthy</th>
+                      <th>Draining</th>
+                      <th>Failover warning</th>
+                    </tr>
+                  </thead>
+                  <tbody id="services-tbody">
+                    <tr><td colspan="5" class="empty">No live services enabled.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="audit" class="section" tabindex="-1" aria-labelledby="audit-heading">
+          <div class="section-header">
+            <h2 id="audit-heading" class="section-title">Audit log and maintenance</h2>
+            <div class="inline-actions">
+              <button type="button" class="btn btn-outline btn-sm" id="btn-backup">SQLite Backup</button>
+              <button type="button" class="btn btn-outline btn-sm" id="btn-prune">Prune Old Logs</button>
+            </div>
+          </div>
+          <div id="maint-status" class="hint" aria-live="polite"></div>
+          <div class="bezel">
+            <div class="bezel-core table-core">
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Time</th>
+                      <th>Actor</th>
+                      <th>Action</th>
+                      <th>Target</th>
+                      <th>Details</th>
+                    </tr>
+                  </thead>
+                  <tbody id="audit-tbody">
+                    <tr><td colspan="5" class="empty">No audit events recorded yet.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
     </div>
-    <nav class="subnav" aria-label="Dashboard sections">
-      <div class="header-inner subnav-inner">
-        <a href="#overview">Overview</a>
-        <a href="#workers">Workers</a>
-        <a href="#jobs">Jobs</a>
-        <a href="#services">Live Services</a>
-        <a href="#audit">Audit &amp; Maintenance</a>
-      </div>
-    </nav>
-  </header>
-
-  <main class="container">
-    <div id="outage-banner" class="alert alert-warning" role="alert" hidden></div>
-
-    <section id="overview" class="section" aria-labelledby="overview-heading">
-      <h2 id="overview-heading" class="section-title">Cluster Overview</h2>
-      <div class="metrics-grid">
-        <article class="metric-card">
-          <span class="metric-label">Paired Workers</span>
-          <strong id="m-workers-total" class="metric-value">0</strong>
-          <span id="m-workers-sub" class="metric-sub">0 idle · 0 busy · 0 paused</span>
-        </article>
-        <article class="metric-card">
-          <span class="metric-label">Queue Depth</span>
-          <strong id="m-jobs-queued" class="metric-value">0</strong>
-          <span id="m-jobs-running" class="metric-sub">0 leased / running</span>
-        </article>
-        <article class="metric-card">
-          <span class="metric-label">Completed Jobs</span>
-          <strong id="m-jobs-completed" class="metric-value">0</strong>
-          <span id="m-jobs-failed" class="metric-sub">0 failed</span>
-        </article>
-        <article class="metric-card">
-          <span class="metric-label">Log Retention</span>
-          <strong id="m-retention" class="metric-value">14d</strong>
-          <span class="metric-sub">Job metadata kept indefinitely</span>
-        </article>
-      </div>
-    </section>
-
-    <section id="workers" class="section" aria-labelledby="workers-heading">
-      <div class="section-header">
-        <h2 id="workers-heading" class="section-title">Paired Workers &amp; Consent State</h2>
-        <span class="hint">Local owner activity always wins</span>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Worker</th>
-              <th>Platform</th>
-              <th>Status</th>
-              <th>Consent &amp; Caps</th>
-              <th>GPU Policy</th>
-              <th>Idle State</th>
-              <th>Mounts / Sandbox</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody id="workers-tbody">
-            <tr><td colspan="8" class="empty">No paired workers yet.</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section id="jobs" class="section" aria-labelledby="jobs-heading">
-      <div class="section-header">
-        <h2 id="jobs-heading" class="section-title">Durable Job Queue</h2>
-        <span class="hint">Monotonic lease fencing &amp; atomic promotion</span>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Job</th>
-              <th>Family</th>
-              <th>Status</th>
-              <th>Active Lease</th>
-              <th>Attempts</th>
-              <th>Updated</th>
-              <th>Actions</th>
-            </tr>
-          </thead>
-          <tbody id="jobs-tbody">
-            <tr><td colspan="7" class="empty">No jobs submitted yet.</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section id="services" class="section" aria-labelledby="services-heading">
-      <div class="section-header">
-        <h2 id="services-heading" class="section-title">Optional Always-On Services</h2>
-        <span class="hint">Disabled by default; single replicas warn of outage risk</span>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Service</th>
-              <th>Enabled</th>
-              <th>Healthy</th>
-              <th>Draining</th>
-              <th>Failover Warning</th>
-            </tr>
-          </thead>
-          <tbody id="services-tbody">
-            <tr><td colspan="5" class="empty">No live services enabled.</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section id="audit" class="section" aria-labelledby="audit-heading">
-      <div class="section-header">
-        <h2 id="audit-heading" class="section-title">Audit Log &amp; Maintenance</h2>
-        <div class="inline-actions">
-          <button type="button" class="btn btn-outline btn-sm" id="btn-backup">SQLite Backup</button>
-          <button type="button" class="btn btn-outline btn-sm" id="btn-prune">Prune Old Logs</button>
-        </div>
-      </div>
-      <div id="maint-status" class="hint" aria-live="polite"></div>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Time</th>
-              <th>Actor</th>
-              <th>Action</th>
-              <th>Target</th>
-              <th>Details</th>
-            </tr>
-          </thead>
-          <tbody id="audit-tbody">
-            <tr><td colspan="5" class="empty">No audit events recorded yet.</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-  </main>
+  </div>
 
   <dialog id="dlg-pair" aria-labelledby="dlg-pair-title">
-    <h1 id="dlg-pair-title" class="dialog-title">Generate One-Time Pairing Token</h1>
+    <h1 id="dlg-pair-title" class="dialog-title">Generate one-time pairing token</h1>
     <form id="form-pair" class="dialog-form">
       <label class="field">
         <span>Device label</span>
@@ -189,7 +262,7 @@
   </dialog>
 
   <dialog id="dlg-job" aria-labelledby="dlg-job-title">
-    <h1 id="dlg-job-title" class="dialog-title">Submit Compute Job</h1>
+    <h1 id="dlg-job-title" class="dialog-title">Submit compute job</h1>
     <form id="form-job" class="dialog-form">
       <label class="field">
         <span>Job name</span>
@@ -218,7 +291,7 @@
   </dialog>
 
   <dialog id="dlg-revoke" aria-labelledby="dlg-revoke-title">
-    <h1 id="dlg-revoke-title" class="dialog-title">Revoke Worker Certificate?</h1>
+    <h1 id="dlg-revoke-title" class="dialog-title">Revoke worker certificate?</h1>
     <p id="revoke-desc" class="dialog-copy"></p>
     <form method="dialog" class="dialog-actions">
       <button value="cancel" class="btn btn-outline" autofocus>Cancel</button>
@@ -227,7 +300,7 @@
   </dialog>
 
   <dialog id="dlg-inspect" class="dialog-wide" aria-labelledby="dlg-inspect-title">
-    <h1 id="dlg-inspect-title" class="dialog-title">Job Details</h1>
+    <h1 id="dlg-inspect-title" class="dialog-title">Job details</h1>
     <pre id="inspect-content" class="code-box code-scroll"></pre>
     <form method="dialog" class="dialog-actions">
       <button value="close" class="btn btn-outline" autofocus>Close</button>

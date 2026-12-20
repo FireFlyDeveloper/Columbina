@@ -6,7 +6,7 @@ import (
 	"net/http"
 )
 
-//go:embed static/*
+//go:embed static
 var staticFS embed.FS
 
 // Handler returns an http.Handler serving the embedded Columbina operations dashboard.

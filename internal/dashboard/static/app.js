@@ -30,6 +30,143 @@
     }, null, 2)
   };
 
+  const THEME_KEY = 'columbina-theme';
+  const themeOrder = ['system', 'light', 'dark'];
+  const themeNames = { system: 'System', light: 'Light', dark: 'Dark' };
+
+  function applyTheme(mode) {
+    const valid = themeOrder.includes(mode) ? mode : 'system';
+    if (valid === 'system') document.documentElement.removeAttribute('data-theme');
+    else document.documentElement.setAttribute('data-theme', valid);
+    const label = document.getElementById('theme-label');
+    const btn = document.getElementById('btn-theme');
+    if (label) label.textContent = themeNames[valid];
+    if (btn) btn.setAttribute('aria-label', `Color theme: ${themeNames[valid]}. Click to change.`);
+    const icons = {
+      system: document.getElementById('theme-icon-system'),
+      light: document.getElementById('theme-icon-light'),
+      dark: document.getElementById('theme-icon-dark')
+    };
+    Object.entries(icons).forEach(([k, el]) => {
+      if (el) el.hidden = k !== valid;
+    });
+  }
+
+  let currentTheme = 'system';
+  try { currentTheme = localStorage.getItem(THEME_KEY) || 'system'; } catch {}
+  applyTheme(currentTheme);
+
+  const btnTheme = document.getElementById('btn-theme');
+  if (btnTheme) {
+    btnTheme.addEventListener('click', () => {
+      currentTheme = themeOrder[(themeOrder.indexOf(currentTheme) + 1) % themeOrder.length];
+      try { localStorage.setItem(THEME_KEY, currentTheme); } catch {}
+      applyTheme(currentTheme);
+    });
+  }
+
+  // Mobile sidebar drawer
+  const sidebar = document.getElementById('dash-sidebar');
+  const backdrop = document.getElementById('sidebar-backdrop');
+  const workspace = document.getElementById('workspace');
+  const btnDrawerOpen = document.getElementById('btn-drawer-open');
+  const btnDrawerClose = document.getElementById('btn-drawer-close');
+  const mobileMQ = window.matchMedia('(max-width: 860px)');
+
+  function setDrawerOpen(open) {
+    const active = !!open && mobileMQ.matches;
+    sidebar.classList.toggle('is-open', active);
+    backdrop.hidden = !active;
+    backdrop.classList.toggle('is-open', active);
+    if (btnDrawerOpen) btnDrawerOpen.setAttribute('aria-expanded', active ? 'true' : 'false');
+    workspace.inert = active;
+    if (active && btnDrawerClose) btnDrawerClose.focus();
+  }
+
+  if (btnDrawerOpen) btnDrawerOpen.addEventListener('click', () => setDrawerOpen(true));
+  if (btnDrawerClose) btnDrawerClose.addEventListener('click', () => { setDrawerOpen(false); btnDrawerOpen.focus(); });
+  backdrop.addEventListener('click', () => { setDrawerOpen(false); if (btnDrawerOpen) btnDrawerOpen.focus(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && sidebar.classList.contains('is-open')) {
+      setDrawerOpen(false);
+      if (btnDrawerOpen) btnDrawerOpen.focus();
+    }
+  });
+  mobileMQ.addEventListener('change', () => {
+    if (!mobileMQ.matches) setDrawerOpen(false);
+  });
+
+  // Scrollspy (native scroll-target-group with IntersectionObserver fallback)
+  const navLinks = document.querySelectorAll('.scrollspy-nav a');
+  navLinks.forEach((link) => {
+    link.addEventListener('click', () => setDrawerOpen(false));
+  });
+
+  if (CSS.supports && CSS.supports('scroll-target-group: auto')) {
+    const syncAriaCurrent = () => {
+      const currentLink = document.querySelector('.scrollspy-nav a:target-current');
+      navLinks.forEach((link) => {
+        link.setAttribute('aria-current', link === currentLink ? 'true' : 'false');
+      });
+    };
+    syncAriaCurrent();
+    document.addEventListener('scrollend', syncAriaCurrent);
+  } else {
+    const sections = document.querySelectorAll('main section[id]');
+    const observer = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => {
+        if (entry.isIntersecting) {
+          const id = entry.target.getAttribute('id');
+          navLinks.forEach((link) => {
+            const isActive = link.getAttribute('href') === `#${id}`;
+            link.classList.toggle('target-current', isActive);
+            link.setAttribute('aria-current', isActive ? 'true' : 'false');
+          });
+        }
+      });
+    }, { rootMargin: '-40% 0px -50% 0px', threshold: 0 });
+    sections.forEach((section) => observer.observe(section));
+  }
+
+  // Top-layer dialog close fallback
+  let supportsDisplayTransition;
+  function canTransitionDisplay() {
+    if (supportsDisplayTransition !== undefined) return supportsDisplayTransition;
+    if (!window.CSS?.supports?.('transition-behavior', 'allow-discrete') || !document.body) return false;
+    const probe = document.createElement('div');
+    probe.style.cssText = 'transition: display 1s allow-discrete !important; display: block;';
+    document.body.appendChild(probe);
+    getComputedStyle(probe).display;
+    probe.style.display = 'none';
+    supportsDisplayTransition = getComputedStyle(probe).display === 'block';
+    probe.remove();
+    return supportsDisplayTransition;
+  }
+
+  async function closeDialog(dlg) {
+    if (!dlg.open) return;
+    if (!(window.CSS?.supports?.('overlay', 'auto') && canTransitionDisplay())) {
+      dlg.setAttribute('data-closing', '');
+      const animations = dlg.getAnimations({ subtree: true });
+      if (animations.length > 0) {
+        await Promise.race([
+          Promise.allSettled(animations.map((a) => a.finished)),
+          new Promise((r) => setTimeout(r, 400))
+        ]);
+      }
+      if (!dlg.hasAttribute('data-closing')) return;
+      dlg.removeAttribute('data-closing');
+    }
+    dlg.close();
+  }
+
+  document.querySelectorAll('dialog').forEach((dlg) => {
+    dlg.addEventListener('cancel', (event) => {
+      event.preventDefault();
+      closeDialog(dlg);
+    });
+  });
+
   let pendingRevokeWorkerId = '';
 
   const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => (
@@ -65,13 +202,15 @@
         fetchJSON('/api/v1/audit?limit=40')
       ]);
 
-      document.getElementById('ca-fp').textContent = 'CA: ' + (status.ca_fingerprint || '').slice(0, 23) + '…';
-      document.getElementById('ca-fp').title = 'Local CA SHA-256: ' + (status.ca_fingerprint || '');
+      document.getElementById('metrics-strip').setAttribute('data-loading', 'false');
+      const fp = status.ca_fingerprint || '';
+      document.getElementById('ca-fp').textContent = fp ? fp.slice(0, 23) + '...' : '-';
+      document.getElementById('ca-fp').title = 'Local CA SHA-256: ' + fp;
       document.getElementById('m-workers-total').textContent = status.workers_total ?? 0;
       document.getElementById('m-workers-sub').textContent =
-        `${status.workers_idle ?? 0} idle · ${status.workers_busy ?? 0} busy · ${status.workers_paused ?? 0} paused`;
+        `${status.workers_idle ?? 0} idle, ${status.workers_busy ?? 0} busy, ${status.workers_paused ?? 0} paused`;
       document.getElementById('m-jobs-queued').textContent = status.jobs_queued ?? 0;
-      document.getElementById('m-jobs-running').textContent = `${status.jobs_running ?? 0} leased / running`;
+      document.getElementById('m-jobs-running').textContent = `${status.jobs_running ?? 0} leased or running`;
       document.getElementById('m-jobs-completed').textContent = status.jobs_completed ?? 0;
       document.getElementById('m-jobs-failed').textContent = `${status.jobs_failed ?? 0} failed`;
       document.getElementById('m-retention').textContent = `${status.retention_days ?? 14}d`;
@@ -112,11 +251,11 @@
         : `<button type="button" class="btn btn-danger btn-sm" data-revoke="${esc(w.id)}" data-name="${esc(w.name)}">Revoke</button>`;
       return `<tr>
         <td><strong>${esc(w.name)}</strong><div class="hint mono">${esc(w.id)}</div></td>
-        <td>${esc(w.os)}/${esc(w.arch)}<div class="hint">${cap.cpu_cores || 0}c · ${cap.ram_mb || 0} MB</div></td>
+        <td class="mono">${esc(w.os)}/${esc(w.arch)}<div class="hint">${cap.cpu_cores || 0}c, ${cap.ram_mb || 0} MB</div></td>
         <td>${statusBadge(w.status)}</td>
-        <td>opt-in: <strong>${con.opted_in ? 'yes' : 'no'}</strong><div class="hint">CPU ${con.cpu_percent_cap || 0}% · RAM ${con.memory_mb_cap || 0} MB</div></td>
+        <td>opt-in: <strong>${con.opted_in ? 'yes' : 'no'}</strong><div class="hint">CPU ${con.cpu_percent_cap || 0}%, RAM ${con.memory_mb_cap || 0} MB</div></td>
         <td><span class="badge">${esc(con.gpu_policy || 'idle_only')}</span></td>
-        <td>${idle.is_idle ? 'idle' : 'active'} (${idle.idle_seconds || 0}s)<div class="hint">${esc(idle.source || '')}${idle.in_quiet_hours ? ' · quiet hours' : ''}</div></td>
+        <td class="mono">${idle.is_idle ? 'idle' : 'active'} (${idle.idle_seconds || 0}s)<div class="hint">${esc(idle.source || '')}${idle.in_quiet_hours ? ', quiet hours' : ''}</div></td>
         <td class="hint">mounts: ${esc(mounts)}<br>sandbox: ${esc(sb)}</td>
         <td>${action}</td>
       </tr>`;
@@ -141,9 +280,9 @@
       <td><strong>${esc(j.name)}</strong><div class="hint mono">${esc(j.id)}</div></td>
       <td><span class="badge">${esc(j.family)}</span></td>
       <td>${statusBadge(j.status)}</td>
-      <td class="mono">${j.active_lease_id ? '#' + esc(j.active_lease_id) : '—'}</td>
-      <td>${esc(j.attempt_count)} / ${esc(j.max_retries + 1)}</td>
-      <td class="hint">${esc(new Date(j.updated_at).toLocaleString())}</td>
+      <td class="mono">${j.active_lease_id ? '#' + esc(j.active_lease_id) : '-'}</td>
+      <td class="mono">${esc(j.attempt_count)} / ${esc(j.max_retries + 1)}</td>
+      <td class="hint mono">${esc(new Date(j.updated_at).toLocaleString())}</td>
       <td><button type="button" class="btn btn-secondary btn-sm" data-inspect="${esc(j.id)}">Inspect</button></td>
     </tr>`).join('');
     tb.querySelectorAll('[data-inspect]').forEach((btn) => {
@@ -163,9 +302,9 @@
     }
     tb.innerHTML = list.map((s) => `<tr>
       <td><strong>${esc(s.name)}</strong></td>
-      <td>${esc(s.enabled_replicas)}</td>
-      <td>${esc(s.healthy_replicas)}</td>
-      <td>${esc(s.draining_replicas)}</td>
+      <td class="mono">${esc(s.enabled_replicas)}</td>
+      <td class="mono">${esc(s.healthy_replicas)}</td>
+      <td class="mono">${esc(s.draining_replicas)}</td>
       <td>${s.single_replica_warning ? `<span class="badge badge-warn">Outage Risk</span> <span class="hint">${esc(s.warning_message)}</span>` : '<span class="badge badge-ok">Redundant</span>'}</td>
     </tr>`).join('');
   }
@@ -185,13 +324,12 @@
     </tr>`).join('');
   }
 
-  // Pair Worker dialog
   const dlgPair = document.getElementById('dlg-pair');
   document.getElementById('btn-open-pair').addEventListener('click', () => {
     document.getElementById('pair-result').hidden = true;
     dlgPair.showModal();
   });
-  document.getElementById('btn-pair-close').addEventListener('click', () => dlgPair.close());
+  document.getElementById('btn-pair-close').addEventListener('click', () => closeDialog(dlgPair));
   dlgPair.addEventListener('close', () => { dlgPair.returnValue = ''; });
   document.getElementById('form-pair').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -216,7 +354,6 @@
     }
   });
 
-  // Submit Job dialog
   const dlgJob = document.getElementById('dlg-job');
   const jobFamily = document.getElementById('job-family');
   const jobSpec = document.getElementById('job-spec');
@@ -228,7 +365,7 @@
     document.getElementById('job-error').hidden = true;
     dlgJob.showModal();
   });
-  document.getElementById('btn-job-cancel').addEventListener('click', () => dlgJob.close());
+  document.getElementById('btn-job-cancel').addEventListener('click', () => closeDialog(dlgJob));
   dlgJob.addEventListener('close', () => { dlgJob.returnValue = ''; });
   document.getElementById('form-job').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -253,7 +390,7 @@
           spec: specObj
         })
       });
-      dlgJob.close();
+      await closeDialog(dlgJob);
       refresh();
     } catch (err) {
       errEl.hidden = false;
@@ -261,7 +398,6 @@
     }
   });
 
-  // Revoke confirmation dialog (reads and resets returnValue cleanly)
   const dlgRevoke = document.getElementById('dlg-revoke');
   dlgRevoke.addEventListener('close', async () => {
     const choice = dlgRevoke.returnValue;
@@ -281,7 +417,6 @@
     }
   });
 
-  // Maintenance actions
   document.getElementById('btn-backup').addEventListener('click', async () => {
     try {
       const res = await fetchJSON('/api/v1/admin/backup', { method: 'POST' });

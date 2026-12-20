@@ -2,7 +2,7 @@
   'use strict';
 
   const tabMeta = {
-    home: ['Home', 'A LAN-first pool of consent-based compute — no CLI required.'],
+    home: ['Home', 'Manage local coordinator, idle worker consent, and boot startup.'],
     cluster: ['Cluster & Jobs', 'Manage paired workers, durable queues, live services, and backups.'],
     worker: ['Worker & Consent', 'Pair this PC and control exactly how and when idle compute is shared.'],
     settings: ['Settings & Startup', 'Configure Run on Boot and coordinator network listeners.']
@@ -16,10 +16,131 @@
     large_files: JSON.stringify({ source_share_path: 'share://files/raw', output_share_path: 'share://files/out', operation: 'checksum_tree', bandwidth_limit_mbps: 50 }, null, 2)
   };
 
+  const THEME_KEY = 'columbina-theme';
+  const themeOrder = ['system', 'light', 'dark'];
+  const themeNames = { system: 'System', light: 'Light', dark: 'Dark' };
+
   let appState = null;
   let formsInitialized = false;
   let confirmCallback = null;
   let toastTimer = null;
+
+  // Theme management (System / Light / Dark)
+  function applyTheme(mode) {
+    const valid = themeOrder.includes(mode) ? mode : 'system';
+    if (valid === 'system') {
+      document.documentElement.removeAttribute('data-theme');
+    } else {
+      document.documentElement.setAttribute('data-theme', valid);
+    }
+    const label = document.getElementById('theme-label');
+    const btn = document.getElementById('btn-theme');
+    if (label) label.textContent = themeNames[valid];
+    if (btn) btn.setAttribute('aria-label', `Color theme: ${themeNames[valid]}. Click to change.`);
+    const icons = {
+      system: document.getElementById('theme-icon-system'),
+      light: document.getElementById('theme-icon-light'),
+      dark: document.getElementById('theme-icon-dark')
+    };
+    Object.entries(icons).forEach(([k, el]) => {
+      if (el) el.hidden = k !== valid;
+    });
+  }
+
+  let currentTheme = 'system';
+  try {
+    currentTheme = localStorage.getItem(THEME_KEY) || 'system';
+  } catch {
+    currentTheme = 'system';
+  }
+  applyTheme(currentTheme);
+
+  const btnTheme = document.getElementById('btn-theme');
+  if (btnTheme) {
+    btnTheme.addEventListener('click', () => {
+      const idx = themeOrder.indexOf(currentTheme);
+      currentTheme = themeOrder[(idx + 1) % themeOrder.length];
+      try { localStorage.setItem(THEME_KEY, currentTheme); } catch {}
+      applyTheme(currentTheme);
+    });
+  }
+
+  // Mobile sidebar drawer
+  const sidebar = document.getElementById('app-sidebar');
+  const backdrop = document.getElementById('sidebar-backdrop');
+  const workspace = document.getElementById('workspace');
+  const btnDrawerOpen = document.getElementById('btn-drawer-open');
+  const btnDrawerClose = document.getElementById('btn-drawer-close');
+  const mobileMQ = window.matchMedia('(max-width: 860px)');
+
+  function setDrawerOpen(open) {
+    const isMobile = mobileMQ.matches;
+    const active = !!open && isMobile;
+    sidebar.classList.toggle('is-open', active);
+    backdrop.hidden = !active;
+    backdrop.classList.toggle('is-open', active);
+    if (btnDrawerOpen) btnDrawerOpen.setAttribute('aria-expanded', active ? 'true' : 'false');
+    workspace.inert = active;
+    if (active && btnDrawerClose) btnDrawerClose.focus();
+  }
+
+  if (btnDrawerOpen) btnDrawerOpen.addEventListener('click', () => setDrawerOpen(true));
+  if (btnDrawerClose) btnDrawerClose.addEventListener('click', () => { setDrawerOpen(false); btnDrawerOpen.focus(); });
+  backdrop.addEventListener('click', () => { setDrawerOpen(false); if (btnDrawerOpen) btnDrawerOpen.focus(); });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && sidebar.classList.contains('is-open')) {
+      setDrawerOpen(false);
+      if (btnDrawerOpen) btnDrawerOpen.focus();
+    }
+  });
+  mobileMQ.addEventListener('change', () => {
+    if (!mobileMQ.matches) setDrawerOpen(false);
+  });
+
+  // Top-layer dialog close fallback for browsers lacking overlay / discrete display transitions
+  let supportsDisplayTransition;
+  function canTransitionDisplay() {
+    if (supportsDisplayTransition !== undefined) return supportsDisplayTransition;
+    if (!window.CSS?.supports?.('transition-behavior', 'allow-discrete') || !document.body) {
+      return false;
+    }
+    const probe = document.createElement('div');
+    probe.style.cssText = 'transition: display 1s allow-discrete !important; display: block;';
+    document.body.appendChild(probe);
+    getComputedStyle(probe).display;
+    probe.style.display = 'none';
+    supportsDisplayTransition = getComputedStyle(probe).display === 'block';
+    probe.remove();
+    return supportsDisplayTransition;
+  }
+
+  function supportsTopLayerExit() {
+    return window.CSS?.supports?.('overlay', 'auto') && canTransitionDisplay();
+  }
+
+  async function closeDialog(dlg) {
+    if (!dlg.open) return;
+    if (!supportsTopLayerExit()) {
+      dlg.setAttribute('data-closing', '');
+      const animations = dlg.getAnimations({ subtree: true });
+      if (animations.length > 0) {
+        await Promise.race([
+          Promise.allSettled(animations.map((a) => a.finished)),
+          new Promise((r) => setTimeout(r, 400))
+        ]);
+      }
+      if (!dlg.hasAttribute('data-closing')) return;
+      dlg.removeAttribute('data-closing');
+    }
+    dlg.close();
+  }
+
+  document.querySelectorAll('dialog').forEach((dlg) => {
+    dlg.addEventListener('cancel', (event) => {
+      event.preventDefault();
+      closeDialog(dlg);
+    });
+  });
 
   const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => (
     { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
@@ -36,11 +157,11 @@
 
   const statusBadge = (st) => {
     const s = String(st || '').toLowerCase();
-    let cls = 'badge';
-    if (s === 'idle' || s === 'completed' || s === 'healthy' || s === 'running') cls += ' badge-ok';
-    else if (s === 'paused' || s === 'draining' || s === 'yielded' || s === 'queued' || s === 'paired') cls += ' badge-warn';
-    else if (s === 'revoked' || s === 'failed' || s === 'unhealthy' || s === 'canceled') cls += ' badge-danger';
-    else if (s === 'busy' || s === 'leased') cls += ' badge-info';
+    let cls = 'status-tag';
+    if (s === 'idle' || s === 'completed' || s === 'healthy' || s === 'running') cls += ' status-ok';
+    else if (s === 'paused' || s === 'draining' || s === 'yielded' || s === 'queued' || s === 'paired') cls += ' status-warn';
+    else if (s === 'revoked' || s === 'failed' || s === 'unhealthy' || s === 'canceled') cls += ' status-danger';
+    else if (s === 'busy' || s === 'leased') cls += ' status-info';
     return `<span class="${cls}">${esc(st)}</span>`;
   };
 
@@ -70,13 +191,20 @@
 
   function switchTab(tab) {
     document.querySelectorAll('.nav-item').forEach((btn) => {
-      btn.classList.toggle('is-active', btn.dataset.tab === tab);
+      const active = btn.dataset.tab === tab;
+      btn.classList.toggle('is-active', active);
+      if (active) btn.setAttribute('aria-current', 'page');
+      else btn.removeAttribute('aria-current');
     });
     document.querySelectorAll('.tab-panel').forEach((p) => {
       const active = p.id === `tab-${tab}`;
       p.hidden = !active;
       p.classList.toggle('is-active', active);
     });
+    const meta = tabMeta[tab] || tabMeta.home;
+    document.getElementById('page-title').textContent = meta[0];
+    document.getElementById('page-subtitle').textContent = meta[1];
+    setDrawerOpen(false);
   }
 
   function askConfirm(title, msg, cb) {
@@ -100,21 +228,22 @@
 
   function renderState(s) {
     appState = s;
+    document.getElementById('home-telemetry').setAttribute('data-loading', 'false');
     document.getElementById('app-version').textContent = s.version || 'Desktop';
-    document.getElementById('host-badge').textContent = `${s.hostname || 'local'} · ${s.os}/${s.arch}`;
+    document.getElementById('host-badge').textContent = `${s.hostname || 'local'} / ${s.os}-${s.arch}`;
     document.getElementById('home-os').textContent = `${s.os}/${s.arch}`;
     document.getElementById('home-ips').textContent = (s.lan_ips || []).join(', ') || '127.0.0.1';
-    document.getElementById('home-datadir').textContent = s.data_dir || '—';
+    document.getElementById('home-datadir').textContent = s.data_dir || '-';
 
     // Autostart
     const as = s.autostart || {};
     document.getElementById('home-autostart').checked = !!as.enabled;
     document.getElementById('settings-autostart').checked = !!as.enabled;
-    document.getElementById('home-boot-method').textContent = as.method || '—';
+    document.getElementById('home-boot-method').textContent = as.method || '-';
     document.getElementById('as-status').textContent = as.enabled ? 'Enabled' : 'Disabled';
-    document.getElementById('as-method').textContent = as.method || '—';
-    document.getElementById('as-path').textContent = as.path || '—';
-    document.getElementById('as-command').textContent = as.command || '—';
+    document.getElementById('as-method').textContent = as.method || '-';
+    document.getElementById('as-path').textContent = as.path || '-';
+    document.getElementById('as-command').textContent = as.command || '-';
     document.getElementById('as-details').textContent = as.details || '';
 
     // Coordinator
@@ -123,9 +252,9 @@
     document.getElementById('dot-coord').className = 'dot ' + (cRun ? 'is-ok' : '');
     document.getElementById('lbl-coord').textContent = cRun ? 'Running' : 'Stopped';
     document.getElementById('home-coord-badge').textContent = cRun ? 'Running' : 'Stopped';
-    document.getElementById('home-coord-badge').className = 'badge ' + (cRun ? 'badge-ok' : '');
-    document.getElementById('home-coord-url').textContent = cRun ? (c.mtls_url || c.mtls_addr) : '—';
-    document.getElementById('home-coord-fp').textContent = cRun ? (c.ca_fingerprint || '').slice(0, 29) + '…' : '—';
+    document.getElementById('home-coord-badge').className = 'status-tag ' + (cRun ? 'status-ok' : '');
+    document.getElementById('home-coord-url').textContent = cRun ? (c.mtls_url || c.mtls_addr) : '-';
+    document.getElementById('home-coord-fp').textContent = cRun ? (c.ca_fingerprint || '').slice(0, 29) + '...' : '-';
     document.getElementById('home-coord-auto').checked = !!(c.config && c.config.auto_start);
     document.getElementById('btn-coord-start').hidden = cRun;
     document.getElementById('btn-coord-stop').hidden = !cRun;
@@ -137,11 +266,11 @@
     const stripText = document.getElementById('home-strip-text');
     const copyLan = document.getElementById('btn-copy-lan');
     if (cRun) {
-      stripText.textContent = `${c.mtls_url || c.mtls_addr}  ·  CA ${(c.ca_fingerprint || '').slice(0, 14)}`;
+      stripText.textContent = `${c.mtls_url || c.mtls_addr}  (CA ${(c.ca_fingerprint || '').slice(0, 14)})`;
       copyLan.hidden = false;
       copyLan.dataset.copy = c.mtls_url || c.mtls_addr || '';
     } else {
-      stripText.textContent = 'Start Coordinator to expose your local LAN mTLS endpoint';
+      stripText.textContent = 'Coordinator stopped. Start it to expose a local endpoint.';
       copyLan.hidden = true;
     }
 
@@ -155,13 +284,13 @@
     document.getElementById('dot-worker').className = 'dot ' + (wRun ? (wPaused ? 'is-warn' : 'is-ok') : '');
     document.getElementById('lbl-worker').textContent = wRun ? (wPaused ? 'Paused' : wStatus) : (wPaired ? 'Stopped' : 'Unpaired');
     document.getElementById('home-worker-badge').textContent = wStatus;
-    document.getElementById('home-worker-badge').className = 'badge ' + (wRun ? (wPaused ? 'badge-warn' : 'badge-ok') : '');
+    document.getElementById('home-worker-badge').className = 'status-tag ' + (wRun ? (wPaused ? 'status-warn' : 'status-ok') : '');
     document.getElementById('home-worker-id').textContent = wPaired ? w.config.worker_id : 'Not paired';
     document.getElementById('home-worker-gpu').textContent = (w.config && w.config.consent && w.config.consent.gpu_policy) || 'idle_only';
     const idleInfo = w.live_status && w.live_status.idle;
     document.getElementById('home-worker-idle').textContent = idleInfo
-      ? `${idleInfo.is_idle ? 'idle' : 'active'} (${idleInfo.idle_seconds || 0}s · ${idleInfo.source || ''})`
-      : '—';
+      ? `${idleInfo.is_idle ? 'idle' : 'active'} (${idleInfo.idle_seconds || 0}s, ${idleInfo.source || 'local'})`
+      : '-';
 
     document.getElementById('home-worker-auto').checked = !!w.auto_start;
     document.getElementById('home-worker-optin').checked = !!(w.config && w.config.consent && w.config.consent.opted_in);
@@ -175,18 +304,18 @@
     document.getElementById('worker-pair-card').hidden = wPaired;
     document.getElementById('worker-paired-card').hidden = !wPaired;
     if (wPaired) {
-      document.getElementById('w-id').textContent = w.config.worker_id || '—';
-      document.getElementById('w-coord-url').textContent = w.config.coordinator_url || '—';
-      document.getElementById('w-cert-serial').textContent = w.config.cert_serial || '—';
+      document.getElementById('w-id').textContent = w.config.worker_id || '-';
+      document.getElementById('w-coord-url').textContent = w.config.coordinator_url || '-';
+      document.getElementById('w-cert-serial').textContent = w.config.cert_serial || '-';
       document.getElementById('w-status-badge').textContent = wStatus;
-      document.getElementById('w-status-badge').className = 'badge ' + (wRun ? (wPaused ? 'badge-warn' : 'badge-ok') : '');
+      document.getElementById('w-status-badge').className = 'status-tag ' + (wRun ? (wPaused ? 'status-warn' : 'status-ok') : '');
       document.getElementById('w-btn-start').hidden = wRun;
       document.getElementById('w-btn-stop').hidden = !wRun;
     }
 
     // Capabilities
     const caps = w.capabilities || {};
-    document.getElementById('cap-cpu-ram').textContent = `${caps.cpu_cores || 0} cores · ${caps.ram_mb || 0} MB RAM`;
+    document.getElementById('cap-cpu-ram').textContent = `${caps.cpu_cores || 0} cores, ${caps.ram_mb || 0} MB RAM`;
     document.getElementById('cap-disk').textContent = `${caps.free_disk_mb || 0} MB free`;
     document.getElementById('cap-gpus').textContent = (caps.gpus || []).map((g) => `${g.name} (${g.vram_mb} MB)`).join(', ') || 'None';
     document.getElementById('cap-runtimes').textContent = (caps.runtimes || []).join(', ') || 'None';
@@ -194,7 +323,6 @@
     document.getElementById('cap-sandbox').textContent = (caps.sandbox_backends || []).join(', ') || 'None';
     document.getElementById('cap-mounts').textContent = (caps.storage_mounts || []).join(', ') || 'None';
 
-    // Populate editable forms once on initial load so polling never clobbers user typing.
     if (!formsInitialized) {
       formsInitialized = true;
       const cc = c.config || {};
@@ -234,9 +362,9 @@
       api('/api/app/coord/audit?limit=30')
     ]);
     document.getElementById('m-workers-total').textContent = status.workers_total ?? 0;
-    document.getElementById('m-workers-sub').textContent = `${status.workers_idle ?? 0} idle · ${status.workers_busy ?? 0} busy · ${status.workers_paused ?? 0} paused`;
+    document.getElementById('m-workers-sub').textContent = `${status.workers_idle ?? 0} idle, ${status.workers_busy ?? 0} busy, ${status.workers_paused ?? 0} paused`;
     document.getElementById('m-jobs-queued').textContent = status.jobs_queued ?? 0;
-    document.getElementById('m-jobs-running').textContent = `${status.jobs_running ?? 0} leased / running`;
+    document.getElementById('m-jobs-running').textContent = `${status.jobs_running ?? 0} leased or running`;
     document.getElementById('m-jobs-completed').textContent = status.jobs_completed ?? 0;
     document.getElementById('m-jobs-failed').textContent = `${status.jobs_failed ?? 0} failed`;
     document.getElementById('m-retention').textContent = `${status.retention_days ?? 14}d`;
@@ -254,15 +382,15 @@
     const wList = workers.workers || [];
     wtb.innerHTML = wList.length ? wList.map((w) => `<tr>
       <td><strong>${esc(w.name)}</strong><div class="hint mono">${esc(w.id)}</div></td>
-      <td>${esc(w.os)}/${esc(w.arch)}</td>
+      <td class="mono">${esc(w.os)}/${esc(w.arch)}</td>
       <td>${statusBadge(w.status)}</td>
       <td>opt-in: <strong>${w.consent && w.consent.opted_in ? 'yes' : 'no'}</strong><div class="hint">GPU: ${esc((w.consent && w.consent.gpu_policy) || 'idle_only')}</div></td>
-      <td>${w.idle && w.idle.is_idle ? 'idle' : 'active'} (${(w.idle && w.idle.idle_seconds) || 0}s)</td>
+      <td class="mono">${w.idle && w.idle.is_idle ? 'idle' : 'active'} (${(w.idle && w.idle.idle_seconds) || 0}s)</td>
       <td>${w.status === 'revoked' ? '<span class="hint">revoked</span>' : `<button type="button" class="btn btn-danger btn-sm" data-revoke="${esc(w.id)}" data-name="${esc(w.name)}">Revoke</button>`}</td>
-    </tr>`).join('') : '<tr><td colspan="6" class="empty">No paired workers yet.</td></tr>';
+    </tr>`).join('') : '<tr><td colspan="6" class="empty">No paired workers yet. Generate a pairing token to connect a LAN PC.</td></tr>';
     wtb.querySelectorAll('[data-revoke]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        askConfirm('Revoke Worker Certificate?', `Revoking ${btn.dataset.name} immediately invalidates its mTLS certificate.`, async () => {
+        askConfirm('Revoke worker certificate?', `Revoking ${btn.dataset.name} immediately invalidates its mTLS certificate.`, async () => {
           await api('/api/app/coord/workers/' + encodeURIComponent(btn.dataset.revoke) + '/revoke', {
             method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason: 'desktop_app_revoke' })
           });
@@ -275,12 +403,12 @@
     const jList = jobs.jobs || [];
     jtb.innerHTML = jList.length ? jList.map((j) => `<tr>
       <td><strong>${esc(j.name)}</strong><div class="hint mono">${esc(j.id)}</div></td>
-      <td><span class="badge">${esc(j.family)}</span></td>
+      <td><span class="status-tag">${esc(j.family)}</span></td>
       <td>${statusBadge(j.status)}</td>
-      <td class="mono">${j.active_lease_id ? '#' + esc(j.active_lease_id) : '—'}</td>
-      <td>${esc(j.attempt_count)} / ${esc(j.max_retries + 1)}</td>
+      <td class="mono">${j.active_lease_id ? '#' + esc(j.active_lease_id) : '-'}</td>
+      <td class="mono">${esc(j.attempt_count)} / ${esc(j.max_retries + 1)}</td>
       <td><button type="button" class="btn btn-secondary btn-sm" data-inspect="${esc(j.id)}">Inspect</button></td>
-    </tr>`).join('') : '<tr><td colspan="6" class="empty">No jobs submitted yet.</td></tr>';
+    </tr>`).join('') : '<tr><td colspan="6" class="empty">No jobs submitted yet. Use Submit Job to enqueue a batch run.</td></tr>';
     jtb.querySelectorAll('[data-inspect]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const detail = await api('/api/app/coord/jobs/' + encodeURIComponent(btn.dataset.inspect));
@@ -293,11 +421,11 @@
     const sList = services.services || [];
     stb.innerHTML = sList.length ? sList.map((sv) => `<tr>
       <td><strong>${esc(sv.name)}</strong></td>
-      <td>${esc(sv.enabled_replicas)}</td>
-      <td>${esc(sv.healthy_replicas)}</td>
-      <td>${esc(sv.draining_replicas)}</td>
-      <td>${sv.single_replica_warning ? `<span class="badge badge-warn">Outage Risk</span> ${esc(sv.warning_message)}` : '<span class="badge badge-ok">Redundant</span>'}</td>
-    </tr>`).join('') : '<tr><td colspan="5" class="empty">No live services enabled.</td></tr>';
+      <td class="mono">${esc(sv.enabled_replicas)}</td>
+      <td class="mono">${esc(sv.healthy_replicas)}</td>
+      <td class="mono">${esc(sv.draining_replicas)}</td>
+      <td>${sv.single_replica_warning ? `<span class="status-tag status-warn">Outage Risk</span> ${esc(sv.warning_message)}` : '<span class="status-tag status-ok">Redundant</span>'}</td>
+    </tr>`).join('') : '<tr><td colspan="5" class="empty">No live services enabled. Services stay off by default.</td></tr>';
 
     const atb = document.getElementById('audit-tbody');
     const aList = audit.events || [];
@@ -307,7 +435,7 @@
       <td>${esc(ev.action)}</td>
       <td class="mono">${esc(ev.target_type)}:${esc(ev.target_id)}</td>
       <td class="hint mono">${esc(ev.details ? JSON.stringify(ev.details) : '')}</td>
-    </tr>`).join('') : '<tr><td colspan="5" class="empty">No audit events yet.</td></tr>';
+    </tr>`).join('') : '<tr><td colspan="5" class="empty">No audit events recorded yet.</td></tr>';
   }
 
   async function refresh() {
@@ -412,7 +540,7 @@
   });
 
   document.getElementById('w-btn-revoke').addEventListener('click', () => {
-    askConfirm('Revoke This Worker?', 'This immediately revokes the device certificate on the coordinator and deletes local keys.', async () => {
+    askConfirm('Revoke this worker?', 'This immediately revokes the device certificate on the coordinator and deletes local keys.', async () => {
       await api('/api/app/worker/revoke', { method: 'POST' });
       showToast('Worker pairing revoked.');
     });
@@ -434,7 +562,7 @@
         })
       });
       formsInitialized = false;
-      showToast('Paired! Enable Opt-In below and click Start Worker.');
+      showToast('Paired. Enable opt-in below and start the worker.');
       refresh();
     } catch (err) { showToast('Pair failed: ' + err.message, true); }
   });
@@ -499,12 +627,13 @@
   document.getElementById('btn-home-pair-token').addEventListener('click', openPairDlg);
   document.getElementById('btn-nav-pair-token').addEventListener('click', openPairDlg);
   document.getElementById('btn-copy-lan').addEventListener('click', async (e) => {
-    const val = e.target.dataset.copy || '';
+    const btn = e.currentTarget;
+    const val = btn.dataset.copy || '';
     if (!val) return;
     try { await navigator.clipboard.writeText(val); showToast('Coordinator URL copied.'); }
     catch { showToast(val); }
   });
-  document.getElementById('btn-pair-close').addEventListener('click', () => dlgPair.close());
+  document.getElementById('btn-pair-close').addEventListener('click', () => closeDialog(dlgPair));
   dlgPair.addEventListener('close', () => { dlgPair.returnValue = ''; });
   document.getElementById('form-pair-token').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -533,7 +662,7 @@
     document.getElementById('job-error').hidden = true;
     dlgJob.showModal();
   });
-  document.getElementById('btn-job-cancel').addEventListener('click', () => dlgJob.close());
+  document.getElementById('btn-job-cancel').addEventListener('click', () => closeDialog(dlgJob));
   dlgJob.addEventListener('close', () => { dlgJob.returnValue = ''; });
   document.getElementById('form-job').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -549,7 +678,7 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: fd.get('name'), family: fd.get('family'), spec: specObj })
       });
-      dlgJob.close();
+      await closeDialog(dlgJob);
       showToast('Job queued.');
       refresh();
     } catch (err) { errEl.hidden = false; errEl.textContent = err.message; }
@@ -565,7 +694,7 @@
     catch (err) { showToast(err.message, true); }
   });
   document.getElementById('btn-quit').addEventListener('click', async () => {
-    try { await api('/api/app/quit', { method: 'POST' }); showToast('Columbina is shutting down…'); }
+    try { await api('/api/app/quit', { method: 'POST' }); showToast('Columbina is shutting down.'); }
     catch (err) { showToast(err.message, true); }
   });
 
