@@ -129,9 +129,33 @@ make build        # produces bin/linux/columbina and bin/windows/columbina.exe
 
 ---
 
-## Quickstart
+## Quickstart (Desktop GUI — No CLI Required)
 
-### 1. Start the Coordinator (Main PC)
+Download `columbina` (Linux) or `columbina.exe` (Windows) and **simply open / double-click it** — no command line or terminal required:
+
+1. **Launch Columbina** — opens the built-in Desktop App window (and on Windows adds a system tray icon with **Open Columbina**, **Pause Now**, **Resume**, **Revoke Pairing**, and **Quit**).
+2. **Toggle Run on Boot** on the **Home** tab (or **Settings & Startup**):
+   - **Windows**: registers `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Columbina` (no admin/UAC required; launches in your desktop session so `GetLastInputInfo` idle detection and the tray icon work automatically).
+   - **Linux**: creates an XDG desktop autostart + menu entry (`~/.config/autostart/columbina.desktop`) for desktop sessions, or a `systemd --user` service on headless hosts.
+3. **Choose this PC's role visually**:
+   - **Main PC (Coordinator)**: click **Start Coordinator** (and optionally *Start Coordinator automatically on boot*), then click **Generate Pair Token** and manage workers, jobs, services, and backups in **Cluster & Jobs**.
+   - **Worker PC (Idle Compute)**: open **Worker & Consent**, paste the Coordinator URL & one-time token, toggle **Opt In**, adjust CPU/RAM/GPU/quiet-hours limits, and click **Start Worker**. Click **Pause Now** anytime to preempt immediately.
+
+---
+
+## Optional CLI / Headless Mode
+
+Every feature also works headlessly via optional subcommands (`columbina help` lists all flags):
+
+### 1. Run on Boot (CLI)
+
+```bash
+./columbina autostart enable     # auto-picks XDG on Linux desktops, systemd --user on headless, HKCU Run on Windows
+./columbina autostart status
+./columbina autostart disable
+```
+
+### 2. Start the Coordinator (Main PC)
 
 ```bash
 ./columbina coordinator \
@@ -146,7 +170,7 @@ make build        # produces bin/linux/columbina and bin/windows/columbina.exe
 
 Open **`http://127.0.0.1:8080`** for the embedded offline LAN dashboard (no external CDN dependencies).
 
-### 2. Pair a Worker PC
+### 3. Pair a Worker PC
 
 ```bash
 # On the coordinator PC: generate a short-lived one-time pairing token
@@ -159,7 +183,7 @@ Open **`http://127.0.0.1:8080`** for the embedded offline LAN dashboard (no exte
   --token XXXX-XXXX-XXXX-XXXX
 ```
 
-### 3. Explicitly Opt In and Run the Worker
+### 4. Explicitly Opt In and Run the Worker
 
 ```bash
 # Linux
@@ -177,7 +201,7 @@ Open **`http://127.0.0.1:8080`** for the embedded offline LAN dashboard (no exte
 
 > **Windows Session 0 Note:** Windows background services cannot read interactive desktop idle time via `GetLastInputInfo`. Using the same `columbina.exe`, run `columbina.exe worker run --require-tray` as the background service and run `columbina.exe tray` inside the interactive desktop session. They communicate locally over `\\.\pipe\columbina-worker` for idle telemetry and the one-click **Pause Now** menu.
 
-### 4. Submit a Sandboxed CI Job
+### 5. Submit a Sandboxed CI Job
 
 ```bash
 ./columbina submit \
@@ -206,9 +230,12 @@ Columbina/
 │   └── columbina/              # Unified single binary (coordinator, worker, tray, CLI)
 ├── internal/
 │   ├── adapters/               # ci_dev, ai, media, data_batch, large_files
+│   ├── app/                    # Desktop app controller (coordinator, worker, autostart)
+│   ├── autostart/              # Windows Registry & Linux XDG / systemd user autostart
 │   ├── cache/                  # Hard-quota LRU disk cache
 │   ├── coordinator/            # mTLS + admin HTTP servers, sweeper, pruner
 │   ├── dashboard/              # Embedded offline web UI (native <dialog> modals)
+│   ├── desktop/                # Embedded desktop app GUI & window/console launcher
 │   ├── idle/                   # Linux IPC/TTY & Windows GetLastInputInfo sensing
 │   ├── integration/            # End-to-end acceptance test suite
 │   ├── localipc/               # Unix socket & pure Win32 Named Pipe IPC

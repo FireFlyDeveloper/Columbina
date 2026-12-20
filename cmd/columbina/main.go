@@ -24,12 +24,18 @@ var version = "dev"
 
 func main() {
 	if len(os.Args) < 2 {
-		printUsage()
-		os.Exit(2)
+		cmdApp(nil)
+		return
 	}
 	cmd := os.Args[1]
 	args := os.Args[2:]
 	switch cmd {
+	case "app", "gui":
+		cmdApp(args)
+	case "autostart":
+		cmdAutostart(args)
+	case "help", "-h", "--help":
+		printUsage()
 	case "coordinator":
 		cmdCoordinator(args)
 	case "worker":
@@ -83,7 +89,14 @@ func main() {
 func printUsage() {
 	fmt.Fprintln(os.Stderr, `Columbina — A LAN-First Pool of Consent-Based Compute
 
-Daemon & Agent Commands:
+Running 'columbina' (or double-clicking columbina.exe) with no arguments opens the Desktop GUI.
+All command-line options below are optional.
+
+Desktop App & Boot Startup:
+  app | gui [--data-dir DIR] [--listen 127.0.0.1:8090] [--minimized] [--no-browser]
+  autostart <enable|disable|status> [--method auto|xdg|systemd]
+
+Daemon & Agent Commands (optional headless mode):
   coordinator [flags]                  Run main-PC coordinator (mTLS, SQLite, web dashboard)
   coordinator backup --data-dir DIR --dest PATH
   coordinator restore --backup PATH --dest DB_PATH

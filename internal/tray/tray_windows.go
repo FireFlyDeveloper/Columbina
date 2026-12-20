@@ -18,8 +18,10 @@ import (
 
 // Options configures the Windows user-session tray helper.
 type Options struct {
-	IPCAddr string
-	Action  string // run, status, pause, resume, revoke
+	IPCAddr   string
+	Action    string // run, status, pause, resume, revoke
+	OnOpenGUI func()
+	OnQuit    func()
 }
 
 var (
@@ -34,33 +36,40 @@ var (
 	procTranslateMessage   = user32.NewProc("TranslateMessage")
 	procDispatchMessageW   = user32.NewProc("DispatchMessageW")
 	procPostQuitMessage    = user32.NewProc("PostQuitMessage")
+	procPostMessageW       = user32.NewProc("PostMessageW")
 	procCreatePopupMenu    = user32.NewProc("CreatePopupMenu")
 	procAppendMenuW        = user32.NewProc("AppendMenuW")
 	procTrackPopupMenu     = user32.NewProc("TrackPopupMenu")
 	procDestroyMenu        = user32.NewProc("DestroyMenu")
 	procGetCursorPos       = user32.NewProc("GetCursorPos")
 	procSetForegroundWin   = user32.NewProc("SetForegroundWindow")
+	procLoadIconW          = user32.NewProc("LoadIconW")
 	procGetModuleHandleW   = kernel32.NewProc("GetModuleHandleW")
 )
 
 const (
-	nimAdd       = 0x00000000
-	nimModify    = 0x00000001
-	nimDelete    = 0x00000002
-	nifMessage   = 0x00000001
-	nifTip       = 0x00000004
-	wmApp        = 0x8000
-	wmTrayIcon   = wmApp + 1
-	wmDestroy    = 0x0002
-	wmCommand    = 0x0111
-	wmRButtonUp  = 0x0205
-	mfString     = 0x0000
-	mfSeparator  = 0x0800
-	tpmReturnCmd = 0x0100
-	cmdPause     = 1001
-	cmdResume    = 1002
-	cmdRevoke    = 1003
-	cmdExit      = 1004
+	nimAdd          = 0x00000000
+	nimModify       = 0x00000001
+	nimDelete       = 0x00000002
+	nifMessage      = 0x00000001
+	nifIcon         = 0x00000002
+	nifTip          = 0x00000004
+	idiApplication  = 32512
+	wmApp           = 0x8000
+	wmTrayIcon      = wmApp + 1
+	wmDestroy       = 0x0002
+	wmClose         = 0x0010
+	wmLButtonUp     = 0x0202
+	wmLButtonDblClk = 0x0203
+	wmRButtonUp     = 0x0205
+	mfString        = 0x0000
+	mfSeparator     = 0x0800
+	tpmReturnCmd    = 0x0100
+	cmdOpenGUI      = 1000
+	cmdPause        = 1001
+	cmdResume       = 1002
+	cmdRevoke       = 1003
+	cmdExit         = 1004
 )
 
 type wndClassExW struct {
@@ -121,9 +130,10 @@ func Run(ctx context.Context, opts Options) error {
 	// Background idle reporter using Win32 GetLastInputInfo inside the interactive desktop session.
 	go reportIdleLoop(ctx, addr)
 
-	// Run Win32 message loop for system tray icon & Pause Now / Resume / Revoke menu.
+	// Run Win32 message loop for system tray icon & Open / Pause Now / Resume / Revoke / Quit menu.
 	className, _ := windows.UTF16PtrFromString("ColumbinaTrayWindow")
 	hInst, _, _ := procGetModuleHandleW.Call(0)
+	hIcon, _, _ := procLoadIconW.Call(0, idiApplication)
 
 	var hwnd windows.Handle
 	var nid notifyIconDataW
@@ -131,12 +141,21 @@ func Run(ctx context.Context, opts Options) error {
 	wndProc := syscall.NewCallback(func(h windows.Handle, m uint32, wParam, lParam uintptr) uintptr {
 		switch m {
 		case wmTrayIcon:
+			if (lParam == wmLButtonUp || lParam == wmLButtonDblClk) && opts.OnOpenGUI != nil {
+				go opts.OnOpenGUI()
+				return 0
+			}
 			if lParam == wmRButtonUp {
 				menu, _, _ := procCreatePopupMenu.Call()
+				if opts.OnOpenGUI != nil {
+					oLabel, _ := windows.UTF16PtrFromString("Open Columbina")
+					_, _, _ = procAppendMenuW.Call(menu, mfString, cmdOpenGUI, uintptr(unsafe.Pointer(oLabel)))
+					_, _, _ = procAppendMenuW.Call(menu, mfSeparator, 0, 0)
+				}
 				pLabel, _ := windows.UTF16PtrFromString("Pause Now")
 				rLabel, _ := windows.UTF16PtrFromString("Resume")
 				rvLabel, _ := windows.UTF16PtrFromString("Revoke Pairing")
-				eLabel, _ := windows.UTF16PtrFromString("Exit")
+				eLabel, _ := windows.UTF16PtrFromString("Quit Columbina")
 				_, _, _ = procAppendMenuW.Call(menu, mfString, cmdPause, uintptr(unsafe.Pointer(pLabel)))
 				_, _, _ = procAppendMenuW.Call(menu, mfString, cmdResume, uintptr(unsafe.Pointer(rLabel)))
 				_, _, _ = procAppendMenuW.Call(menu, mfSeparator, 0, 0)
@@ -149,6 +168,10 @@ func Run(ctx context.Context, opts Options) error {
 				cmd, _, _ := procTrackPopupMenu.Call(menu, tpmReturnCmd, uintptr(pt.X), uintptr(pt.Y), 0, uintptr(h), 0)
 				_, _, _ = procDestroyMenu.Call(menu)
 				switch cmd {
+				case cmdOpenGUI:
+					if opts.OnOpenGUI != nil {
+						go opts.OnOpenGUI()
+					}
 				case cmdPause:
 					_, _ = localipc.Send(context.Background(), addr, types.LocalIPCRequest{Action: "pause", Reason: "tray_pause_now"})
 				case cmdResume:
@@ -156,9 +179,16 @@ func Run(ctx context.Context, opts Options) error {
 				case cmdRevoke:
 					_, _ = localipc.Send(context.Background(), addr, types.LocalIPCRequest{Action: "revoke", Reason: "tray_revoke"})
 				case cmdExit:
+					if opts.OnQuit != nil {
+						go opts.OnQuit()
+					}
 					_, _, _ = procPostQuitMessage.Call(0)
 				}
 			}
+			return 0
+		case wmClose:
+			_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+			_, _, _ = procPostQuitMessage.Call(0)
 			return 0
 		case wmDestroy:
 			_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
@@ -173,6 +203,7 @@ func Run(ctx context.Context, opts Options) error {
 		CbSize:        uint32(unsafe.Sizeof(wndClassExW{})),
 		LpfnWndProc:   wndProc,
 		HInstance:     windows.Handle(hInst),
+		HIcon:         windows.Handle(hIcon),
 		LpszClassName: className,
 	}
 	_, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
@@ -184,14 +215,21 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	hwnd = windows.Handle(ret)
 
+	// Exit message loop cleanly when context is canceled.
+	go func() {
+		<-ctx.Done()
+		_, _, _ = procPostMessageW.Call(uintptr(hwnd), wmClose, 0, 0)
+	}()
+
 	nid = notifyIconDataW{
 		CbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),
 		HWnd:             hwnd,
 		UID:              1,
-		UFlags:           nifMessage | nifTip,
+		UFlags:           nifMessage | nifIcon | nifTip,
 		UCallbackMessage: wmTrayIcon,
+		HIcon:            windows.Handle(hIcon),
 	}
-	setTip(&nid, "Columbina Worker Helper")
+	setTip(&nid, "Columbina — Consent-Based Compute")
 	_, _, _ = procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
 	defer func() {
 		_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))

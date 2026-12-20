@@ -13,8 +13,10 @@ import (
 
 // Options configures the local companion helper (Linux CLI/monitor mode).
 type Options struct {
-	IPCAddr string
-	Action  string // watch, status, pause, resume, revoke
+	IPCAddr   string
+	Action    string // watch, status, pause, resume, revoke
+	OnOpenGUI func()
+	OnQuit    func()
 }
 
 // Run connects to the worker's local Unix socket to display status or execute owner controls.

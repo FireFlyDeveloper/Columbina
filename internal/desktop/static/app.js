@@ -1,0 +1,554 @@
+(() => {
+  'use strict';
+
+  const tabMeta = {
+    home: ['Home', 'A LAN-first pool of consent-based compute — no CLI required.'],
+    cluster: ['Cluster & Jobs', 'Manage paired workers, durable queues, live services, and backups.'],
+    worker: ['Worker & Consent', 'Pair this PC and control exactly how and when idle compute is shared.'],
+    settings: ['Settings & Startup', 'Configure Run on Boot and coordinator network listeners.']
+  };
+
+  const defaultSpecs = {
+    ci_dev: JSON.stringify({ repo_path: './examples/sample-ci-repo', command: ['go', 'test', '-v', './...'] }, null, 2),
+    ai: JSON.stringify({ model_id: 'embed-v1', model_share_path: 'share://models/embed-v1.bin', batch_items: ['item-1', 'item-2'], chunk_size: 1 }, null, 2),
+    media: JSON.stringify({ input_share_path: 'share://media/input.bin', output_share_path: 'share://media/out', mode: 'chunked_copy_verify' }, null, 2),
+    data_batch: JSON.stringify({ input_share_path: 'share://data/docs', output_share_path: 'share://data/out', operation: 'word_index' }, null, 2),
+    large_files: JSON.stringify({ source_share_path: 'share://files/raw', output_share_path: 'share://files/out', operation: 'checksum_tree', bandwidth_limit_mbps: 50 }, null, 2)
+  };
+
+  let appState = null;
+  let formsInitialized = false;
+  let confirmCallback = null;
+  let toastTimer = null;
+
+  const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => (
+    { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+  ));
+
+  const showToast = (msg, isErr = false) => {
+    const el = document.getElementById('toast');
+    el.hidden = false;
+    el.textContent = msg;
+    el.classList.toggle('is-err', isErr);
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.hidden = true; }, 4500);
+  };
+
+  const statusBadge = (st) => {
+    const s = String(st || '').toLowerCase();
+    let cls = 'badge';
+    if (s === 'idle' || s === 'completed' || s === 'healthy' || s === 'running') cls += ' badge-ok';
+    else if (s === 'paused' || s === 'draining' || s === 'yielded' || s === 'queued' || s === 'paired') cls += ' badge-warn';
+    else if (s === 'revoked' || s === 'failed' || s === 'unhealthy' || s === 'canceled') cls += ' badge-danger';
+    else if (s === 'busy' || s === 'leased') cls += ' badge-info';
+    return `<span class="${cls}">${esc(st)}</span>`;
+  };
+
+  const mapToLines = (obj) => Object.entries(obj || {}).map(([k, v]) => `${k}=${v}`).join('\n');
+  const linesToMap = (text, asInt = false) => {
+    const out = {};
+    String(text || '').split('\n').forEach((line) => {
+      const t = line.trim();
+      if (!t || !t.includes('=')) return;
+      const idx = t.indexOf('=');
+      const k = t.slice(0, idx).trim().toLowerCase();
+      const v = t.slice(idx + 1).trim();
+      if (!k || !v) return;
+      out[k] = asInt ? Number(v) : v;
+    });
+    return out;
+  };
+
+  async function api(url, opts) {
+    const resp = await fetch(url, opts);
+    const text = await resp.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; }
+    if (!resp.ok) throw new Error(data.error || data.message || text || resp.statusText);
+    return data;
+  }
+
+  function switchTab(tab) {
+    document.querySelectorAll('.nav-item').forEach((btn) => {
+      btn.classList.toggle('is-active', btn.dataset.tab === tab);
+    });
+    document.querySelectorAll('.tab-panel').forEach((p) => {
+      const active = p.id === `tab-${tab}`;
+      p.hidden = !active;
+      p.classList.toggle('is-active', active);
+    });
+    const meta = tabMeta[tab] || tabMeta.home;
+    document.getElementById('page-title').textContent = meta[0];
+    document.getElementById('page-subtitle').textContent = meta[1];
+  }
+
+  function askConfirm(title, msg, cb) {
+    confirmCallback = cb;
+    document.getElementById('dlg-confirm-title').textContent = title;
+    document.getElementById('dlg-confirm-msg').textContent = msg;
+    document.getElementById('dlg-confirm').showModal();
+  }
+
+  const dlgConfirm = document.getElementById('dlg-confirm');
+  dlgConfirm.addEventListener('close', async () => {
+    const choice = dlgConfirm.returnValue;
+    dlgConfirm.returnValue = '';
+    const cb = confirmCallback;
+    confirmCallback = null;
+    if (choice === 'confirm' && cb) {
+      try { await cb(); } catch (err) { showToast(err.message, true); }
+      refresh();
+    }
+  });
+
+  function renderState(s) {
+    appState = s;
+    document.getElementById('app-version').textContent = s.version || 'Desktop';
+    document.getElementById('host-badge').textContent = `${s.hostname || 'local'} · ${s.os}/${s.arch}`;
+    document.getElementById('home-os').textContent = `${s.os}/${s.arch}`;
+    document.getElementById('home-ips').textContent = (s.lan_ips || []).join(', ') || '127.0.0.1';
+    document.getElementById('home-datadir').textContent = s.data_dir || '—';
+
+    // Autostart
+    const as = s.autostart || {};
+    document.getElementById('home-autostart').checked = !!as.enabled;
+    document.getElementById('settings-autostart').checked = !!as.enabled;
+    document.getElementById('home-boot-method').textContent = as.method || '—';
+    document.getElementById('as-status').textContent = as.enabled ? 'Enabled' : 'Disabled';
+    document.getElementById('as-method').textContent = as.method || '—';
+    document.getElementById('as-path').textContent = as.path || '—';
+    document.getElementById('as-command').textContent = as.command || '—';
+    document.getElementById('as-details').textContent = as.details || '';
+
+    // Coordinator
+    const c = s.coordinator || {};
+    const cRun = !!c.running;
+    document.getElementById('dot-coord').className = 'dot ' + (cRun ? 'is-ok' : '');
+    document.getElementById('lbl-coord').textContent = cRun ? 'Running' : 'Stopped';
+    document.getElementById('home-coord-badge').textContent = cRun ? 'Running' : 'Stopped';
+    document.getElementById('home-coord-badge').className = 'badge ' + (cRun ? 'badge-ok' : '');
+    document.getElementById('home-coord-url').textContent = cRun ? (c.mtls_url || c.mtls_addr) : '—';
+    document.getElementById('home-coord-fp').textContent = cRun ? (c.ca_fingerprint || '').slice(0, 29) + '…' : '—';
+    document.getElementById('home-coord-auto').checked = !!(c.config && c.config.auto_start);
+    document.getElementById('btn-coord-start').hidden = cRun;
+    document.getElementById('btn-coord-stop').hidden = !cRun;
+    document.getElementById('btn-home-pair-token').hidden = !cRun;
+    document.getElementById('cluster-stopped').hidden = cRun;
+    document.getElementById('cluster-running').hidden = !cRun;
+
+    // Worker
+    const w = s.worker || {};
+    const wPaired = !!w.paired;
+    const wRun = !!w.running;
+    const wPaused = !!(w.config && w.config.consent && w.config.consent.paused);
+    const wStatus = wRun ? (w.live_status && w.live_status.status ? w.live_status.status : 'running') : (wPaired ? 'stopped' : 'unpaired');
+
+    document.getElementById('dot-worker').className = 'dot ' + (wRun ? (wPaused ? 'is-warn' : 'is-ok') : '');
+    document.getElementById('lbl-worker').textContent = wRun ? (wPaused ? 'Paused' : wStatus) : (wPaired ? 'Stopped' : 'Unpaired');
+    document.getElementById('home-worker-badge').textContent = wStatus;
+    document.getElementById('home-worker-badge').className = 'badge ' + (wRun ? (wPaused ? 'badge-warn' : 'badge-ok') : '');
+    document.getElementById('home-worker-id').textContent = wPaired ? w.config.worker_id : 'Not paired';
+    document.getElementById('home-worker-gpu').textContent = (w.config && w.config.consent && w.config.consent.gpu_policy) || 'idle_only';
+    const idleInfo = w.live_status && w.live_status.idle;
+    document.getElementById('home-worker-idle').textContent = idleInfo
+      ? `${idleInfo.is_idle ? 'idle' : 'active'} (${idleInfo.idle_seconds || 0}s · ${idleInfo.source || ''})`
+      : '—';
+
+    document.getElementById('home-worker-auto').checked = !!w.auto_start;
+    document.getElementById('home-worker-optin').checked = !!(w.config && w.config.consent && w.config.consent.opted_in);
+    document.getElementById('btn-worker-go-pair').hidden = wPaired;
+    document.getElementById('btn-worker-start').hidden = !wPaired || wRun;
+    document.getElementById('btn-worker-stop').hidden = !wRun;
+    document.getElementById('btn-top-pause').hidden = !wRun || wPaused;
+    document.getElementById('btn-top-resume').hidden = !wRun || !wPaused;
+
+    // Worker tab pairing / paired card
+    document.getElementById('worker-pair-card').hidden = wPaired;
+    document.getElementById('worker-paired-card').hidden = !wPaired;
+    if (wPaired) {
+      document.getElementById('w-id').textContent = w.config.worker_id || '—';
+      document.getElementById('w-coord-url').textContent = w.config.coordinator_url || '—';
+      document.getElementById('w-cert-serial').textContent = w.config.cert_serial || '—';
+      document.getElementById('w-status-badge').textContent = wStatus;
+      document.getElementById('w-status-badge').className = 'badge ' + (wRun ? (wPaused ? 'badge-warn' : 'badge-ok') : '');
+      document.getElementById('w-btn-start').hidden = wRun;
+      document.getElementById('w-btn-stop').hidden = !wRun;
+    }
+
+    // Capabilities
+    const caps = w.capabilities || {};
+    document.getElementById('cap-cpu-ram').textContent = `${caps.cpu_cores || 0} cores · ${caps.ram_mb || 0} MB RAM`;
+    document.getElementById('cap-disk').textContent = `${caps.free_disk_mb || 0} MB free`;
+    document.getElementById('cap-gpus').textContent = (caps.gpus || []).map((g) => `${g.name} (${g.vram_mb} MB)`).join(', ') || 'None';
+    document.getElementById('cap-runtimes').textContent = (caps.runtimes || []).join(', ') || 'None';
+    document.getElementById('cap-codecs').textContent = (caps.codecs || []).join(', ') || 'None';
+    document.getElementById('cap-sandbox').textContent = (caps.sandbox_backends || []).join(', ') || 'None';
+    document.getElementById('cap-mounts').textContent = (caps.storage_mounts || []).join(', ') || 'None';
+
+    // Populate editable forms once on initial load so polling never clobbers user typing.
+    if (!formsInitialized) {
+      formsInitialized = true;
+      const cc = c.config || {};
+      const fc = document.getElementById('form-coord-config');
+      fc.auto_start.checked = !!cc.auto_start;
+      fc.mtls_listen.value = cc.mtls_listen || '0.0.0.0:8443';
+      fc.admin_listen.value = cc.admin_listen || '127.0.0.1:8080';
+      fc.retention_days.value = cc.retention_days || 14;
+      fc.shared_mounts.value = mapToLines(cc.shared_mounts);
+
+      const wc = w.config || {};
+      const con = wc.consent || {};
+      const qh = con.quiet_hours || {};
+      const fw = document.getElementById('form-worker-config');
+      fw.opted_in.checked = !!con.opted_in;
+      fw.auto_start.checked = !!w.auto_start;
+      fw.idle_threshold_sec.value = con.idle_threshold_sec || 300;
+      fw.cpu_percent_cap.value = con.cpu_percent_cap || 50;
+      fw.memory_mb_cap.value = con.memory_mb_cap || 4096;
+      fw.gpu_policy.value = con.gpu_policy || 'idle_only';
+      fw.disk_cache_quota_mb.value = con.disk_cache_quota_mb || 10240;
+      fw.grace_period_sec.value = con.grace_period_sec || 10;
+      fw.quiet_enabled.checked = !!qh.enabled;
+      fw.quiet_start.value = qh.start || '22:00';
+      fw.quiet_end.value = qh.end || '07:00';
+      fw.storage_mounts.value = mapToLines(wc.storage_mounts);
+      fw.service_ports.value = mapToLines(wc.service_ports);
+    }
+  }
+
+  async function refreshCluster() {
+    const [status, workers, jobs, services, audit] = await Promise.all([
+      api('/api/app/coord/status'),
+      api('/api/app/coord/workers'),
+      api('/api/app/coord/jobs'),
+      api('/api/app/coord/services'),
+      api('/api/app/coord/audit?limit=30')
+    ]);
+    document.getElementById('m-workers-total').textContent = status.workers_total ?? 0;
+    document.getElementById('m-workers-sub').textContent = `${status.workers_idle ?? 0} idle · ${status.workers_busy ?? 0} busy · ${status.workers_paused ?? 0} paused`;
+    document.getElementById('m-jobs-queued').textContent = status.jobs_queued ?? 0;
+    document.getElementById('m-jobs-running').textContent = `${status.jobs_running ?? 0} leased / running`;
+    document.getElementById('m-jobs-completed').textContent = status.jobs_completed ?? 0;
+    document.getElementById('m-jobs-failed').textContent = `${status.jobs_failed ?? 0} failed`;
+    document.getElementById('m-retention').textContent = `${status.retention_days ?? 14}d`;
+
+    const banner = document.getElementById('outage-banner');
+    const warns = status.single_replica_warnings || [];
+    banner.hidden = warns.length === 0;
+    banner.textContent = warns.map((w) => w.warning_message).join(' | ');
+
+    const wtb = document.getElementById('workers-tbody');
+    const wList = workers.workers || [];
+    wtb.innerHTML = wList.length ? wList.map((w) => `<tr>
+      <td><strong>${esc(w.name)}</strong><div class="hint mono">${esc(w.id)}</div></td>
+      <td>${esc(w.os)}/${esc(w.arch)}</td>
+      <td>${statusBadge(w.status)}</td>
+      <td>opt-in: <strong>${w.consent && w.consent.opted_in ? 'yes' : 'no'}</strong><div class="hint">GPU: ${esc((w.consent && w.consent.gpu_policy) || 'idle_only')}</div></td>
+      <td>${w.idle && w.idle.is_idle ? 'idle' : 'active'} (${(w.idle && w.idle.idle_seconds) || 0}s)</td>
+      <td>${w.status === 'revoked' ? '<span class="hint">revoked</span>' : `<button type="button" class="btn btn-danger btn-sm" data-revoke="${esc(w.id)}" data-name="${esc(w.name)}">Revoke</button>`}</td>
+    </tr>`).join('') : '<tr><td colspan="6" class="empty">No paired workers yet.</td></tr>';
+    wtb.querySelectorAll('[data-revoke]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        askConfirm('Revoke Worker Certificate?', `Revoking ${btn.dataset.name} immediately invalidates its mTLS certificate.`, async () => {
+          await api('/api/app/coord/workers/' + encodeURIComponent(btn.dataset.revoke) + '/revoke', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reason: 'desktop_app_revoke' })
+          });
+          showToast('Worker revoked.');
+        });
+      });
+    });
+
+    const jtb = document.getElementById('jobs-tbody');
+    const jList = jobs.jobs || [];
+    jtb.innerHTML = jList.length ? jList.map((j) => `<tr>
+      <td><strong>${esc(j.name)}</strong><div class="hint mono">${esc(j.id)}</div></td>
+      <td><span class="badge">${esc(j.family)}</span></td>
+      <td>${statusBadge(j.status)}</td>
+      <td class="mono">${j.active_lease_id ? '#' + esc(j.active_lease_id) : '—'}</td>
+      <td>${esc(j.attempt_count)} / ${esc(j.max_retries + 1)}</td>
+      <td><button type="button" class="btn btn-secondary btn-sm" data-inspect="${esc(j.id)}">Inspect</button></td>
+    </tr>`).join('') : '<tr><td colspan="6" class="empty">No jobs submitted yet.</td></tr>';
+    jtb.querySelectorAll('[data-inspect]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const detail = await api('/api/app/coord/jobs/' + encodeURIComponent(btn.dataset.inspect));
+        document.getElementById('inspect-content').textContent = JSON.stringify(detail, null, 2);
+        document.getElementById('dlg-inspect').showModal();
+      });
+    });
+
+    const stb = document.getElementById('services-tbody');
+    const sList = services.services || [];
+    stb.innerHTML = sList.length ? sList.map((sv) => `<tr>
+      <td><strong>${esc(sv.name)}</strong></td>
+      <td>${esc(sv.enabled_replicas)}</td>
+      <td>${esc(sv.healthy_replicas)}</td>
+      <td>${esc(sv.draining_replicas)}</td>
+      <td>${sv.single_replica_warning ? `<span class="badge badge-warn">Outage Risk</span> ${esc(sv.warning_message)}` : '<span class="badge badge-ok">Redundant</span>'}</td>
+    </tr>`).join('') : '<tr><td colspan="5" class="empty">No live services enabled.</td></tr>';
+
+    const atb = document.getElementById('audit-tbody');
+    const aList = audit.events || [];
+    atb.innerHTML = aList.length ? aList.map((ev) => `<tr>
+      <td class="hint mono">${esc(new Date(ev.timestamp).toLocaleTimeString())}</td>
+      <td class="mono">${esc(ev.actor)}</td>
+      <td>${esc(ev.action)}</td>
+      <td class="mono">${esc(ev.target_type)}:${esc(ev.target_id)}</td>
+      <td class="hint mono">${esc(ev.details ? JSON.stringify(ev.details) : '')}</td>
+    </tr>`).join('') : '<tr><td colspan="5" class="empty">No audit events yet.</td></tr>';
+  }
+
+  async function refresh() {
+    try {
+      const s = await api('/api/app/state');
+      renderState(s);
+      if (s.coordinator && s.coordinator.running) {
+        await refreshCluster();
+      }
+    } catch (err) {
+      showToast('Status error: ' + err.message, true);
+    }
+  }
+
+  async function toggleAutostart(enable) {
+    try {
+      const path = enable ? '/api/app/autostart/enable' : '/api/app/autostart/disable';
+      await api(path, { method: 'POST' });
+      showToast(enable ? 'Run on Boot enabled.' : 'Run on Boot disabled.');
+    } catch (err) {
+      showToast('Run on Boot failed: ' + err.message, true);
+    }
+    refresh();
+  }
+
+  // Nav tabs
+  document.querySelectorAll('.nav-item').forEach((btn) => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  });
+  document.getElementById('btn-worker-go-pair').addEventListener('click', () => switchTab('worker'));
+
+  // Autostart toggles
+  document.getElementById('home-autostart').addEventListener('change', (e) => toggleAutostart(e.target.checked));
+  document.getElementById('settings-autostart').addEventListener('change', (e) => toggleAutostart(e.target.checked));
+
+  // Coordinator controls
+  const startCoord = async () => {
+    try { await api('/api/app/coordinator/start', { method: 'POST' }); showToast('Coordinator started.'); }
+    catch (err) { showToast(err.message, true); }
+    refresh();
+  };
+  document.getElementById('btn-coord-start').addEventListener('click', startCoord);
+  document.getElementById('btn-cluster-start-coord').addEventListener('click', startCoord);
+  document.getElementById('btn-coord-stop').addEventListener('click', async () => {
+    try { await api('/api/app/coordinator/stop', { method: 'POST' }); showToast('Coordinator stopped.'); }
+    catch (err) { showToast(err.message, true); }
+    refresh();
+  });
+  document.getElementById('home-coord-auto').addEventListener('change', async (e) => {
+    const cfg = Object.assign({}, (appState && appState.coordinator && appState.coordinator.config) || {}, { auto_start: e.target.checked });
+    try {
+      await api('/api/app/coordinator/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfg) });
+      document.getElementById('cc-auto-start').checked = e.target.checked;
+      showToast('Coordinator startup setting saved.');
+    } catch (err) { showToast(err.message, true); }
+    refresh();
+  });
+
+  // Worker controls
+  const startWorker = async () => {
+    try { await api('/api/app/worker/start', { method: 'POST' }); showToast('Worker started.'); }
+    catch (err) { showToast(err.message, true); }
+    refresh();
+  };
+  const stopWorker = async () => {
+    try { await api('/api/app/worker/stop', { method: 'POST' }); showToast('Worker stopped.'); }
+    catch (err) { showToast(err.message, true); }
+    refresh();
+  };
+  document.getElementById('btn-worker-start').addEventListener('click', startWorker);
+  document.getElementById('w-btn-start').addEventListener('click', startWorker);
+  document.getElementById('btn-worker-stop').addEventListener('click', stopWorker);
+  document.getElementById('w-btn-stop').addEventListener('click', stopWorker);
+
+  document.getElementById('btn-top-pause').addEventListener('click', async () => {
+    try { await api('/api/app/worker/pause', { method: 'POST' }); showToast('Worker paused immediately.'); }
+    catch (err) { showToast(err.message, true); }
+    refresh();
+  });
+  document.getElementById('btn-top-resume').addEventListener('click', async () => {
+    try { await api('/api/app/worker/resume', { method: 'POST' }); showToast('Worker resumed.'); }
+    catch (err) { showToast(err.message, true); }
+    refresh();
+  });
+
+  document.getElementById('home-worker-auto').addEventListener('change', async (e) => {
+    try {
+      await api('/api/app/worker/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ auto_start: e.target.checked }) });
+      document.getElementById('wc-auto-start').checked = e.target.checked;
+      showToast('Worker startup setting saved.');
+    } catch (err) { showToast(err.message, true); }
+    refresh();
+  });
+
+  document.getElementById('home-worker-optin').addEventListener('change', async (e) => {
+    try {
+      await api('/api/app/worker/config', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ opted_in: e.target.checked }) });
+      document.getElementById('wc-opted-in').checked = e.target.checked;
+      showToast(e.target.checked ? 'Worker opted in.' : 'Worker opted out.');
+    } catch (err) { showToast(err.message, true); }
+    refresh();
+  });
+
+  document.getElementById('w-btn-revoke').addEventListener('click', () => {
+    askConfirm('Revoke This Worker?', 'This immediately revokes the device certificate on the coordinator and deletes local keys.', async () => {
+      await api('/api/app/worker/revoke', { method: 'POST' });
+      showToast('Worker pairing revoked.');
+    });
+  });
+
+  // Forms
+  document.getElementById('form-worker-pair').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api('/api/app/worker/pair', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          coordinator_url: fd.get('coordinator_url'),
+          token: fd.get('token'),
+          worker_name: fd.get('worker_name'),
+          ca_fingerprint: fd.get('ca_fingerprint')
+        })
+      });
+      formsInitialized = false;
+      showToast('Paired! Enable Opt-In below and click Start Worker.');
+      refresh();
+    } catch (err) { showToast('Pair failed: ' + err.message, true); }
+  });
+
+  document.getElementById('form-worker-config').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api('/api/app/worker/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          opted_in: !!fd.get('opted_in'),
+          auto_start: !!fd.get('auto_start'),
+          idle_threshold_sec: Number(fd.get('idle_threshold_sec')),
+          cpu_percent_cap: Number(fd.get('cpu_percent_cap')),
+          memory_mb_cap: Number(fd.get('memory_mb_cap')),
+          gpu_policy: fd.get('gpu_policy'),
+          disk_cache_quota_mb: Number(fd.get('disk_cache_quota_mb')),
+          grace_period_sec: Number(fd.get('grace_period_sec')),
+          quiet_hours: {
+            enabled: !!fd.get('quiet_enabled'),
+            start: String(fd.get('quiet_start') || '22:00'),
+            end: String(fd.get('quiet_end') || '07:00')
+          },
+          storage_mounts: linesToMap(fd.get('storage_mounts'), false),
+          service_ports: linesToMap(fd.get('service_ports'), true)
+        })
+      });
+      showToast('Worker consent settings saved.');
+      refresh();
+    } catch (err) { showToast('Save failed: ' + err.message, true); }
+  });
+
+  document.getElementById('form-coord-config').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      await api('/api/app/coordinator/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          auto_start: !!fd.get('auto_start'),
+          mtls_listen: fd.get('mtls_listen'),
+          admin_listen: fd.get('admin_listen'),
+          retention_days: Number(fd.get('retention_days')),
+          shared_mounts: linesToMap(fd.get('shared_mounts'), false)
+        })
+      });
+      showToast('Coordinator configuration saved.');
+      refresh();
+    } catch (err) { showToast('Save failed: ' + err.message, true); }
+  });
+
+  // Pair Token dialog
+  const dlgPair = document.getElementById('dlg-pair');
+  const openPairDlg = () => {
+    document.getElementById('pair-token-out').hidden = true;
+    dlgPair.showModal();
+  };
+  document.getElementById('btn-open-pair').addEventListener('click', openPairDlg);
+  document.getElementById('btn-home-pair-token').addEventListener('click', openPairDlg);
+  document.getElementById('btn-pair-close').addEventListener('click', () => dlgPair.close());
+  dlgPair.addEventListener('close', () => { dlgPair.returnValue = ''; });
+  document.getElementById('form-pair-token').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    try {
+      const res = await api('/api/app/coord/pairing/tokens', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ label: fd.get('label'), ttl_minutes: Number(fd.get('ttl_minutes')) })
+      });
+      const coordURL = (appState && appState.coordinator && appState.coordinator.mtls_url) || 'https://<main-pc-ip>:8443';
+      const box = document.getElementById('pair-token-out');
+      box.hidden = false;
+      box.textContent = `Token: ${res.token}\nExpires: ${res.expires_at}\nCoordinator URL: ${coordURL}\n\nEnter this token in the Worker & Consent tab on the worker PC.`;
+    } catch (err) { showToast(err.message, true); }
+  });
+
+  // Submit Job dialog
+  const dlgJob = document.getElementById('dlg-job');
+  const jobSpec = document.getElementById('job-spec');
+  jobSpec.value = defaultSpecs.ci_dev;
+  document.getElementById('job-family').addEventListener('change', (e) => {
+    jobSpec.value = defaultSpecs[e.target.value] || '{}';
+  });
+  document.getElementById('btn-open-job').addEventListener('click', () => {
+    document.getElementById('job-error').hidden = true;
+    dlgJob.showModal();
+  });
+  document.getElementById('btn-job-cancel').addEventListener('click', () => dlgJob.close());
+  dlgJob.addEventListener('close', () => { dlgJob.returnValue = ''; });
+  document.getElementById('form-job').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById('job-error');
+    errEl.hidden = true;
+    const fd = new FormData(e.target);
+    let specObj;
+    try { specObj = JSON.parse(String(fd.get('spec') || '{}')); }
+    catch (pErr) { errEl.hidden = false; errEl.textContent = 'Invalid JSON: ' + pErr.message; return; }
+    try {
+      await api('/api/app/coord/jobs', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: fd.get('name'), family: fd.get('family'), spec: specObj })
+      });
+      dlgJob.close();
+      showToast('Job queued.');
+      refresh();
+    } catch (err) { errEl.hidden = false; errEl.textContent = err.message; }
+  });
+
+  // Maintenance & Quit
+  document.getElementById('btn-backup').addEventListener('click', async () => {
+    try { const r = await api('/api/app/coord/admin/backup', { method: 'POST' }); showToast('Backup verified: ' + r.path); }
+    catch (err) { showToast(err.message, true); }
+  });
+  document.getElementById('btn-prune').addEventListener('click', async () => {
+    try { const r = await api('/api/app/coord/admin/prune', { method: 'POST' }); showToast(`Pruned ${r.deleted} expired log row(s).`); }
+    catch (err) { showToast(err.message, true); }
+  });
+  document.getElementById('btn-quit').addEventListener('click', async () => {
+    try { await api('/api/app/quit', { method: 'POST' }); showToast('Columbina is shutting down…'); }
+    catch (err) { showToast(err.message, true); }
+  });
+
+  refresh();
+  setInterval(refresh, 3000);
+})();
