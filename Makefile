@@ -3,6 +3,7 @@
 GO ?= go
 VERSION ?= dev
 LDFLAGS ?= -s -w -X main.version=$(VERSION)
+WIN_LDFLAGS ?= $(LDFLAGS) -H=windowsgui
 
 BIN_LINUX := bin/linux
 BIN_WIN := bin/windows
@@ -16,8 +17,8 @@ build-linux:
 
 build-windows:
 	@mkdir -p $(BIN_WIN)
-	@echo "Building windows/amd64 columbina.exe ($(VERSION))"
-	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_WIN)/columbina.exe ./cmd/columbina
+	@echo "Building windows/amd64 columbina.exe ($(VERSION), GUI subsystem)"
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 $(GO) build -trimpath -ldflags "$(WIN_LDFLAGS)" -o $(BIN_WIN)/columbina.exe ./cmd/columbina
 
 test:
 	$(GO) test -v -race ./...

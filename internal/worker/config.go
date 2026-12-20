@@ -166,7 +166,9 @@ func probeGPUs() []types.GPUInfo {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits").Output()
+	cmd := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits")
+	hideCommandWindow(cmd)
+	out, err := cmd.Output()
 	if err != nil {
 		return nil
 	}
@@ -192,7 +194,9 @@ func probeCodecs() []string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "ffmpeg", "-hide_banner", "-codecs").Output()
+	cmd := exec.CommandContext(ctx, "ffmpeg", "-hide_banner", "-codecs")
+	hideCommandWindow(cmd)
+	out, err := cmd.Output()
 	if err != nil {
 		return nil
 	}

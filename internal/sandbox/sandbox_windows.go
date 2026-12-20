@@ -8,8 +8,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
+
+const createNoWindow = 0x08000000
+
+func hideWin(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
+}
 
 func detectOSBackends() []string {
 	var backends []string
@@ -28,7 +35,9 @@ func probeWin(bin string, arg string) bool {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	return exec.CommandContext(ctx, bin, arg).Run() == nil
+	cmd := exec.CommandContext(ctx, bin, arg)
+	hideWin(cmd)
+	return cmd.Run() == nil
 }
 
 func prepareOS(cfg Config) (*PreparedCommand, error) {
@@ -48,8 +57,12 @@ func prepareOS(cfg Config) (*PreparedCommand, error) {
 		workAbs, _ := filepath.Abs(cfg.WorkDir)
 		stageAbs, _ := filepath.Abs(cfg.StagingDir)
 		// Restrict ACLs on scratch directories exclusively to the dedicated sandbox account.
-		_ = exec.Command("icacls", workAbs, "/inheritance:r", "/grant:r", cfg.RestrictedWindowsUser+":(OI)(CI)M").Run()
-		_ = exec.Command("icacls", stageAbs, "/inheritance:r", "/grant:r", cfg.RestrictedWindowsUser+":(OI)(CI)M").Run()
+		ic1 := exec.Command("icacls", workAbs, "/inheritance:r", "/grant:r", cfg.RestrictedWindowsUser+":(OI)(CI)M")
+		hideWin(ic1)
+		_ = ic1.Run()
+		ic2 := exec.Command("icacls", stageAbs, "/inheritance:r", "/grant:r", cfg.RestrictedWindowsUser+":(OI)(CI)M")
+		hideWin(ic2)
+		_ = ic2.Run()
 		cmdLine := strings.Join(cfg.Command, " ")
 		cmd := exec.Command("runas", "/user:"+cfg.RestrictedWindowsUser, "cmd.exe /C cd /D "+workAbs+" && "+cmdLine)
 		return &PreparedCommand{Backend: "windows_restricted_user", Cmd: cmd, Cleanup: func() {}}, nil

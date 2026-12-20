@@ -20,6 +20,7 @@ const (
 	ctrlBreakEvent                  = 1
 	jobObjectExtendedLimitInfoClass = 9
 	belowNormalPriorityClass        = 0x00004000
+	createNoWindow                  = 0x08000000
 )
 
 type jobObjectCPURateControlInformation struct {
@@ -78,7 +79,8 @@ func (r *windowsRunner) Run(ctx context.Context, cmd *exec.Cmd, limits Limits, y
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
-	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NEW_PROCESS_GROUP | belowNormalPriorityClass
+	cmd.SysProcAttr.HideWindow = true
+	cmd.SysProcAttr.CreationFlags |= windows.CREATE_NEW_PROCESS_GROUP | belowNormalPriorityClass | createNoWindow
 
 	if err := cmd.Start(); err != nil {
 		return false, err

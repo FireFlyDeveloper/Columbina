@@ -2,7 +2,13 @@
 
 package worker
 
-import "golang.org/x/sys/unix"
+import (
+	"os/exec"
+
+	"golang.org/x/sys/unix"
+)
+
+func hideCommandWindow(_ *exec.Cmd) {}
 
 func probeMemAndDisk(dataDir string) (ramMB, freeDiskMB int) {
 	var si unix.Sysinfo_t

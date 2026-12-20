@@ -3,11 +3,21 @@
 package worker
 
 import (
+	"os/exec"
 	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+const createNoWindow = 0x08000000
+
+func hideCommandWindow(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: createNoWindow,
+	}
+}
 
 var (
 	kernel32                 = syscall.NewLazyDLL("kernel32.dll")

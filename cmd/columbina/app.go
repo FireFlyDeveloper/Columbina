@@ -8,6 +8,8 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"runtime"
 	"syscall"
 
 	"columbina/internal/app"
@@ -23,8 +25,20 @@ func cmdApp(args []string) {
 	noBrowser := fs.Bool("no-browser", false, "do not open a desktop browser/app window")
 	_ = fs.Parse(args)
 
-	// When double-clicked from Windows Explorer or started at login, hide the empty console window.
 	desktop.HideDetachedConsole()
+
+	if err := os.MkdirAll(*dataDir, 0o700); err == nil {
+		if runtime.GOOS == "windows" {
+			// Redirect GUI-mode logs to disk since -H=windowsgui has no console window.
+			if logFile, lErr := os.OpenFile(filepath.Join(*dataDir, "columbina-app.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); lErr == nil {
+				defer logFile.Close()
+				log.SetOutput(logFile)
+			}
+		}
+		if exe, eErr := autostart.ExecutablePath(); eErr == nil {
+			desktop.EnsureDesktopEntry(exe)
+		}
+	}
 
 	ctrl := app.NewController(app.Options{
 		DataDir:    *dataDir,

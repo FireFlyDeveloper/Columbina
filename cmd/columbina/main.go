@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"columbina/internal/desktop"
 	"columbina/internal/store"
 	"columbina/internal/types"
 	"columbina/internal/updater"
@@ -29,6 +30,11 @@ func main() {
 	}
 	cmd := os.Args[1]
 	args := os.Args[2:]
+	if cmd != "app" && cmd != "gui" {
+		// On Windows (-H=windowsgui), attach to the caller's existing PowerShell/CMD console
+		// only for optional CLI subcommands without ever creating a new terminal window.
+		desktop.AttachParentConsoleIfCLI()
+	}
 	switch cmd {
 	case "app", "gui":
 		cmdApp(args)

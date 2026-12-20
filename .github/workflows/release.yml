@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build and upload assets for (e.g. v0.2.0)"
+        description: "Release tag to build and upload assets for (e.g. v0.3.1)"
         required: true
         type: string
 
@@ -37,6 +37,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           LDFLAGS="-s -w -X main.version=${VERSION}"
+          WIN_LDFLAGS="-s -w -H=windowsgui -X main.version=${VERSION}"
 
           for ARCH in amd64 arm64; do
             echo "Building linux/${ARCH} columbina (${VERSION})"
@@ -44,8 +45,8 @@ jobs:
           done
 
           for ARCH in amd64 arm64; do
-            echo "Building windows/${ARCH} columbina.exe (${VERSION})"
-            CGO_ENABLED=0 GOOS=windows GOARCH="$ARCH" go build -trimpath -ldflags "$LDFLAGS" -o "dist/columbina-windows-${ARCH}.exe" ./cmd/columbina
+            echo "Building windows/${ARCH} columbina.exe (${VERSION}, GUI subsystem)"
+            CGO_ENABLED=0 GOOS=windows GOARCH="$ARCH" go build -trimpath -ldflags "$WIN_LDFLAGS" -o "dist/columbina-windows-${ARCH}.exe" ./cmd/columbina
           done
 
           (cd dist && sha256sum columbina-linux-* columbina-windows-*.exe > SHA256SUMS.txt)
