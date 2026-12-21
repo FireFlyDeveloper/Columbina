@@ -1594,3 +1594,80 @@ func TestPauseDuringInFlightCompleteReportsFinalizingAndSettles(t *testing.T) {
 		t.Fatalf("expected paused worker to leave job2 queued, got %s", j2.Status)
 	}
 }
+
+func TestStartupRecoveryRetriesFailedPostCommitCleanupOnCompletedJob(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "coord")
+	cfg := Config{
+		DataDir:             dataDir,
+		MTLSListen:          "127.0.0.1:0",
+		AdminListen:         "127.0.0.1:0",
+		RetentionDays:       14,
+		SweepInterval:       time.Hour,
+		HealthCheckInterval: time.Hour,
+	}
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	tok, _ := srv.Store().CreatePairingToken("post-clean", 5*time.Minute, now)
+	_ = srv.Store().ConsumePairingTokenAndCreateWorker(tok.Token, &types.Worker{ID: "wrk_pc", Name: "pc", OS: "linux", Arch: "amd64", CertSerial: "pc1", CertPEM: "pem"}, now)
+
+	job := &types.Job{ID: "job_pc_done", Family: types.FamilyCIDev, Name: "pc", Spec: json.RawMessage(`{"command":["echo","ok"]}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 1, LeaseDurationSec: 30}}
+	_ = srv.Store().CreateJob(job, now)
+	l, _, _ := srv.Store().ClaimNextLease("wrk_pc", func(j *types.Job) bool { return j.ID == job.ID }, now)
+	dest := filepath.Join(dataDir, "artifacts", job.ID)
+	_ = os.MkdirAll(dest, 0o755)
+	_ = os.WriteFile(filepath.Join(dest, "a.txt"), []byte("final-ok"), 0o644)
+	_ = os.WriteFile(filepath.Join(dest, storage.PromotedMarker), []byte(fmt.Sprintf("job_id=%s\nlease_id=%d\n", job.ID, l.ID)), 0o644)
+
+	stageRel := fmt.Sprintf("a.txt.columbina_stage_%d_tokPC", l.ID)
+	bakRel := fmt.Sprintf("a.txt.columbina_bak_%d_tokPC", l.ID)
+	stageTmpPath := filepath.Join(dest, stageRel+".columbina_tmp")
+	bakPath := filepath.Join(dest, bakRel)
+	jPath := storage.PromotionJournalPath(dest, l.ID)
+	_ = os.WriteFile(stageTmpPath, []byte("leftover-tmp"), 0o644)
+	_ = os.WriteFile(bakPath, []byte("old-a"), 0o644)
+	_ = os.WriteFile(jPath, []byte(fmt.Sprintf(`{"job_id":"%s","lease_id":%d,"run_token":"tokPC","entries":[{"rel_path":"a.txt","existed":true,"stage_rel":"%s","backup_rel":"%s"}]}`, job.ID, l.ID, stageRel, bakRel)), 0o644)
+
+	m := &types.OutputManifest{JobID: job.ID, LeaseID: l.ID, Kind: "small_http", Entries: []types.ArtifactEntry{{Name: "a.txt", Kind: "small_http", RelPath: "a.txt", SizeBytes: 8, SHA256: "abc"}}}
+	if _, err := srv.Store().BeginPromotion(l.ID, "wrk_pc", m, dest, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Store().FinalizePromotion(l.ID, "wrk_pc", m, dest, now); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = srv.Shutdown(ctx)
+	cancel()
+
+	srv2, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel2()
+		_ = srv2.Shutdown(ctx2)
+	}()
+
+	for _, p := range []string{stageTmpPath, bakPath, jPath} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected leftover %s cleaned on restart, err=%v", p, err)
+		}
+	}
+	if got, _ := os.ReadFile(filepath.Join(dest, "a.txt")); string(got) != "final-ok" {
+		t.Fatalf("expected final-ok preserved, got %q", string(got))
+	}
+	if _, _, ok := storage.ReadPromotionMarker(dest); !ok {
+		t.Fatal("expected promotion marker preserved")
+	}
+}

@@ -667,6 +667,9 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 		promoted := ""
 		if job != nil {
 			promoted = job.PromotedPath
+			if promoted != "" {
+				storage.CleanupCommittedPromotion(promoted, leaseID, job.OutputManifest)
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted_path": promoted})
 		return
@@ -846,6 +849,27 @@ func (s *Server) reconcilePendingPromotions() {
 		}
 		if err := s.store.AbortPromotion(p.LeaseID, "coordinator_recovery", "incomplete promotion aborted during startup recovery", true, now); err != nil {
 			log.Printf("recovery abort promotion failed for job=%s lease=%d: %v", p.JobID, p.LeaseID, err)
+		}
+	}
+
+	// Retry post-commit cleanup for any completed jobs whose promotion journal remained on disk.
+	if completedJobs, err := s.store.ListJobs(1000); err == nil {
+		for _, j := range completedJobs {
+			if j.Status != types.JobCompleted || j.PromotedPath == "" {
+				continue
+			}
+			var leaseID int64
+			if j.ActiveLeaseID != nil && *j.ActiveLeaseID > 0 {
+				leaseID = *j.ActiveLeaseID
+			} else if j.OutputManifest != nil && j.OutputManifest.LeaseID > 0 {
+				leaseID = j.OutputManifest.LeaseID
+			}
+			if leaseID <= 0 {
+				continue
+			}
+			if _, jErr := os.Lstat(storage.PromotionJournalPath(j.PromotedPath, leaseID)); jErr == nil {
+				storage.CleanupCommittedPromotion(j.PromotedPath, leaseID, j.OutputManifest)
+			}
 		}
 	}
 }

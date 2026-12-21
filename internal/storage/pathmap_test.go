@@ -862,6 +862,76 @@ func TestLegacyEmptyJournalAndPreJournalStageCleanup(t *testing.T) {
 	})
 }
 
+func TestCleanupAndRollbackRemoveStageAndMarkerTmpFiles(t *testing.T) {
+	t.Run("abort_removes_stage_tmp", func(t *testing.T) {
+		base := t.TempDir()
+		dest := filepath.Join(base, "dest_abort_tmp")
+		_ = os.MkdirAll(dest, 0o755)
+		stageRel := "a.txt.columbina_stage_81_tok81"
+		stageTmpPath := filepath.Join(dest, stageRel+".columbina_tmp")
+		markerTmpPath := filepath.Join(dest, PromotedMarker+".columbina_tmp")
+		_ = os.WriteFile(stageTmpPath, []byte("partial-copy"), 0o644)
+		_ = os.WriteFile(markerTmpPath, []byte("partial-marker"), 0o644)
+		j := `{"job_id":"job_abort_tmp","lease_id":81,"run_token":"tok81","entries":[{"rel_path":"a.txt","existed":false,"stage_rel":"` + stageRel + `"}]}`
+		_ = os.WriteFile(PromotionJournalPath(dest, 81), []byte(j), 0o644)
+
+		m := &types.OutputManifest{JobID: "job_abort_tmp", LeaseID: 81, Kind: "small_http"}
+		if err := RestoreAbortedPromotion(dest, 81, m); err != nil {
+			t.Fatalf("RestoreAbortedPromotion: %v", err)
+		}
+		for _, p := range []string{stageTmpPath, markerTmpPath, PromotionJournalPath(dest, 81)} {
+			if _, err := os.Stat(p); !os.IsNotExist(err) {
+				t.Fatalf("expected %s removed on abort, err=%v", p, err)
+			}
+		}
+	})
+
+	t.Run("commit_cleanup_fault_retains_journal_then_retries", func(t *testing.T) {
+		base := t.TempDir()
+		dest := filepath.Join(base, "dest_commit_tmp")
+		_ = os.MkdirAll(dest, 0o755)
+		_ = os.WriteFile(filepath.Join(dest, "a.txt"), []byte("final-a"), 0o644)
+		_ = os.WriteFile(filepath.Join(dest, PromotedMarker), []byte("job_id=job_commit_tmp\nlease_id=82\n"), 0o644)
+		stageRel := "a.txt.columbina_stage_82_tok82"
+		bakRel := "a.txt.columbina_bak_82_tok82"
+		stageTmpPath := filepath.Join(dest, stageRel+".columbina_tmp")
+		bakPath := filepath.Join(dest, bakRel)
+		markerTmpPath := filepath.Join(dest, PromotedMarker+".columbina_tmp")
+		_ = os.WriteFile(stageTmpPath, []byte("partial-copy"), 0o644)
+		_ = os.WriteFile(bakPath, []byte("old-a"), 0o644)
+		_ = os.WriteFile(markerTmpPath, []byte("partial-marker"), 0o644)
+		jPath := PromotionJournalPath(dest, 82)
+		j := `{"job_id":"job_commit_tmp","lease_id":82,"run_token":"tok82","entries":[{"rel_path":"a.txt","existed":true,"stage_rel":"` + stageRel + `","backup_rel":"` + bakRel + `"}]}`
+		_ = os.WriteFile(jPath, []byte(j), 0o644)
+
+		origRem := restoreRemoveHook
+		defer func() { restoreRemoveHook = origRem }()
+		restoreRemoveHook = func(path string) error {
+			if path == bakPath {
+				return errors.New("injected cleanup fault")
+			}
+			return os.Remove(path)
+		}
+
+		m := &types.OutputManifest{JobID: "job_commit_tmp", LeaseID: 82, Kind: "small_http"}
+		CleanupCommittedPromotion(dest, 82, m)
+		if _, err := os.Stat(jPath); err != nil {
+			t.Fatalf("expected journal retained when post-commit cleanup fails, err=%v", err)
+		}
+
+		restoreRemoveHook = nil
+		CleanupCommittedPromotion(dest, 82, m)
+		for _, p := range []string{bakPath, stageTmpPath, markerTmpPath, jPath} {
+			if _, err := os.Stat(p); !os.IsNotExist(err) {
+				t.Fatalf("expected %s removed after cleanup retry, err=%v", p, err)
+			}
+		}
+		if got, _ := os.ReadFile(filepath.Join(dest, "a.txt")); string(got) != "final-a" {
+			t.Fatalf("expected final-a preserved, got %q", string(got))
+		}
+	})
+}
+
 func TestBuildAndVerifyManifestRejectsReservedPromotionNames(t *testing.T) {
 	cases := []string{
 		".columbina_journal_2.json",

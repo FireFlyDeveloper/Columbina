@@ -222,18 +222,20 @@ func TestPauseVsFinalizationMutuallyExclusive(t *testing.T) {
 			registry:   adapters.NewDefaultRegistry(),
 			procRunner: procgroup.NewRunner(),
 		}
-		var sawFinalizing atomic.Bool
+		var wasActive atomic.Bool
+		var wasFinalizing atomic.Bool
 		var pauseDone sync.WaitGroup
 		pauseDone.Add(1)
 		ag.beforeCompleteHook = func() {
 			go func() {
 				defer pauseDone.Done()
-				ag.triggerPreemption("pause_race")
-				ag.activeMu.Lock()
-				if ag.activeFinalizing {
-					sawFinalizing.Store(true)
+				active, fin := ag.triggerPreemption("pause_race")
+				if active {
+					wasActive.Store(true)
 				}
-				ag.activeMu.Unlock()
+				if fin {
+					wasFinalizing.Store(true)
+				}
 			}()
 		}
 
@@ -250,9 +252,10 @@ func TestPauseVsFinalizationMutuallyExclusive(t *testing.T) {
 		pauseDone.Wait()
 		srv.Close()
 
-		// Either pause won (0 /complete calls) OR finalization won (activeFinalizing observed true).
-		if completeCalls.Load() > 0 && !sawFinalizing.Load() {
-			t.Fatalf("iter %d: /complete called (%d) without pause observing activeFinalizing=true", iter, completeCalls.Load())
+		// If pause ran while the job was active and /complete was sent, triggerPreemption must
+		// have atomically observed activeFinalizing=true under activeMu.
+		if wasActive.Load() && completeCalls.Load() > 0 && !wasFinalizing.Load() {
+			t.Fatalf("iter %d: /complete called (%d) without triggerPreemption observing activeFinalizing=true", iter, completeCalls.Load())
 		}
 	}
 }

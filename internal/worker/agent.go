@@ -369,21 +369,22 @@ func (a *Agent) handleIPC(req types.LocalIPCRequest) types.LocalIPCResponse {
 		if reason == "" {
 			reason = "owner_pause_now"
 		}
-		a.triggerPreemption(reason)
+		_, finalizing := a.triggerPreemption(reason)
 		go a.drainAllServices()
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			_ = a.sendHeartbeat(ctx)
 		}()
-		a.activeMu.Lock()
-		finalizing := a.activeFinalizing
-		a.activeMu.Unlock()
 		msg := "paused by owner"
 		if finalizing {
 			msg = "paused by owner (finalizing already-completed job result; no new jobs will start)"
 		}
-		return a.buildIPCStatus(msg)
+		resp := a.buildIPCStatus(msg)
+		if finalizing {
+			resp.Finalizing = true
+		}
+		return resp
 	case "resume":
 		a.cfgMu.Lock()
 		a.cfg.Consent.Paused = false
@@ -477,9 +478,11 @@ func (a *Agent) currentStatus(cfg Config, snap types.IdleSnapshot, activeJob str
 	}
 }
 
-func (a *Agent) triggerPreemption(reason string) {
+func (a *Agent) triggerPreemption(reason string) (wasActive, wasFinalizing bool) {
 	a.activeMu.Lock()
 	defer a.activeMu.Unlock()
+	wasActive = a.activeJobID != ""
+	wasFinalizing = a.activeFinalizing
 	if a.activeYield != nil {
 		if a.yieldReason == "" {
 			a.yieldReason = reason
@@ -490,6 +493,7 @@ func (a *Agent) triggerPreemption(reason string) {
 			close(a.activeYield)
 		}
 	}
+	return wasActive, wasFinalizing
 }
 
 // RevokeWithCoordinator sends a self-revoke request using stored mTLS credentials (used when the
@@ -978,8 +982,12 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 	if a.beforeCompleteHook != nil {
 		a.beforeCompleteHook()
 	}
-	// Atomically check for pause/preemption and transition into activeFinalizing under a.activeMu
-	// so triggerPreemption and the start of /complete are strictly mutually exclusive.
+	// Atomically check for pause/preemption and enter activeFinalizing under a.activeMu.
+	// Entering activeFinalizing is the point of no return for the initial /complete RPC attempt:
+	// a pause arriving immediately afterward atomically observes Finalizing=true, blocks new jobs,
+	// and halts any subsequent /complete retries if this attempt does not settle as complete.
+	// Note that completeAttemptTimeout bounds the worker client wait time and does not cancel
+	// coordinator-side promotion once accepted.
 	a.activeMu.Lock()
 	select {
 	case <-yieldCh:
