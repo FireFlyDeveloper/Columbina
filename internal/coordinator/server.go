@@ -75,6 +75,8 @@ type Server struct {
 	localCancel              context.CancelFunc
 	localDone                chan struct{}
 	promoteMu                sync.Mutex
+	cleanupMu                sync.Mutex
+	cleanupSweepHook         func(jobID string)
 	beforeBeginPromotionHook func(leaseID int64)
 	finalizePromotionHook    func(leaseID int64) error
 }
@@ -290,12 +292,17 @@ func (s *Server) cleanupStaleStaging(relPaths []string) {
 			continue
 		}
 		cleanRel := filepath.Clean(filepath.FromSlash(rel))
-		if filepath.IsAbs(cleanRel) || strings.HasPrefix(cleanRel, "..") {
+		if filepath.IsAbs(cleanRel) || cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(os.PathSeparator)) {
 			continue
 		}
-		_ = os.RemoveAll(filepath.Join(s.cfg.DataDir, cleanRel))
+		relSlash := filepath.ToSlash(cleanRel)
+		if err := storage.SafeRemoveAllWithinRoot(s.cfg.DataDir, relSlash); err != nil {
+			log.Printf("stale staging cleanup skipped for %s under data dir: %v", relSlash, err)
+		}
 		for _, root := range s.mapper.AllRoots() {
-			_ = os.RemoveAll(filepath.Join(root, cleanRel))
+			if err := storage.SafeRemoveAllWithinRoot(root, relSlash); err != nil {
+				log.Printf("stale staging cleanup skipped for %s under %s: %v", relSlash, root, err)
+			}
 		}
 	}
 }
@@ -622,42 +629,107 @@ func manifestsEqual(a, b *types.OutputManifest) bool {
 	return true
 }
 
-func (s *Server) cleanupJobCheckpoints(jobID string, manifest *types.OutputManifest) {
-	if jobID == "" || manifest == nil || manifest.Kind != "shared_storage" || manifest.StagingLogical == "" {
-		return
+func isSafePathSegment(seg string) bool {
+	return seg != "" && seg != "." && seg != ".." && !strings.ContainsAny(seg, "/\\")
+}
+
+func (s *Server) cleanupJobCheckpoints(jobID string, manifest *types.OutputManifest) error {
+	if manifest == nil || manifest.Kind != "shared_storage" || manifest.StagingLogical == "" {
+		return nil
+	}
+	if !isSafePathSegment(jobID) {
+		return fmt.Errorf("%w: invalid job id %q", storage.ErrPathTraversal, jobID)
 	}
 	mountName, _, _, err := s.mapper.Resolve(manifest.StagingLogical)
 	if err != nil {
-		return
+		return err
 	}
 	mountRoot, ok := s.mapper.MountRoot(mountName)
 	if !ok || mountRoot == "" {
-		return
+		return storage.ErrMountNotMapped
 	}
-	_ = os.RemoveAll(filepath.Join(mountRoot, ".checkpoints", jobID))
+	return storage.SafeRemoveAllWithinRoot(mountRoot, filepath.ToSlash(filepath.Join(".checkpoints", jobID)))
 }
 
-func (s *Server) cleanupCompletedJobArtifacts(job *types.Job, leaseID int64) {
-	if job == nil || leaseID <= 0 {
+func (s *Server) cleanupStagingDir(jobID string, leaseID int64, manifest *types.OutputManifest) error {
+	if !isSafePathSegment(jobID) || leaseID <= 0 {
+		return fmt.Errorf("%w: invalid job/lease staging identifier (%q, %d)", storage.ErrPathTraversal, jobID, leaseID)
+	}
+	wantRel := storage.StagingRelPath(jobID, leaseID)
+	if manifest != nil && manifest.Kind == "shared_storage" && manifest.StagingLogical != "" {
+		mountName, _, relPath, err := s.mapper.Resolve(manifest.StagingLogical)
+		if err != nil {
+			return err
+		}
+		if filepath.ToSlash(filepath.Clean(relPath)) != wantRel {
+			return fmt.Errorf("%w: unexpected staging path %q", storage.ErrPathTraversal, manifest.StagingLogical)
+		}
+		mountRoot, ok := s.mapper.MountRoot(mountName)
+		if !ok || mountRoot == "" {
+			return storage.ErrMountNotMapped
+		}
+		return storage.SafeRemoveAllWithinRoot(mountRoot, wantRel)
+	}
+	return storage.SafeRemoveAllWithinRoot(s.cfg.DataDir, wantRel)
+}
+
+func (s *Server) cleanupCompletedJobArtifactsLocked(jobID string, leaseID int64, destDir string, manifest *types.OutputManifest) error {
+	if s.cleanupSweepHook != nil {
+		s.cleanupSweepHook(jobID)
+	}
+	if jobID == "" || leaseID <= 0 {
+		return nil
+	}
+	var errs []error
+	if err := s.cleanupStagingDir(jobID, leaseID, manifest); err != nil {
+		errs = append(errs, fmt.Errorf("staging cleanup: %w", err))
+	}
+	if destDir != "" {
+		if err := storage.CleanupCommittedPromotion(destDir, leaseID, manifest); err != nil {
+			errs = append(errs, fmt.Errorf("promotion cleanup: %w", err))
+		}
+	}
+	if err := s.cleanupJobCheckpoints(jobID, manifest); err != nil {
+		errs = append(errs, fmt.Errorf("checkpoint cleanup: %w", err))
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Server) cleanupCompletedJobAndMark(jobID string, leaseID int64, destDir string, manifest *types.OutputManifest) error {
+	s.cleanupMu.Lock()
+	err := s.cleanupCompletedJobArtifactsLocked(jobID, leaseID, destDir, manifest)
+	s.cleanupMu.Unlock()
+	if err != nil {
+		log.Printf("completed-job cleanup incomplete for job=%s lease=%d: %v", jobID, leaseID, err)
+		return err
+	}
+	if mErr := s.store.MarkJobCleanupDone(jobID); mErr != nil {
+		log.Printf("mark cleanup done failed for job=%s: %v", jobID, mErr)
+		return mErr
+	}
+	return nil
+}
+
+func (s *Server) reconcileCompletedCleanup() {
+	pending, err := s.store.ListJobsPendingCleanup()
+	if err != nil {
+		log.Printf("list jobs pending cleanup error: %v", err)
 		return
 	}
-	stagingLocal := storage.StagingDir(s.cfg.DataDir, job.ID, leaseID)
-	if job.OutputManifest != nil && job.OutputManifest.Kind == "shared_storage" && job.OutputManifest.StagingLogical != "" {
-		if _, resolved, _, rErr := s.mapper.Resolve(job.OutputManifest.StagingLogical); rErr == nil {
-			stagingLocal = resolved
+	for i := range pending {
+		j := &pending[i]
+		var leaseID int64
+		if j.ActiveLeaseID != nil && *j.ActiveLeaseID > 0 {
+			leaseID = *j.ActiveLeaseID
+		} else if j.OutputManifest != nil && j.OutputManifest.LeaseID > 0 {
+			leaseID = j.OutputManifest.LeaseID
 		}
-	}
-	if _, err := os.Lstat(stagingLocal); err == nil {
-		_ = os.RemoveAll(stagingLocal)
-	}
-	if job.PromotedPath != "" {
-		_, jErr := os.Lstat(storage.PromotionJournalPath(job.PromotedPath, leaseID))
-		_, tErr := os.Lstat(storage.PromotingTempDir(job.PromotedPath, leaseID))
-		if jErr == nil || tErr == nil {
-			storage.CleanupCommittedPromotion(job.PromotedPath, leaseID, job.OutputManifest)
+		if leaseID <= 0 {
+			_ = s.store.MarkJobCleanupDone(j.ID)
+			continue
 		}
+		_ = s.cleanupCompletedJobAndMark(j.ID, leaseID, j.PromotedPath, j.OutputManifest)
 	}
-	s.cleanupJobCheckpoints(job.ID, job.OutputManifest)
 }
 
 func (s *Server) finalizePromotion(leaseID int64, workerID string, manifest *types.OutputManifest, destDir string, now time.Time) error {
@@ -682,15 +754,29 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 	}
 
 	s.promoteMu.Lock()
-	defer s.promoteMu.Unlock()
+	promoteLocked := true
+	unlockPromote := func() {
+		if promoteLocked {
+			promoteLocked = false
+			s.promoteMu.Unlock()
+		}
+	}
+	defer unlockPromote()
 
 	// Allow completion retries for active, promoting, and already-completed leases owned by worker.
 	lease, job, err := s.store.ValidateLeaseForCompletion(leaseID, worker.ID, time.Now().UTC())
 	if errors.Is(err, store.ErrAlreadyCompleted) {
 		promoted := ""
+		var jobID string
+		var manifest *types.OutputManifest
 		if job != nil {
+			jobID = job.ID
 			promoted = job.PromotedPath
-			s.cleanupCompletedJobArtifacts(job, leaseID)
+			manifest = job.OutputManifest
+		}
+		unlockPromote()
+		if jobID != "" {
+			_ = s.cleanupCompletedJobAndMark(jobID, leaseID, promoted, manifest)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted_path": promoted})
 		return
@@ -775,6 +861,8 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 	// Phase 1: commit JobPromoting/LeasePromoting BEFORE touching destDir; zero time samples expiry inside tx.
 	if _, err := s.store.BeginPromotion(leaseID, worker.ID, manifest, destDir, req.Logs, time.Time{}); err != nil {
 		if errors.Is(err, store.ErrAlreadyCompleted) {
+			unlockPromote()
+			_ = s.cleanupCompletedJobAndMark(job.ID, leaseID, destDir, manifest)
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted_path": destDir})
 			return
 		}
@@ -803,7 +891,7 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 		return
 	}
 
-	// Phase 3: finalize DB completion and only then delete stagingDir and job checkpoints.
+	// Phase 3: finalize DB completion (which sets cleanup_pending=1), release promoteMu, then clean artifacts.
 	if err := s.finalizePromotion(leaseID, worker.ID, manifest, destDir, time.Now().UTC()); err != nil {
 		if errors.Is(err, store.ErrStaleLease) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
@@ -812,18 +900,16 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	_ = os.RemoveAll(stagingLocal)
-	storage.CleanupCommittedPromotion(destDir, lease.ID, manifest)
-	s.cleanupJobCheckpoints(job.ID, manifest)
+	unlockPromote()
+	_ = s.cleanupCompletedJobAndMark(job.ID, lease.ID, destDir, manifest)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted_path": destDir})
 }
 
 func (s *Server) reconcilePendingPromotions() {
 	s.promoteMu.Lock()
-	defer s.promoteMu.Unlock()
-
 	pending, err := s.store.ListPendingPromotions()
 	if err != nil {
+		s.promoteMu.Unlock()
 		log.Printf("list pending promotions error: %v", err)
 		return
 	}
@@ -840,9 +926,6 @@ func (s *Server) reconcilePendingPromotions() {
 				log.Printf("recovery finalize promotion failed for job=%s lease=%d: %v", p.JobID, p.LeaseID, err)
 				continue
 			}
-			_ = os.RemoveAll(stagingLocal)
-			storage.CleanupCommittedPromotion(p.PromotedPath, p.LeaseID, p.Manifest)
-			s.cleanupJobCheckpoints(p.JobID, p.Manifest)
 			log.Printf("recovery finalized promoted job=%s lease=%d", p.JobID, p.LeaseID)
 			continue
 		}
@@ -853,9 +936,6 @@ func (s *Server) reconcilePendingPromotions() {
 					log.Printf("recovery finalize after promotion failed for job=%s lease=%d: %v", p.JobID, p.LeaseID, fErr)
 					continue
 				}
-				_ = os.RemoveAll(stagingLocal)
-				storage.CleanupCommittedPromotion(p.PromotedPath, p.LeaseID, p.Manifest)
-				s.cleanupJobCheckpoints(p.JobID, p.Manifest)
 				log.Printf("recovery promoted and finalized job=%s lease=%d", p.JobID, p.LeaseID)
 				continue
 			}
@@ -872,21 +952,10 @@ func (s *Server) reconcilePendingPromotions() {
 			log.Printf("recovery abort promotion failed for job=%s lease=%d: %v", p.JobID, p.LeaseID, err)
 		}
 	}
+	s.promoteMu.Unlock()
 
-	// Retry post-commit cleanup for ALL completed jobs (no 1,000-row cap) so leftover journals,
-	// promoting temp dirs, staging dirs, and checkpoints are eventually reclaimed.
-	if completedJobs, err := s.store.ListCompletedJobsWithPromotedPath(); err == nil {
-		for i := range completedJobs {
-			j := &completedJobs[i]
-			var leaseID int64
-			if j.ActiveLeaseID != nil && *j.ActiveLeaseID > 0 {
-				leaseID = *j.ActiveLeaseID
-			} else if j.OutputManifest != nil && j.OutputManifest.LeaseID > 0 {
-				leaseID = j.OutputManifest.LeaseID
-			}
-			s.cleanupCompletedJobArtifacts(j, leaseID)
-		}
-	}
+	// Run completed-job cleanup outside promoteMu using O(dirty) cleanup_pending rows.
+	s.reconcileCompletedCleanup()
 }
 
 func (s *Server) handleAdminStatus(w http.ResponseWriter, _ *http.Request) {

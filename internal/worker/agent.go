@@ -391,17 +391,17 @@ func (a *Agent) handleIPC(req types.LocalIPCRequest) types.LocalIPCResponse {
 		return resp
 	case "resume":
 		a.cfgMu.Lock()
+		prevPaused := a.cfg.Consent.Paused
 		a.cfg.Consent.Paused = false
 		saveErr := SaveConfig(a.dataDir, a.cfg)
 		if saveErr != nil {
-			// Fail closed: keep worker paused in memory when persistence fails.
-			a.cfg.Consent.Paused = true
+			// Restore previous state so a paused worker stays paused and an active worker stays honest.
+			a.cfg.Consent.Paused = prevPaused
 		}
 		a.cfgMu.Unlock()
 		if saveErr != nil {
 			resp := a.buildIPCStatus("resume failed")
 			resp.OK = false
-			resp.Paused = true
 			resp.Error = "failed to persist worker config: " + saveErr.Error()
 			return resp
 		}

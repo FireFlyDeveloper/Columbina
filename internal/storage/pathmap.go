@@ -523,6 +523,44 @@ func validateDestinationNoSymlinks(absDest, relPath string) error {
 	return nil
 }
 
+// SafeRemoveAllWithinRoot recursively removes relPath strictly underneath root, failing closed
+// if root, any parent directory, or the target itself is a symlink or escapes root.
+func SafeRemoveAllWithinRoot(root, relPath string) error {
+	if strings.TrimSpace(root) == "" || strings.TrimSpace(relPath) == "" {
+		return fmt.Errorf("%w: empty root or relative path", ErrPathTraversal)
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	cleanRel := filepath.Clean(filepath.FromSlash(relPath))
+	if filepath.IsAbs(cleanRel) || cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(os.PathSeparator)) {
+		return fmt.Errorf("%w: %q", ErrPathTraversal, relPath)
+	}
+	if fi, err := os.Lstat(absRoot); err == nil {
+		if fi.Mode()&os.ModeSymlink == 0 && !fi.IsDir() {
+			return fmt.Errorf("root %q is not a directory", absRoot)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := validateDestinationNoSymlinks(absRoot, filepath.ToSlash(cleanRel)); err != nil {
+		return err
+	}
+	target := filepath.Join(absRoot, cleanRel)
+	relCheck, err := filepath.Rel(absRoot, target)
+	if err != nil || relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) {
+		return fmt.Errorf("%w: %q escapes %q", ErrPathTraversal, relPath, absRoot)
+	}
+	if _, err := os.Lstat(target); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	return doRestoreRemoveAll(target)
+}
+
 // PromotingTempDir returns the sibling temporary directory used for two-phase promotion of leaseID.
 func PromotingTempDir(destDir string, leaseID int64) string {
 	absDest, _ := filepath.Abs(destDir)
@@ -908,91 +946,152 @@ func stageAndPublish(stagingDir, destDir string, manifest *types.OutputManifest)
 		// Simulate abrupt process death after marker commit (before cleaning backups/journal).
 		return errors.New("simulated crash after marker")
 	}
-	CleanupCommittedPromotion(absDest, manifest.LeaseID, manifest)
+	_ = CleanupCommittedPromotion(absDest, manifest.LeaseID, manifest)
 	return nil
 }
 
 // CleanupCommittedPromotion removes temp dirs, journal-owned backups, and the pre-write journal
-// once the promotion marker matches leaseID. It never deletes files not recorded in the verified journal.
-func CleanupCommittedPromotion(destDir string, leaseID int64, manifest *types.OutputManifest) {
-	mJob, mLease, ok := ReadPromotionMarker(destDir)
-	if !ok || mLease != leaseID {
-		return
-	}
+// once the promotion marker matches leaseID. It never deletes files not recorded in the verified
+// journal, removes journalTmp before journalPath, and returns any error so callers retain retry state.
+func CleanupCommittedPromotion(destDir string, leaseID int64, manifest *types.OutputManifest) error {
 	absDest, err := filepath.Abs(destDir)
 	if err != nil {
-		return
+		return err
 	}
 	if err := validateDestinationNoSymlinks(absDest, ""); err != nil {
-		return
+		return err
 	}
-	allCleaned := true
-	if rErr := doRestoreRemoveAll(PromotingTempDir(absDest, leaseID)); rErr != nil && !os.IsNotExist(rErr) {
-		allCleaned = false
+	mJob, mLease, ok := ReadPromotionMarker(absDest)
+	if !ok || mLease != leaseID {
+		return nil
 	}
-	journalPath := PromotionJournalPath(absDest, leaseID)
-	journalTmp := journalPath + ".columbina_tmp"
-	jfi, err := os.Lstat(journalPath)
-	if err != nil || jfi.Mode()&os.ModeSymlink != 0 || !jfi.Mode().IsRegular() {
-		return
-	}
-	raw, err := os.ReadFile(journalPath)
-	if err != nil {
-		return
-	}
-	var journal promotionJournal
-	if err := json.Unmarshal(raw, &journal); err != nil {
-		return
-	}
-	expectedJobID := mJob
-	if manifest != nil && manifest.JobID != "" {
-		expectedJobID = manifest.JobID
-	}
-	if err := normalizeLoadedJournal(&journal, expectedJobID, leaseID); err != nil {
-		return
-	}
-	for _, je := range journal.Entries {
-		if je.StageRel != "" {
-			if err := validateDestinationNoSymlinks(absDest, je.StageRel); err == nil {
-				stagePath := filepath.Join(absDest, filepath.FromSlash(je.StageRel))
-				if rErr := doRestoreRemove(stagePath); rErr != nil && !os.IsNotExist(rErr) {
-					allCleaned = false
-				}
-			} else {
-				allCleaned = false
-			}
-			stageTmpRel := je.StageRel + ".columbina_tmp"
-			if err := validateDestinationNoSymlinks(absDest, stageTmpRel); err == nil {
-				if rErr := doRestoreRemove(filepath.Join(absDest, filepath.FromSlash(stageTmpRel))); rErr != nil && !os.IsNotExist(rErr) {
-					allCleaned = false
-				}
-			} else {
-				allCleaned = false
-			}
+	var errs []error
+	didDelete := false
+
+	promTmp := PromotingTempDir(absDest, leaseID)
+	if tfi, tErr := os.Lstat(promTmp); tErr == nil {
+		if tfi.Mode()&os.ModeSymlink != 0 {
+			errs = append(errs, fmt.Errorf("%w: promoting temp dir %q is a symlink", ErrPathTraversal, promTmp))
+		} else if rErr := doRestoreRemoveAll(promTmp); rErr != nil && !os.IsNotExist(rErr) {
+			errs = append(errs, rErr)
+		} else if rErr == nil {
+			didDelete = true
 		}
-		if je.BackupRel != "" {
-			if err := validateDestinationNoSymlinks(absDest, je.BackupRel); err == nil {
-				if rErr := doRestoreRemove(filepath.Join(absDest, filepath.FromSlash(je.BackupRel))); rErr != nil && !os.IsNotExist(rErr) {
-					allCleaned = false
-				}
-			} else {
-				allCleaned = false
-			}
-		}
+	} else if !os.IsNotExist(tErr) {
+		errs = append(errs, tErr)
 	}
+
 	markerTmpRel := PromotedMarker + ".columbina_tmp"
-	if err := validateDestinationNoSymlinks(absDest, markerTmpRel); err == nil {
+	if vErr := validateDestinationNoSymlinks(absDest, markerTmpRel); vErr == nil {
 		if rErr := doRestoreRemove(filepath.Join(absDest, filepath.FromSlash(markerTmpRel))); rErr != nil && !os.IsNotExist(rErr) {
-			allCleaned = false
+			errs = append(errs, rErr)
+		} else if rErr == nil {
+			didDelete = true
 		}
 	} else {
-		allCleaned = false
+		errs = append(errs, vErr)
 	}
-	if allCleaned {
-		_ = doRestoreRemove(journalPath)
-		_ = doRestoreRemove(journalTmp)
+
+	journalPath := PromotionJournalPath(absDest, leaseID)
+	journalTmp := journalPath + ".columbina_tmp"
+	journalTmpRel := filepath.Base(journalTmp)
+
+	jfi, jErr := os.Lstat(journalPath)
+	switch {
+	case jErr == nil:
+		if jfi.Mode()&os.ModeSymlink != 0 || !jfi.Mode().IsRegular() {
+			errs = append(errs, fmt.Errorf("%w: journal %q is not a regular file", ErrPathTraversal, journalPath))
+			break
+		}
+		raw, err := os.ReadFile(journalPath)
+		if err != nil {
+			errs = append(errs, err)
+			break
+		}
+		var journal promotionJournal
+		if err := json.Unmarshal(raw, &journal); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		expectedJobID := mJob
+		if manifest != nil && manifest.JobID != "" {
+			expectedJobID = manifest.JobID
+		}
+		if err := normalizeLoadedJournal(&journal, expectedJobID, leaseID); err != nil {
+			errs = append(errs, err)
+			break
+		}
+		for _, je := range journal.Entries {
+			if je.StageRel != "" {
+				if vErr := validateDestinationNoSymlinks(absDest, je.StageRel); vErr == nil {
+					stagePath := filepath.Join(absDest, filepath.FromSlash(je.StageRel))
+					if rErr := doRestoreRemove(stagePath); rErr != nil && !os.IsNotExist(rErr) {
+						errs = append(errs, rErr)
+					} else if rErr == nil {
+						didDelete = true
+					}
+				} else {
+					errs = append(errs, vErr)
+				}
+				stageTmpRel := je.StageRel + ".columbina_tmp"
+				if vErr := validateDestinationNoSymlinks(absDest, stageTmpRel); vErr == nil {
+					if rErr := doRestoreRemove(filepath.Join(absDest, filepath.FromSlash(stageTmpRel))); rErr != nil && !os.IsNotExist(rErr) {
+						errs = append(errs, rErr)
+					} else if rErr == nil {
+						didDelete = true
+					}
+				} else {
+					errs = append(errs, vErr)
+				}
+			}
+			if je.BackupRel != "" {
+				if vErr := validateDestinationNoSymlinks(absDest, je.BackupRel); vErr == nil {
+					if rErr := doRestoreRemove(filepath.Join(absDest, filepath.FromSlash(je.BackupRel))); rErr != nil && !os.IsNotExist(rErr) {
+						errs = append(errs, rErr)
+					} else if rErr == nil {
+						didDelete = true
+					}
+				} else {
+					errs = append(errs, vErr)
+				}
+			}
+		}
+		// Remove journalTmp BEFORE journalPath so a failure leaves journalPath intact for retry.
+		if vErr := validateDestinationNoSymlinks(absDest, journalTmpRel); vErr == nil {
+			if rErr := doRestoreRemove(journalTmp); rErr != nil && !os.IsNotExist(rErr) {
+				errs = append(errs, rErr)
+			} else if rErr == nil {
+				didDelete = true
+			}
+		} else {
+			errs = append(errs, vErr)
+		}
+		if len(errs) == 0 {
+			if rErr := doRestoreRemove(journalPath); rErr != nil && !os.IsNotExist(rErr) {
+				errs = append(errs, rErr)
+			} else if rErr == nil {
+				didDelete = true
+			}
+		}
+	case os.IsNotExist(jErr):
+		// Still clean any standalone journalTmp left behind when journalPath is already gone.
+		if vErr := validateDestinationNoSymlinks(absDest, journalTmpRel); vErr == nil {
+			if rErr := doRestoreRemove(journalTmp); rErr != nil && !os.IsNotExist(rErr) {
+				errs = append(errs, rErr)
+			} else if rErr == nil {
+				didDelete = true
+			}
+		} else {
+			errs = append(errs, vErr)
+		}
+	default:
+		errs = append(errs, jErr)
 	}
-	syncDir(absDest)
+
+	if didDelete {
+		syncDir(absDest)
+	}
+	return errors.Join(errs...)
 }
 
 // RestoreAbortedPromotion removes staging/temp files, restores journal-owned backups, and deletes
@@ -1009,7 +1108,15 @@ func RestoreAbortedPromotion(destDir string, leaseID int64, manifest *types.Outp
 	if err := validateDestinationNoSymlinks(absDest, ""); err != nil {
 		return err
 	}
-	_ = os.RemoveAll(PromotingTempDir(absDest, leaseID))
+	promTmp := PromotingTempDir(absDest, leaseID)
+	if tfi, tErr := os.Lstat(promTmp); tErr == nil {
+		if tfi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: promoting temp dir %q is a symlink", ErrPathTraversal, promTmp)
+		}
+		_ = doRestoreRemoveAll(promTmp)
+	} else if !os.IsNotExist(tErr) {
+		return tErr
+	}
 	journalPath := PromotionJournalPath(absDest, leaseID)
 	journalTmp := journalPath + ".columbina_tmp"
 

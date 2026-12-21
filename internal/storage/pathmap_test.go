@@ -405,7 +405,9 @@ func TestPromoteCrashAfterMarkerCleanupRemovesBackupsAndJournal(t *testing.T) {
 		t.Fatal("expected run-token-scoped backup left on disk after simulated crash")
 	}
 
-	CleanupCommittedPromotion(dest, 22, manifest)
+	if err := CleanupCommittedPromotion(dest, 22, manifest); err != nil {
+		t.Fatalf("CleanupCommittedPromotion: %v", err)
+	}
 
 	gotA, err := os.ReadFile(filepath.Join(dest, "a.txt"))
 	if err != nil || string(gotA) != "updated-a" {
@@ -760,7 +762,9 @@ func TestLegacyV1JournalForwardRecoverCleanupAndAbort(t *testing.T) {
 		legacyJSON := `{"job_id":"job_leg_clean","lease_id":72,"entries":[{"rel_path":"a.txt","existed":true}]}`
 		_ = os.WriteFile(PromotionJournalPath(dest, 72), []byte(legacyJSON), 0o644)
 
-		CleanupCommittedPromotion(dest, 72, nil)
+		if err := CleanupCommittedPromotion(dest, 72, nil); err != nil {
+			t.Fatalf("CleanupCommittedPromotion legacy: %v", err)
+		}
 		if got, _ := os.ReadFile(filepath.Join(dest, "a.txt")); string(got) != "final-a" {
 			t.Fatalf("expected final-a preserved, got %q", string(got))
 		}
@@ -914,13 +918,17 @@ func TestCleanupAndRollbackRemoveStageAndMarkerTmpFiles(t *testing.T) {
 		}
 
 		m := &types.OutputManifest{JobID: "job_commit_tmp", LeaseID: 82, Kind: "small_http"}
-		CleanupCommittedPromotion(dest, 82, m)
+		if err := CleanupCommittedPromotion(dest, 82, m); err == nil {
+			t.Fatal("expected error when post-commit cleanup fails")
+		}
 		if _, err := os.Stat(jPath); err != nil {
 			t.Fatalf("expected journal retained when post-commit cleanup fails, err=%v", err)
 		}
 
 		restoreRemoveHook = nil
-		CleanupCommittedPromotion(dest, 82, m)
+		if err := CleanupCommittedPromotion(dest, 82, m); err != nil {
+			t.Fatalf("expected clean retry to succeed, got %v", err)
+		}
 		for _, p := range []string{bakPath, stageTmpPath, markerTmpPath, jPath} {
 			if _, err := os.Stat(p); !os.IsNotExist(err) {
 				t.Fatalf("expected %s removed after cleanup retry, err=%v", p, err)
@@ -955,13 +963,17 @@ func TestCleanupCommittedPromotionRetainsJournalWhenTempDirRemoveFails(t *testin
 	}
 
 	m := &types.OutputManifest{JobID: "job_tmp_fault", LeaseID: 83, Kind: "small_http"}
-	CleanupCommittedPromotion(dest, 83, m)
+	if err := CleanupCommittedPromotion(dest, 83, m); err == nil {
+		t.Fatal("expected error when PromotingTempDir removal fails")
+	}
 	if _, err := os.Stat(jPath); err != nil {
 		t.Fatalf("expected journal retained when PromotingTempDir removal fails, err=%v", err)
 	}
 
 	restoreRemoveAllHook = nil
-	CleanupCommittedPromotion(dest, 83, m)
+	if err := CleanupCommittedPromotion(dest, 83, m); err != nil {
+		t.Fatalf("expected clean retry to succeed, got %v", err)
+	}
 	if _, err := os.Stat(promTmp); !os.IsNotExist(err) {
 		t.Fatalf("expected PromotingTempDir removed on retry, err=%v", err)
 	}
@@ -1036,6 +1048,133 @@ func badManifestEntry(rel string, size int64, digest string) types.ArtifactEntry
 		SizeBytes: size,
 		SHA256:    digest,
 	}
+}
+
+func TestSafeRemoveAllWithinRootRejectsSymlinksAndTraversal(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	outside := filepath.Join(base, "outside")
+	if err := os.MkdirAll(filepath.Join(root, "normal", "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "normal", "sub", "f.txt"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(outside, "job_1"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keepOutside := filepath.Join(outside, "job_1", "keep.txt")
+	if err := os.WriteFile(keepOutside, []byte("precious"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Normal subdirectory removal works.
+	if err := SafeRemoveAllWithinRoot(root, "normal/sub"); err != nil {
+		t.Fatalf("expected normal removal to succeed, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "normal", "sub")); !os.IsNotExist(err) {
+		t.Fatalf("expected normal/sub removed, err=%v", err)
+	}
+
+	// Traversal and root-level deletions are rejected.
+	for _, bad := range []string{"", ".", "..", "../outside", "/abs/path"} {
+		if err := SafeRemoveAllWithinRoot(root, bad); !errors.Is(err, ErrPathTraversal) {
+			t.Fatalf("expected ErrPathTraversal for %q, got %v", bad, err)
+		}
+	}
+
+	// Parent directory symlink is rejected and outside data stays intact.
+	linkParent := filepath.Join(root, ".checkpoints")
+	if err := os.Symlink(outside, linkParent); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := SafeRemoveAllWithinRoot(root, ".checkpoints/job_1"); !errors.Is(err, ErrPathTraversal) {
+		t.Fatalf("expected ErrPathTraversal for parent symlink, got %v", err)
+	}
+
+	// Target symlink is rejected.
+	linkTarget := filepath.Join(root, "job_link")
+	if err := os.Symlink(filepath.Join(outside, "job_1"), linkTarget); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := SafeRemoveAllWithinRoot(root, "job_link"); !errors.Is(err, ErrPathTraversal) {
+		t.Fatalf("expected ErrPathTraversal for target symlink, got %v", err)
+	}
+
+	// Root symlink is rejected.
+	linkRoot := filepath.Join(base, "root_link")
+	if err := os.Symlink(outside, linkRoot); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := SafeRemoveAllWithinRoot(linkRoot, "job_1"); !errors.Is(err, ErrPathTraversal) {
+		t.Fatalf("expected ErrPathTraversal for root symlink, got %v", err)
+	}
+
+	if got, err := os.ReadFile(keepOutside); err != nil || string(got) != "precious" {
+		t.Fatalf("outside file mutated or deleted: got=%q err=%v", string(got), err)
+	}
+}
+
+func TestCleanupCommittedPromotionRetainsJournalWhenJournalTmpFailsAndCleansStandaloneJournalTmp(t *testing.T) {
+	t.Run("journal_tmp_fault_retains_journal", func(t *testing.T) {
+		base := t.TempDir()
+		dest := filepath.Join(base, "dest_jtmp")
+		_ = os.MkdirAll(dest, 0o755)
+		_ = os.WriteFile(filepath.Join(dest, "a.txt"), []byte("final-a"), 0o644)
+		_ = os.WriteFile(filepath.Join(dest, PromotedMarker), []byte("job_id=job_jtmp\nlease_id=84\n"), 0o644)
+		jPath := PromotionJournalPath(dest, 84)
+		jTmp := jPath + ".columbina_tmp"
+		_ = os.WriteFile(jPath, []byte(`{"job_id":"job_jtmp","lease_id":84,"run_token":"tok84","entries":[]}`), 0o644)
+		_ = os.WriteFile(jTmp, []byte(`partial`), 0o644)
+
+		origRem := restoreRemoveHook
+		defer func() { restoreRemoveHook = origRem }()
+		restoreRemoveHook = func(path string) error {
+			if path == jTmp {
+				return errors.New("injected journalTmp remove fault")
+			}
+			return os.Remove(path)
+		}
+
+		m := &types.OutputManifest{JobID: "job_jtmp", LeaseID: 84, Kind: "small_http"}
+		if err := CleanupCommittedPromotion(dest, 84, m); err == nil {
+			t.Fatal("expected error when journalTmp removal fails")
+		}
+		if _, err := os.Stat(jPath); err != nil {
+			t.Fatalf("expected journalPath retained until journalTmp is removed, err=%v", err)
+		}
+		if _, err := os.Stat(jTmp); err != nil {
+			t.Fatalf("expected journalTmp still present, err=%v", err)
+		}
+
+		restoreRemoveHook = nil
+		if err := CleanupCommittedPromotion(dest, 84, m); err != nil {
+			t.Fatalf("expected retry cleanup to succeed, got %v", err)
+		}
+		for _, p := range []string{jPath, jTmp} {
+			if _, err := os.Stat(p); !os.IsNotExist(err) {
+				t.Fatalf("expected %s removed on retry, err=%v", p, err)
+			}
+		}
+	})
+
+	t.Run("standalone_journal_tmp_without_journal", func(t *testing.T) {
+		base := t.TempDir()
+		dest := filepath.Join(base, "dest_jtmp_only")
+		_ = os.MkdirAll(dest, 0o755)
+		_ = os.WriteFile(filepath.Join(dest, "a.txt"), []byte("final-a"), 0o644)
+		_ = os.WriteFile(filepath.Join(dest, PromotedMarker), []byte("job_id=job_jtmp_only\nlease_id=85\n"), 0o644)
+		jTmp := PromotionJournalPath(dest, 85) + ".columbina_tmp"
+		_ = os.WriteFile(jTmp, []byte(`orphan`), 0o644)
+
+		m := &types.OutputManifest{JobID: "job_jtmp_only", LeaseID: 85, Kind: "small_http"}
+		if err := CleanupCommittedPromotion(dest, 85, m); err != nil {
+			t.Fatalf("expected standalone journalTmp cleanup to succeed, got %v", err)
+		}
+		if _, err := os.Stat(jTmp); !os.IsNotExist(err) {
+			t.Fatalf("expected standalone journalTmp removed, err=%v", err)
+		}
+	})
 }
 
 func containsSub(s, sub string) bool {

@@ -135,6 +135,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 	checkpoint_json TEXT,
 	output_manifest_json TEXT,
 	promoted_path TEXT,
+	cleanup_pending INTEGER NOT NULL DEFAULT 0,
 	error_message TEXT,
 	created_at TEXT NOT NULL,
 	updated_at TEXT NOT NULL,
@@ -210,8 +211,45 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 	details_json TEXT
 );
 `
-	_, err := s.db.Exec(schema)
+	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+	hasCleanupCol, err := s.tableHasColumn("jobs", "cleanup_pending")
+	if err != nil {
+		return err
+	}
+	if !hasCleanupCol {
+		if _, err := s.db.Exec(`ALTER TABLE jobs ADD COLUMN cleanup_pending INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+		if _, err := s.db.Exec(`UPDATE jobs SET cleanup_pending = 1 WHERE status = ? AND promoted_path != ''`, string(types.JobCompleted)); err != nil {
+			return err
+		}
+	}
+	_, err = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_jobs_cleanup_pending ON jobs(status, cleanup_pending)`)
 	return err
+}
+
+func (s *Store) tableHasColumn(table, column string) (bool, error) {
+	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func randomID(prefix string) string {
@@ -655,6 +693,33 @@ func (s *Store) ListCompletedJobsWithPromotedPath() ([]types.Job, error) {
 		out = append(out, *j)
 	}
 	return out, rows.Err()
+}
+
+// ListJobsPendingCleanup returns completed jobs whose post-commit cleanup has not yet succeeded.
+func (s *Store) ListJobsPendingCleanup() ([]types.Job, error) {
+	rows, err := s.db.Query(`SELECT id, family, adapter, name, status, spec_json, requirements_json, retry_policy_json,
+		attempt_count, max_retries, active_lease_id, checkpoint_json, output_manifest_json, promoted_path,
+		error_message, created_at, updated_at, completed_at FROM jobs
+		WHERE status = ? AND cleanup_pending = 1 ORDER BY created_at DESC`, string(types.JobCompleted))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]types.Job, 0)
+	for rows.Next() {
+		j, err := scanJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *j)
+	}
+	return out, rows.Err()
+}
+
+// MarkJobCleanupDone clears cleanup_pending for jobID once all post-commit cleanup succeeds.
+func (s *Store) MarkJobCleanupDone(jobID string) error {
+	_, err := s.db.Exec(`UPDATE jobs SET cleanup_pending = 0 WHERE id = ?`, jobID)
+	return err
 }
 
 // GetJobDetail returns a job with its leases, artifacts, and recent logs.
@@ -1189,7 +1254,7 @@ func (s *Store) FinalizePromotion(leaseID int64, workerID string, manifest *type
 		string(types.LeaseCompleted), fmtTime(now), leaseID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE jobs SET status = ?, output_manifest_json = ?, promoted_path = ?, error_message = '', updated_at = ?, completed_at = ? WHERE id = ?`,
+	if _, err := tx.Exec(`UPDATE jobs SET status = ?, output_manifest_json = ?, promoted_path = ?, cleanup_pending = 1, error_message = '', updated_at = ?, completed_at = ? WHERE id = ?`,
 		string(types.JobCompleted), manifestJSON, promotedPath, fmtTime(now), fmtTime(now), jobID); err != nil {
 		return err
 	}
@@ -1338,12 +1403,16 @@ func (s *Store) CompleteLease(leaseID int64, workerID string, manifest *types.Ou
 		}
 	}
 
+	cleanupPending := 0
+	if promotedPath != "" {
+		cleanupPending = 1
+	}
 	if _, err := tx.Exec(`UPDATE leases SET state = ?, ended_at = ? WHERE id = ?`,
 		string(types.LeaseCompleted), fmtTime(now), leaseID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE jobs SET status = ?, output_manifest_json = ?, promoted_path = ?, error_message = '', updated_at = ?, completed_at = ? WHERE id = ?`,
-		string(types.JobCompleted), manifestJSON, promotedPath, fmtTime(now), fmtTime(now), jobID); err != nil {
+	if _, err := tx.Exec(`UPDATE jobs SET status = ?, output_manifest_json = ?, promoted_path = ?, cleanup_pending = ?, error_message = '', updated_at = ?, completed_at = ? WHERE id = ?`,
+		string(types.JobCompleted), manifestJSON, promotedPath, cleanupPending, fmtTime(now), fmtTime(now), jobID); err != nil {
 		return err
 	}
 	if err := insertLogsTx(tx, jobID, leaseID, logs, now); err != nil {

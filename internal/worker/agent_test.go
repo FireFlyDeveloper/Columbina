@@ -302,6 +302,47 @@ func TestPauseAndResumeReportConfigPersistenceError(t *testing.T) {
 	}
 }
 
+func TestFailedResumeOnActiveWorkerPreservesUnpausedState(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	yieldCh := make(chan struct{})
+	cfg := DefaultConfig()
+	cfg.WorkerID = "wrk_active_resume_err"
+	cfg.CoordinatorURL = srv.URL
+	cfg.Consent.Paused = false
+	ag := &Agent{
+		dataDir:     blocker,
+		cfg:         cfg,
+		client:      srv.Client(),
+		detector:    idle.NewDetector(idle.Options{AssumeIdle: true}),
+		activeJobID: "job_running",
+		activeYield: yieldCh,
+	}
+
+	resumeResp := ag.handleIPC(types.LocalIPCRequest{Action: "resume"})
+	if resumeResp.OK || resumeResp.Paused || !strings.Contains(resumeResp.Error, "persist") {
+		t.Fatalf("expected active failed resume OK=false Paused=false with persistence error, got %+v", resumeResp)
+	}
+	ag.cfgMu.RLock()
+	paused := ag.cfg.Consent.Paused
+	ag.cfgMu.RUnlock()
+	if paused {
+		t.Fatal("expected in-memory Consent.Paused to remain false when active worker resume fails to persist")
+	}
+	select {
+	case <-yieldCh:
+		t.Fatal("expected running job not to be preempted on failed redundant resume")
+	default:
+	}
+}
+
 func TestPauseInterruptsInFlightCompleteRetryAttempt(t *testing.T) {
 	retryStarted := make(chan struct{}, 1)
 	var retryCanceled atomic.Bool

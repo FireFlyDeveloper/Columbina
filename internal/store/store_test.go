@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"columbina/internal/types"
+	_ "modernc.org/sqlite"
 )
 
 func TestStorePairingLeaseFencingAndBackup(t *testing.T) {
@@ -303,4 +305,153 @@ func TestListCompletedJobsWithPromotedPathUnbounded(t *testing.T) {
 	if len(got) != 1005 {
 		t.Fatalf("expected all 1005 completed jobs returned without 1000-row cap, got %d", len(got))
 	}
+}
+
+func TestJobsCleanupPendingLifecycleAndMigration(t *testing.T) {
+	t.Run("lifecycle_with_many_clean_jobs", func(t *testing.T) {
+		st, err := Open(filepath.Join(t.TempDir(), "test.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+
+		// Seed 1,005 clean completed jobs (cleanup_pending = 0).
+		tx, err := st.db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stmt, err := tx.Prepare(`INSERT INTO jobs (
+			id, family, adapter, name, status, spec_json, requirements_json, retry_policy_json,
+			attempt_count, max_retries, promoted_path, cleanup_pending, created_at, updated_at, completed_at
+		) VALUES (?, 'ci_dev', 'ci_dev', 'clean', 'completed', '{}', '{}', '{}', 1, 0, '/tmp/clean', 0, ?, ?, ?)`)
+		if err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		base := time.Now().UTC().Add(-2000 * time.Second)
+		for i := 0; i < 1005; i++ {
+			ts := fmtTime(base.Add(time.Duration(i) * time.Second))
+			if _, err := stmt.Exec("job_clean_"+strconv.Itoa(i), ts, ts, ts); err != nil {
+				stmt.Close()
+				tx.Rollback()
+				t.Fatal(err)
+			}
+		}
+		stmt.Close()
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+
+		now := time.Now().UTC()
+		tok, err := st.CreatePairingToken("cp", 5*time.Minute, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.ConsumePairingTokenAndCreateWorker(tok.Token, &types.Worker{ID: "wrk_cp", Name: "cp", OS: "linux", Arch: "amd64", CertSerial: "cp1", CertPEM: "pem"}, now); err != nil {
+			t.Fatal(err)
+		}
+		job := &types.Job{ID: "job_dirty_1", Family: types.FamilyCIDev, Name: "dirty", Spec: json.RawMessage(`{"command":["echo","ok"]}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 1, LeaseDurationSec: 30}}
+		if err := st.CreateJob(job, now); err != nil {
+			t.Fatal(err)
+		}
+		l, _, err := st.ClaimNextLease("wrk_cp", func(j *types.Job) bool { return j.ID == job.ID }, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &types.OutputManifest{JobID: job.ID, LeaseID: l.ID, Kind: "small_http"}
+		if _, err := st.BeginPromotion(l.ID, "wrk_cp", m, "/tmp/dirty", nil, now); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.FinalizePromotion(l.ID, "wrk_cp", m, "/tmp/dirty", now); err != nil {
+			t.Fatal(err)
+		}
+
+		pending, err := st.ListJobsPendingCleanup()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pending) != 1 || pending[0].ID != job.ID {
+			t.Fatalf("expected only %s pending cleanup, got %+v", job.ID, pending)
+		}
+
+		if err := st.MarkJobCleanupDone(job.ID); err != nil {
+			t.Fatal(err)
+		}
+		pending, err = st.ListJobsPendingCleanup()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pending) != 0 {
+			t.Fatalf("expected 0 jobs pending cleanup after mark done, got %d", len(pending))
+		}
+	})
+
+	t.Run("migrates_pre_cleanup_pending_schema", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "legacy.db")
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = rawDB.Exec(`CREATE TABLE jobs (
+			id TEXT PRIMARY KEY,
+			family TEXT NOT NULL,
+			adapter TEXT NOT NULL,
+			name TEXT NOT NULL,
+			status TEXT NOT NULL,
+			spec_json TEXT NOT NULL,
+			requirements_json TEXT NOT NULL,
+			retry_policy_json TEXT NOT NULL,
+			attempt_count INTEGER NOT NULL DEFAULT 0,
+			max_retries INTEGER NOT NULL DEFAULT 2,
+			active_lease_id INTEGER,
+			checkpoint_json TEXT,
+			output_manifest_json TEXT,
+			promoted_path TEXT,
+			error_message TEXT,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			completed_at TEXT
+		)`)
+		if err != nil {
+			rawDB.Close()
+			t.Fatal(err)
+		}
+		ts := fmtTime(time.Now().UTC())
+		_, err = rawDB.Exec(`INSERT INTO jobs (
+			id, family, adapter, name, status, spec_json, requirements_json, retry_policy_json,
+			attempt_count, max_retries, promoted_path, created_at, updated_at, completed_at
+		) VALUES
+		('job_mig_pending', 'ci_dev', 'ci_dev', 'old', 'completed', '{}', '{}', '{}', 1, 0, '/tmp/old', ?, ?, ?),
+		('job_mig_noprom', 'ci_dev', 'ci_dev', 'noprom', 'completed', '{}', '{}', '{}', 1, 0, '', ?, ?, ?)`,
+			ts, ts, ts, ts, ts, ts)
+		if err != nil {
+			rawDB.Close()
+			t.Fatal(err)
+		}
+		rawDB.Close()
+
+		st, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("Open migrated db: %v", err)
+		}
+		defer st.Close()
+
+		pending, err := st.ListJobsPendingCleanup()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pending) != 1 || pending[0].ID != "job_mig_pending" {
+			t.Fatalf("expected only job_mig_pending backfilled, got %+v", pending)
+		}
+		if err := st.MarkJobCleanupDone("job_mig_pending"); err != nil {
+			t.Fatal(err)
+		}
+		pending, err = st.ListJobsPendingCleanup()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pending) != 0 {
+			t.Fatalf("expected 0 pending after mark done, got %d", len(pending))
+		}
+	})
 }

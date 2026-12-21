@@ -1759,3 +1759,182 @@ func TestStartupRecoveryCleansCompletedJobStagingCheckpointsAndTempDir(t *testin
 		t.Fatalf("expected final-video preserved, got %q", string(got))
 	}
 }
+
+func TestCleanupDoesNotFollowMountSymlinksOutsideMount(t *testing.T) {
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "coord")
+	shareRoot := filepath.Join(base, "share")
+	outsideDir := filepath.Join(base, "outside")
+	if err := os.MkdirAll(shareRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{
+		DataDir:             dataDir,
+		MTLSListen:          "127.0.0.1:0",
+		AdminListen:         "127.0.0.1:0",
+		SharedMounts:        map[string]string{"media": shareRoot},
+		RetentionDays:       14,
+		SweepInterval:       time.Hour,
+		HealthCheckInterval: time.Hour,
+	}
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	now := time.Now().UTC()
+	tok, _ := srv.Store().CreatePairingToken("sym-clean", 5*time.Minute, now)
+	_ = srv.Store().ConsumePairingTokenAndCreateWorker(tok.Token, &types.Worker{ID: "wrk_sc", Name: "sc", OS: "linux", Arch: "amd64", CertSerial: "sc1", CertPEM: "pem"}, now)
+	job := &types.Job{ID: "job_sym_clean", Family: types.FamilyMedia, Name: "sc", Spec: json.RawMessage(`{"input_share_path":"share://media/in.bin","output_share_path":"share://media/out"}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 1, LeaseDurationSec: 30}}
+	_ = srv.Store().CreateJob(job, now)
+	l, _, _ := srv.Store().ClaimNextLease("wrk_sc", func(j *types.Job) bool { return j.ID == job.ID }, now)
+
+	stagingRel := storage.StagingRelPath(job.ID, l.ID)
+	outsideCkptDir := filepath.Join(outsideDir, "ckpts", job.ID)
+	outsideStgDir := filepath.Join(outsideDir, "stg", fmt.Sprintf("%s_%d", job.ID, l.ID))
+	for _, d := range []string{outsideCkptDir, outsideStgDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ckptPrecious := filepath.Join(outsideCkptDir, "precious.txt")
+	stgPrecious := filepath.Join(outsideStgDir, "precious.txt")
+	_ = os.WriteFile(ckptPrecious, []byte("keep-ckpt"), 0o644)
+	_ = os.WriteFile(stgPrecious, []byte("keep-stg"), 0o644)
+
+	if err := os.Symlink(filepath.Join(outsideDir, "ckpts"), filepath.Join(shareRoot, ".checkpoints")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(outsideDir, "stg"), filepath.Join(shareRoot, ".staging")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	dest := filepath.Join(shareRoot, "out")
+	_ = os.MkdirAll(dest, 0o755)
+	_ = os.WriteFile(filepath.Join(dest, "video.bin"), []byte("final-video"), 0o644)
+	_ = os.WriteFile(filepath.Join(dest, storage.PromotedMarker), []byte(fmt.Sprintf("job_id=%s\nlease_id=%d\n", job.ID, l.ID)), 0o644)
+
+	m := &types.OutputManifest{
+		JobID:          job.ID,
+		LeaseID:        l.ID,
+		Kind:           "shared_storage",
+		StagingLogical: "share://media/" + stagingRel,
+		DestinationDir: dest,
+		Entries:        []types.ArtifactEntry{{Name: "video.bin", Kind: "shared_storage", RelPath: "video.bin", SizeBytes: 11, SHA256: "abc"}},
+	}
+	if _, err := srv.Store().BeginPromotion(l.ID, "wrk_sc", m, dest, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Store().FinalizePromotion(l.ID, "wrk_sc", m, dest, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Both completed-job reconciliation and stale staging cleanup must refuse symlink traversal.
+	srv.reconcilePendingPromotions()
+	srv.cleanupStaleStaging([]string{stagingRel})
+
+	if got, err := os.ReadFile(ckptPrecious); err != nil || string(got) != "keep-ckpt" {
+		t.Fatalf("outside checkpoint file deleted or changed: got=%q err=%v", string(got), err)
+	}
+	if got, err := os.ReadFile(stgPrecious); err != nil || string(got) != "keep-stg" {
+		t.Fatalf("outside staging file deleted or changed: got=%q err=%v", string(got), err)
+	}
+	pending, err := srv.Store().ListJobsPendingCleanup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].ID != job.ID {
+		t.Fatalf("expected %s to remain cleanup_pending after symlink rejection, got %+v", job.ID, pending)
+	}
+}
+
+func TestReconcileCompletedCleanupReleasesPromoteMuAndClearsPendingFlag(t *testing.T) {
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "coord")
+	cfg := Config{
+		DataDir:             dataDir,
+		MTLSListen:          "127.0.0.1:0",
+		AdminListen:         "127.0.0.1:0",
+		RetentionDays:       14,
+		SweepInterval:       time.Hour,
+		HealthCheckInterval: time.Hour,
+	}
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	now := time.Now().UTC()
+	tok, _ := srv.Store().CreatePairingToken("unlock-clean", 5*time.Minute, now)
+	_ = srv.Store().ConsumePairingTokenAndCreateWorker(tok.Token, &types.Worker{ID: "wrk_uc", Name: "uc", OS: "linux", Arch: "amd64", CertSerial: "uc1", CertPEM: "pem"}, now)
+	job := &types.Job{ID: "job_uc_done", Family: types.FamilyCIDev, Name: "uc", Spec: json.RawMessage(`{"command":["echo","ok"]}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 1, LeaseDurationSec: 30}}
+	_ = srv.Store().CreateJob(job, now)
+	l, _, _ := srv.Store().ClaimNextLease("wrk_uc", func(j *types.Job) bool { return j.ID == job.ID }, now)
+
+	stagingLocal := storage.StagingDir(dataDir, job.ID, l.ID)
+	dest := filepath.Join(dataDir, "artifacts", job.ID)
+	_ = os.MkdirAll(stagingLocal, 0o755)
+	_ = os.MkdirAll(dest, 0o755)
+	_ = os.WriteFile(filepath.Join(stagingLocal, "a.txt"), []byte("staged"), 0o644)
+	_ = os.WriteFile(filepath.Join(dest, "a.txt"), []byte("final-ok"), 0o644)
+	_ = os.WriteFile(filepath.Join(dest, storage.PromotedMarker), []byte(fmt.Sprintf("job_id=%s\nlease_id=%d\n", job.ID, l.ID)), 0o644)
+	// Leave only a standalone journalTmp (no journalPath) to verify recovery retries and removes it.
+	jTmp := storage.PromotionJournalPath(dest, l.ID) + ".columbina_tmp"
+	_ = os.WriteFile(jTmp, []byte("orphan"), 0o644)
+
+	m := &types.OutputManifest{JobID: job.ID, LeaseID: l.ID, Kind: "small_http", Entries: []types.ArtifactEntry{{Name: "a.txt", Kind: "small_http", RelPath: "a.txt", SizeBytes: 8, SHA256: "abc"}}}
+	if _, err := srv.Store().BeginPromotion(l.ID, "wrk_uc", m, dest, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Store().FinalizePromotion(l.ID, "wrk_uc", m, dest, now); err != nil {
+		t.Fatal(err)
+	}
+
+	hookFired := false
+	promoteUnlocked := false
+	srv.cleanupSweepHook = func(jobID string) {
+		if jobID == job.ID {
+			hookFired = true
+			if srv.promoteMu.TryLock() {
+				promoteUnlocked = true
+				srv.promoteMu.Unlock()
+			}
+		}
+	}
+
+	srv.reconcilePendingPromotions()
+	if !hookFired {
+		t.Fatal("expected cleanupSweepHook to fire")
+	}
+	if !promoteUnlocked {
+		t.Fatal("expected promoteMu to be unlocked during completed-job cleanup")
+	}
+	for _, p := range []string{stagingLocal, jTmp} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected leftover %s removed, err=%v", p, err)
+		}
+	}
+	pending, err := srv.Store().ListJobsPendingCleanup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("expected 0 jobs pending cleanup after sweep, got %d", len(pending))
+	}
+}
