@@ -837,8 +837,10 @@ func TestStartupRecoveryCleansPostCommitBackupsAndAbortedNewFiles(t *testing.T) 
 	destA := filepath.Join(dataDir, "artifacts", jobA.ID)
 	_ = os.MkdirAll(destA, 0o755)
 	_ = os.WriteFile(filepath.Join(destA, "a.txt"), []byte("new-a"), 0o644)
-	_ = os.WriteFile(filepath.Join(destA, fmt.Sprintf("a.txt.columbina_bak_%d", lA.ID)), []byte("old-a"), 0o644)
-	_ = os.WriteFile(storage.PromotionJournalPath(destA, lA.ID), []byte(fmt.Sprintf(`{"job_id":"%s","lease_id":%d,"entries":[{"rel_path":"a.txt","existed":true}]}`, jobA.ID, lA.ID)), 0o644)
+	bakA := fmt.Sprintf("a.txt.columbina_bak_%d_tokA", lA.ID)
+	stageA := fmt.Sprintf("a.txt.columbina_stage_%d_tokA", lA.ID)
+	_ = os.WriteFile(filepath.Join(destA, bakA), []byte("old-a"), 0o644)
+	_ = os.WriteFile(storage.PromotionJournalPath(destA, lA.ID), []byte(fmt.Sprintf(`{"job_id":"%s","lease_id":%d,"run_token":"tokA","entries":[{"rel_path":"a.txt","existed":true,"stage_rel":"%s","backup_rel":"%s"}]}`, jobA.ID, lA.ID, stageA, bakA)), 0o644)
 	_ = os.WriteFile(filepath.Join(destA, storage.PromotedMarker), []byte(fmt.Sprintf("job_id=%s\nlease_id=%d\n", jobA.ID, lA.ID)), 0o644)
 	mA, err := storage.BuildManifest(jobA.ID, lA.ID, stagingA, "small_http", "", destA)
 	if err != nil {
@@ -855,10 +857,13 @@ func TestStartupRecoveryCleansPostCommitBackupsAndAbortedNewFiles(t *testing.T) 
 	destB := filepath.Join(dataDir, "artifacts", jobB.ID)
 	_ = os.MkdirAll(destB, 0o755)
 	_ = os.WriteFile(filepath.Join(destB, "a.txt"), []byte("partial-new-a"), 0o644)
-	_ = os.WriteFile(filepath.Join(destB, fmt.Sprintf("a.txt.columbina_bak_%d", lB.ID)), []byte("orig-a"), 0o644)
+	bakB := fmt.Sprintf("a.txt.columbina_bak_%d_tokB", lB.ID)
+	stageB1 := fmt.Sprintf("a.txt.columbina_stage_%d_tokB", lB.ID)
+	stageB2 := fmt.Sprintf("aa_new.txt.columbina_stage_%d_tokB", lB.ID)
+	_ = os.WriteFile(filepath.Join(destB, bakB), []byte("orig-a"), 0o644)
 	_ = os.WriteFile(filepath.Join(destB, "aa_new.txt"), []byte("stranded-new"), 0o644)
 	_ = os.WriteFile(filepath.Join(destB, "keep.txt"), []byte("keep-me"), 0o644)
-	_ = os.WriteFile(storage.PromotionJournalPath(destB, lB.ID), []byte(fmt.Sprintf(`{"job_id":"%s","lease_id":%d,"entries":[{"rel_path":"a.txt","existed":true},{"rel_path":"aa_new.txt","existed":false}]}`, jobB.ID, lB.ID)), 0o644)
+	_ = os.WriteFile(storage.PromotionJournalPath(destB, lB.ID), []byte(fmt.Sprintf(`{"job_id":"%s","lease_id":%d,"run_token":"tokB","entries":[{"rel_path":"a.txt","existed":true,"stage_rel":"%s","backup_rel":"%s"},{"rel_path":"aa_new.txt","existed":false,"stage_rel":"%s"}]}`, jobB.ID, lB.ID, stageB1, bakB, stageB2)), 0o644)
 	mB := &types.OutputManifest{
 		JobID:   jobB.ID,
 		LeaseID: lB.ID,
@@ -894,7 +899,7 @@ func TestStartupRecoveryCleansPostCommitBackupsAndAbortedNewFiles(t *testing.T) 
 	if jA.Status != types.JobCompleted {
 		t.Fatalf("expected jobA completed, got %s", jA.Status)
 	}
-	if _, err := os.Stat(filepath.Join(destA, fmt.Sprintf("a.txt.columbina_bak_%d", lA.ID))); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(destA, bakA)); !os.IsNotExist(err) {
 		t.Fatalf("expected backup removed for committed jobA, err=%v", err)
 	}
 	if _, err := os.Stat(storage.PromotionJournalPath(destA, lA.ID)); !os.IsNotExist(err) {
@@ -1210,4 +1215,120 @@ func TestWorkerContinuesCompleteRetriesWhileHeartbeatsSucceed(t *testing.T) {
 	if compCalls.Load() < 3 {
 		t.Fatalf("expected multiple /complete retries across 600ms outage, got %d", compCalls.Load())
 	}
+}
+
+func TestPauseDuringCompleteRetriesStopsRetriesAndYields(t *testing.T) {
+	srv, err := New(Config{
+		DataDir:             filepath.Join(t.TempDir(), "coord"),
+		MTLSListen:          "127.0.0.1:0",
+		AdminListen:         "127.0.0.1:0",
+		RetentionDays:       14,
+		SweepInterval:       200 * time.Millisecond,
+		HealthCheckInterval: time.Second,
+		StaleWorkerAfter:    15 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first503 := make(chan struct{}, 1)
+	var compCalls atomic.Int32
+	baseHandler := srv.mtlsSrv.Handler
+	srv.mtlsSrv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/complete") {
+			compCalls.Add(1)
+			select {
+			case first503 <- struct{}{}:
+			default:
+			}
+			http.Error(w, "temporary unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		baseHandler.ServeHTTP(w, r)
+	})
+
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	tokResp, err := http.Post("http://"+srv.AdminAddr()+"/api/v1/pairing/tokens", "application/json", strings.NewReader(`{"label":"pause-comp","ttl_minutes":5}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info types.PairingTokenInfo
+	_ = json.NewDecoder(tokResp.Body).Decode(&info)
+	tokResp.Body.Close()
+
+	wDir := filepath.Join(t.TempDir(), "w")
+	cfg := worker.DefaultConfig()
+	cfg.WorkerName = "pause-comp"
+	cfg.AssumeIdle = true
+	cfg.HeartbeatIntervalSec = 1
+	cfg.PollIntervalMS = 100
+	cfg.Consent.OptedIn = true
+	cfg.Consent.MaxHostCPUPercent = 100
+	paired, err := worker.Pair(context.Background(), "https://"+srv.MTLSAddr(), info.Token, srv.CAFingerprint(), wDir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := worker.NewAgent(wDir, paired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag.SetCompleteRetryPolicy([]time.Duration{500 * time.Millisecond}, 5*time.Second)
+	wCtx, wCancel := context.WithCancel(context.Background())
+	wDone := make(chan error, 1)
+	go func() { wDone <- ag.Run(wCtx) }()
+	defer func() {
+		wCancel()
+		select {
+		case <-wDone:
+		case <-time.After(3 * time.Second):
+		}
+	}()
+
+	job := &types.Job{
+		ID:          "job_pause_complete_retry",
+		Family:      types.FamilyAI,
+		Adapter:     string(types.FamilyAI),
+		Name:        "pause-complete-retry",
+		Spec:        json.RawMessage(`{"batch_items":["a"],"chunk_size":1}`),
+		RetryPolicy: types.RetryPolicy{RetrySafe: true, SupportsCheckpoints: true, MaxRetries: 0, LeaseDurationSec: 10},
+	}
+	if err := srv.Store().CreateJob(job, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-first503:
+	case <-time.After(8 * time.Second):
+		t.Fatal("timed out waiting for first /complete 503")
+	}
+
+	pauseResp, err := localipc.Send(context.Background(), ag.IPCAddr(), types.LocalIPCRequest{
+		Action: "pause",
+		Reason: "pause_during_complete_retry",
+	})
+	if err != nil || !pauseResp.OK {
+		t.Fatalf("pause IPC failed: resp=%+v err=%v", pauseResp, err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		j, _ := srv.Store().GetJob(job.ID)
+		if j != nil && j.Status == types.JobQueued && strings.Contains(j.ErrorMessage, "pause_during_complete_retry") {
+			if compCalls.Load() != 1 {
+				t.Fatalf("expected /complete retries stopped after first attempt, got %d", compCalls.Load())
+			}
+			return
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+	j, _ := srv.Store().GetJob(job.ID)
+	t.Fatalf("expected job yielded on pause during /complete retry; calls=%d status=%s err=%q", compCalls.Load(), j.Status, j.ErrorMessage)
 }

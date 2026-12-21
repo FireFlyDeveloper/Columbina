@@ -196,6 +196,7 @@ type Agent struct {
 	cancelFn             context.CancelFunc
 	completeRetryDelays  []time.Duration
 	completeRetryTimeout time.Duration
+	beforeCompleteHook   func()
 }
 
 // SetCompleteRetryPolicy overrides the transient /complete retry backoff delays and overall
@@ -956,9 +957,30 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 		}
 	}
 
+	if a.beforeCompleteHook != nil {
+		a.beforeCompleteHook()
+	}
+	// Check for pause / preemption between final upload (or shared_storage run) and /complete.
+	select {
+	case <-yieldCh:
+		stopHB()
+		a.activeMu.Lock()
+		reason := a.yieldReason
+		a.activeMu.Unlock()
+		if reason == "" {
+			reason = "owner_activity"
+		}
+		if reason != "lease_lost_or_canceled" {
+			a.reportYield(ctx, lease.ID, reason, finalCP, remainingLogs)
+		}
+		_ = os.RemoveAll(stagingDir)
+		return
+	default:
+	}
+
 	// Keep heartbeats running across transient /complete retries until accepted, authoritatively
-	// rejected (4xx/revoked), context canceled, or both the retry deadline elapses and heartbeats
-	// are no longer succeeding.
+	// rejected (4xx/revoked), context canceled, paused, or both the retry deadline elapses and
+	// heartbeats are no longer succeeding.
 	completing.Store(true)
 	compBody, _ := json.Marshal(types.CompleteRequest{Manifest: res.Manifest, Logs: remainingLogs})
 	compPath := fmt.Sprintf("/api/v1/worker/leases/%d/complete", lease.ID)
@@ -983,8 +1005,17 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 		}
 	}
 	deadline := time.Now().Add(retryTimeout)
+	pausedDuringComplete := false
 	var compErr error
 	for attempt := 0; ; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-yieldCh:
+				pausedDuringComplete = true
+				goto completeDone
+			default:
+			}
+		}
 		compErr = a.postMTLS(ctx, compPath, compBody, nil)
 		if compErr == nil || errors.Is(compErr, ErrRevoked) || strings.HasPrefix(compErr.Error(), "HTTP 4") {
 			break
@@ -1012,11 +1043,28 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 			timer.Stop()
 			compErr = ctx.Err()
 			goto completeDone
+		case <-yieldCh:
+			timer.Stop()
+			pausedDuringComplete = true
+			goto completeDone
 		case <-timer.C:
 		}
 	}
 completeDone:
 	stopHB()
+	if pausedDuringComplete {
+		a.activeMu.Lock()
+		reason := a.yieldReason
+		a.activeMu.Unlock()
+		if reason == "" {
+			reason = "owner_activity"
+		}
+		if reason != "lease_lost_or_canceled" {
+			a.reportYield(ctx, lease.ID, reason, finalCP, remainingLogs)
+		}
+		_ = os.RemoveAll(stagingDir)
+		return
+	}
 	if compErr != nil {
 		log.Printf("complete lease %d rejected: %v", lease.ID, compErr)
 	}

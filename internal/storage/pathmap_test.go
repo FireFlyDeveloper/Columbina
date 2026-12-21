@@ -325,7 +325,9 @@ func TestPromoteCrashMidLoopAbortRemovesNewFilesAndRestoresExisting(t *testing.T
 
 	// Simulate staging lost before recovery, then run RestoreAbortedPromotion.
 	_ = os.RemoveAll(staging)
-	RestoreAbortedPromotion(dest, 21, manifest)
+	if err := RestoreAbortedPromotion(dest, 21, manifest); err != nil {
+		t.Fatalf("RestoreAbortedPromotion: %v", err)
+	}
 
 	gotA, err := os.ReadFile(filepath.Join(dest, "a.txt"))
 	if err != nil || string(gotA) != "orig-a" {
@@ -388,8 +390,19 @@ func TestPromoteCrashAfterMarkerCleanupRemovesBackupsAndJournal(t *testing.T) {
 	if _, err := os.Stat(PromotionJournalPath(dest, 22)); err != nil {
 		t.Fatalf("expected journal left on disk after simulated crash, err=%v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dest, "a.txt.columbina_bak_22")); err != nil {
-		t.Fatalf("expected backup left on disk after simulated crash, err=%v", err)
+	var bakName string
+	entriesBefore, err := os.ReadDir(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range entriesBefore {
+		if containsSub(ent.Name(), "a.txt.columbina_bak_22_") {
+			bakName = ent.Name()
+			break
+		}
+	}
+	if bakName == "" {
+		t.Fatal("expected run-token-scoped backup left on disk after simulated crash")
 	}
 
 	CleanupCommittedPromotion(dest, 22, manifest)
@@ -404,8 +417,8 @@ func TestPromoteCrashAfterMarkerCleanupRemovesBackupsAndJournal(t *testing.T) {
 	if _, err := os.Stat(PromotionJournalPath(dest, 22)); !os.IsNotExist(err) {
 		t.Fatalf("expected journal removed after cleanup, err=%v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dest, "a.txt.columbina_bak_22")); !os.IsNotExist(err) {
-		t.Fatalf("expected backup removed after cleanup, err=%v", err)
+	if _, err := os.Stat(filepath.Join(dest, bakName)); !os.IsNotExist(err) {
+		t.Fatalf("expected backup %s removed after cleanup, err=%v", bakName, err)
 	}
 }
 
@@ -489,8 +502,214 @@ func TestPromoteSecondFailureDuringRetryRollsBackFirstAttemptOutputs(t *testing.
 		}
 	}
 	assertCleanAbortedDest("after retry rollback")
-	RestoreAbortedPromotion(dest, 31, manifest)
+	if err := RestoreAbortedPromotion(dest, 31, manifest); err != nil {
+		t.Fatalf("RestoreAbortedPromotion: %v", err)
+	}
 	assertCleanAbortedDest("after RestoreAbortedPromotion")
+}
+
+func TestPromoteIgnoresUnrelatedPreExistingBackupFile(t *testing.T) {
+	// Case 1: Successful overwrite must NOT delete an unrelated pre-existing a.txt.columbina_bak_41 file.
+	base := t.TempDir()
+	staging1 := StagingDir(base, "job_unrelated_ok", 41)
+	if err := os.MkdirAll(staging1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(staging1, "a.txt"), []byte("updated-a"), 0o644)
+	dest1 := filepath.Join(base, "dest_ok")
+	if err := os.MkdirAll(dest1, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dest1, "a.txt"), []byte("old-a"), 0o644)
+	unrelated1 := filepath.Join(dest1, "a.txt.columbina_bak_41")
+	_ = os.WriteFile(unrelated1, []byte("user-unrelated-backup"), 0o644)
+	m1, err := BuildManifest("job_unrelated_ok", 41, staging1, "small_http", "", dest1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := PromoteRecoverable(staging1, dest1, m1); err != nil {
+		t.Fatalf("PromoteRecoverable success case: %v", err)
+	}
+	if got, err := os.ReadFile(unrelated1); err != nil || string(got) != "user-unrelated-backup" {
+		t.Fatalf("expected unrelated backup file preserved on success, got %q err=%v", string(got), err)
+	}
+
+	// Case 2: Failed promotion must restore REAL orig-a, NOT unrelated a.txt.columbina_bak_42.
+	staging2 := StagingDir(base, "job_unrelated_rb", 42)
+	if err := os.MkdirAll(staging2, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(staging2, "a.txt"), []byte("new-a"), 0o644)
+	_ = os.WriteFile(filepath.Join(staging2, "b.txt"), []byte("collides-dir"), 0o644)
+	dest2 := filepath.Join(base, "dest_rb")
+	if err := os.MkdirAll(filepath.Join(dest2, "b.txt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dest2, "a.txt"), []byte("real-orig-a"), 0o644)
+	unrelated2 := filepath.Join(dest2, "a.txt.columbina_bak_42")
+	_ = os.WriteFile(unrelated2, []byte("wrong-unrelated-backup"), 0o644)
+	m2, err := BuildManifest("job_unrelated_rb", 42, staging2, "small_http", "", dest2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := PromoteRecoverable(staging2, dest2, m2); err == nil {
+		t.Fatal("expected promotion failure when b.txt collides with directory")
+	}
+	if got, err := os.ReadFile(filepath.Join(dest2, "a.txt")); err != nil || string(got) != "real-orig-a" {
+		t.Fatalf("expected real-orig-a restored on rollback, got %q err=%v", string(got), err)
+	}
+	if got, err := os.ReadFile(unrelated2); err != nil || string(got) != "wrong-unrelated-backup" {
+		t.Fatalf("expected unrelated backup file untouched on rollback, got %q err=%v", string(got), err)
+	}
+}
+
+func TestPromoteRejectsDestinationSymlinks(t *testing.T) {
+	base := t.TempDir()
+	outside := filepath.Join(base, "outside")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	secretPath := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secretPath, []byte("do-not-overwrite"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// (a) Symlinked destination subdirectory escaping to outside.
+	stagingSub := StagingDir(base, "job_sym_sub", 51)
+	if err := os.MkdirAll(filepath.Join(stagingSub, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(stagingSub, "sub", "secret.txt"), []byte("pwned"), 0o644)
+	destSub := filepath.Join(base, "dest_sub")
+	if err := os.MkdirAll(destSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(destSub, "existing.txt"), []byte("keep"), 0o644)
+	if err := os.Symlink(outside, filepath.Join(destSub, "sub")); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+	mSub, err := BuildManifest("job_sym_sub", 51, stagingSub, "small_http", "", destSub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := PromoteRecoverable(stagingSub, destSub, mSub); !errors.Is(err, ErrPathTraversal) {
+		t.Fatalf("expected ErrPathTraversal for symlinked destination subdir, got %v", err)
+	}
+	if got, _ := os.ReadFile(secretPath); string(got) != "do-not-overwrite" {
+		t.Fatalf("outside secret modified via subdir symlink: %q", string(got))
+	}
+
+	// (b) Symlinked destination root pointing to outside.
+	destRootLink := filepath.Join(base, "dest_root_link")
+	if err := os.Symlink(outside, destRootLink); err != nil {
+		t.Fatal(err)
+	}
+	stagingRoot := StagingDir(base, "job_sym_root", 52)
+	_ = os.MkdirAll(stagingRoot, 0o755)
+	_ = os.WriteFile(filepath.Join(stagingRoot, "secret.txt"), []byte("pwned"), 0o644)
+	mRoot, err := BuildManifest("job_sym_root", 52, stagingRoot, "small_http", "", destRootLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckDestinationPromotable(destRootLink, "job_sym_root", 52); !errors.Is(err, ErrPathTraversal) {
+		t.Fatalf("expected ErrPathTraversal from CheckDestinationPromotable on root symlink, got %v", err)
+	}
+	if err := PromoteRecoverable(stagingRoot, destRootLink, mRoot); !errors.Is(err, ErrPathTraversal) {
+		t.Fatalf("expected ErrPathTraversal for symlinked destination root, got %v", err)
+	}
+	if got, _ := os.ReadFile(secretPath); string(got) != "do-not-overwrite" {
+		t.Fatalf("outside secret modified via root symlink: %q", string(got))
+	}
+
+	// (c) Symlinked target file inside non-empty dest.
+	destFile := filepath.Join(base, "dest_file")
+	_ = os.MkdirAll(destFile, 0o755)
+	_ = os.WriteFile(filepath.Join(destFile, "existing.txt"), []byte("keep"), 0o644)
+	if err := os.Symlink(secretPath, filepath.Join(destFile, "link.txt")); err != nil {
+		t.Fatal(err)
+	}
+	stagingFile := StagingDir(base, "job_sym_file", 53)
+	_ = os.MkdirAll(stagingFile, 0o755)
+	_ = os.WriteFile(filepath.Join(stagingFile, "link.txt"), []byte("pwned"), 0o644)
+	mFile, err := BuildManifest("job_sym_file", 53, stagingFile, "small_http", "", destFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := PromoteRecoverable(stagingFile, destFile, mFile); !errors.Is(err, ErrPathTraversal) {
+		t.Fatalf("expected ErrPathTraversal for symlinked target file, got %v", err)
+	}
+	if got, _ := os.ReadFile(secretPath); string(got) != "do-not-overwrite" {
+		t.Fatalf("outside secret modified via file symlink: %q", string(got))
+	}
+}
+
+func TestRestoreAbortedPromotionPreservesJournalOnFailureAndRetries(t *testing.T) {
+	base := t.TempDir()
+	staging := StagingDir(base, "job_rb_err", 61)
+	if err := os.MkdirAll(staging, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(staging, "a.txt"), []byte("new-a"), 0o644)
+	_ = os.WriteFile(filepath.Join(staging, "aa_new.txt"), []byte("brand-new"), 0o644)
+	_ = os.WriteFile(filepath.Join(staging, "z.txt"), []byte("last"), 0o644)
+
+	dest := filepath.Join(base, "dest_rb_err")
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dest, "a.txt"), []byte("orig-a"), 0o644)
+
+	manifest, err := BuildManifest("job_rb_err", 61, staging, "small_http", "", dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origCrash := stagePublishCrashHook
+	origRem := restoreRemoveHook
+	defer func() {
+		stagePublishCrashHook = origCrash
+		restoreRemoveHook = origRem
+	}()
+
+	stagePublishCrashHook = func(stage, relPath string) bool {
+		return stage == "after_entry" && relPath == "aa_new.txt"
+	}
+	if err := PromoteRecoverable(staging, dest, manifest); err == nil {
+		t.Fatal("expected simulated crash mid-loop")
+	}
+	stagePublishCrashHook = nil
+
+	// Inject transient filesystem error removing aa_new.txt during rollback.
+	aaPath := filepath.Join(dest, "aa_new.txt")
+	restoreRemoveHook = func(path string) error {
+		if path == aaPath {
+			return errors.New("injected transient unlink error")
+		}
+		return os.Remove(path)
+	}
+	if err := RestoreAbortedPromotion(dest, 61, manifest); err == nil {
+		t.Fatal("expected error when rollback fails to remove aa_new.txt")
+	}
+	// Journal MUST stay on disk so recovery can retry.
+	jPath := PromotionJournalPath(dest, 61)
+	if _, err := os.Stat(jPath); err != nil {
+		t.Fatalf("expected promotion journal preserved after failed rollback, err=%v", err)
+	}
+
+	// Clear fault and retry rollback -> succeeds and cleans up journal.
+	restoreRemoveHook = nil
+	if err := RestoreAbortedPromotion(dest, 61, manifest); err != nil {
+		t.Fatalf("expected retry rollback to succeed, got %v", err)
+	}
+	if gotA, err := os.ReadFile(filepath.Join(dest, "a.txt")); err != nil || string(gotA) != "orig-a" {
+		t.Fatalf("expected orig-a restored after retry, got %q err=%v", string(gotA), err)
+	}
+	if _, err := os.Stat(aaPath); !os.IsNotExist(err) {
+		t.Fatalf("expected aa_new.txt removed after retry, err=%v", err)
+	}
+	if _, err := os.Stat(jPath); !os.IsNotExist(err) {
+		t.Fatalf("expected journal removed after clean retry, err=%v", err)
+	}
 }
 
 func TestBuildAndVerifyManifestRejectsReservedPromotionNames(t *testing.T) {

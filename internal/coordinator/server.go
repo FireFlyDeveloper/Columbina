@@ -765,8 +765,11 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 	// Phase 2: crash-safe, idempotent promotion (keeps stagingDir until DB finalizes).
 	if err := storage.PromoteRecoverable(stagingLocal, destDir, manifest); err != nil {
 		if mJob2, mLease2, ok2 := storage.ReadPromotionMarker(destDir); !ok2 || mJob2 != job.ID || mLease2 != lease.ID {
-			storage.RestoreAbortedPromotion(destDir, lease.ID, manifest)
-			_ = s.store.AbortPromotion(leaseID, "coordinator", "atomic promotion failed: "+err.Error(), true, time.Now().UTC())
+			if rbErr := storage.RestoreAbortedPromotion(destDir, lease.ID, manifest); rbErr != nil {
+				log.Printf("abort rollback incomplete for job=%s lease=%d; keeping JobPromoting for recovery: %v", job.ID, lease.ID, rbErr)
+			} else {
+				_ = s.store.AbortPromotion(leaseID, "coordinator", "atomic promotion failed: "+err.Error(), true, time.Now().UTC())
+			}
 		}
 		code := http.StatusBadRequest
 		if errors.Is(err, storage.ErrAlreadyPromoted) {
@@ -837,7 +840,10 @@ func (s *Server) reconcilePendingPromotions() {
 				continue
 			}
 		}
-		storage.RestoreAbortedPromotion(p.PromotedPath, p.LeaseID, p.Manifest)
+		if rbErr := storage.RestoreAbortedPromotion(p.PromotedPath, p.LeaseID, p.Manifest); rbErr != nil {
+			log.Printf("recovery rollback incomplete for job=%s lease=%d; keeping JobPromoting: %v", p.JobID, p.LeaseID, rbErr)
+			continue
+		}
 		if err := s.store.AbortPromotion(p.LeaseID, "coordinator_recovery", "incomplete promotion aborted during startup recovery", true, now); err != nil {
 			log.Printf("recovery abort promotion failed for job=%s lease=%d: %v", p.JobID, p.LeaseID, err)
 		}
