@@ -2,9 +2,11 @@ package services
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -96,4 +98,52 @@ func TestServiceBalancingDrainAndOutageWarnings(t *testing.T) {
 	if rec2.Code != http.StatusServiceUnavailable || rec2.Header().Get("X-Columbina-Outage-Warning") == "" {
 		t.Fatalf("expected 503 with outage warning, code=%d hdr=%q", rec2.Code, rec2.Header().Get("X-Columbina-Outage-Warning"))
 	}
+}
+
+func TestWorkerServiceHostRapidStartDrainNoRace(t *testing.T) {
+	host := NewWorkerServiceHost("wrk_race", "echo", 0, 2*time.Second, true)
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				_ = host.Registration()
+			}
+		}
+	}()
+
+	for i := 0; i < 40; i++ {
+		if err := host.Start(); err != nil {
+			close(done)
+			wg.Wait()
+			t.Fatalf("ephemeral iter %d Start: %v", i, err)
+		}
+		host.BeginDrain()
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		close(done)
+		wg.Wait()
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	fixed := NewWorkerServiceHost("wrk_race_fixed", "echo", port, 2*time.Second, true)
+	for i := 0; i < 15; i++ {
+		if err := fixed.Start(); err != nil {
+			close(done)
+			wg.Wait()
+			t.Fatalf("fixed port iter %d Start: %v", i, err)
+		}
+		fixed.BeginDrain()
+	}
+
+	close(done)
+	wg.Wait()
 }

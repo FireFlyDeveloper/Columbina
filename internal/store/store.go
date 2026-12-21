@@ -218,12 +218,26 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 	return s.migrateCleanupPending()
 }
 
+const cleanupPendingBackfillMigration = "jobs_cleanup_pending_backfill_v1"
+
 func (s *Store) migrateCleanupPending() error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (
+		name TEXT PRIMARY KEY,
+		applied_at TEXT NOT NULL
+	)`); err != nil {
+		return err
+	}
+
+	var applied int
+	if err := tx.QueryRow(`SELECT COUNT(1) FROM schema_migrations WHERE name = ?`, cleanupPendingBackfillMigration).Scan(&applied); err != nil {
+		return err
+	}
 
 	hasCleanupCol, err := tableHasColumnTx(tx, "jobs", "cleanup_pending")
 	if err != nil {
@@ -233,12 +247,18 @@ func (s *Store) migrateCleanupPending() error {
 		if _, err := tx.Exec(`ALTER TABLE jobs ADD COLUMN cleanup_pending INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return err
 		}
+	}
+	if applied == 0 {
 		if s.beforeCleanupMigrationBackfillHook != nil {
 			if err := s.beforeCleanupMigrationBackfillHook(); err != nil {
 				return err
 			}
 		}
 		if _, err := tx.Exec(`UPDATE jobs SET cleanup_pending = 1 WHERE status = ? AND promoted_path != ''`, string(types.JobCompleted)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)`,
+			cleanupPendingBackfillMigration, fmtTime(time.Now().UTC())); err != nil {
 			return err
 		}
 	}

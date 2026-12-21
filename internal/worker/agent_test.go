@@ -468,6 +468,130 @@ func TestRapidPauseResumeKeepsOptedInServiceRunning(t *testing.T) {
 	})
 }
 
+func TestStaleWatcherObservationDoesNotDrainResumedService(t *testing.T) {
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer coordSrv.Close()
+
+	host := services.NewWorkerServiceHost("wrk_stale_w", "echo", 0, 2*time.Second, true)
+	if err := host.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer host.BeginDrain()
+
+	watcherPaused := make(chan struct{}, 1)
+	releaseWatcher := make(chan struct{})
+	watcherDone := make(chan struct{})
+	cfg := DefaultConfig()
+	cfg.WorkerID = "wrk_stale_w"
+	cfg.CoordinatorURL = coordSrv.URL
+	cfg.Consent.Paused = true
+	ag := &Agent{
+		dataDir:  t.TempDir(),
+		cfg:      cfg,
+		client:   coordSrv.Client(),
+		detector: idle.NewDetector(idle.Options{ThresholdSec: 60, AssumeIdle: true}),
+		svcHosts: map[string]*services.WorkerServiceHost{"echo": host},
+		beforeWatcherDrainHook: func() {
+			select {
+			case watcherPaused <- struct{}{}:
+			default:
+			}
+			<-releaseWatcher
+		},
+	}
+
+	go func() {
+		defer close(watcherDone)
+		ag.idleWatcherTick(context.Background())
+	}()
+
+	select {
+	case <-watcherPaused:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for idleWatcherTick to hit beforeWatcherDrainHook")
+	}
+
+	// Resume completes AFTER watcher observed paused==true and BEFORE watcher assigns drainEpoch.
+	resumeResp := ag.handleIPC(types.LocalIPCRequest{Action: "resume"})
+	if !resumeResp.OK || resumeResp.Paused {
+		t.Fatalf("unexpected resume resp: %+v", resumeResp)
+	}
+
+	close(releaseWatcher)
+	select {
+	case <-watcherDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for idleWatcherTick to finish")
+	}
+
+	reg := host.Registration()
+	if reg.HealthStatus != "healthy" || reg.EndpointURL == "" {
+		t.Fatalf("expected service to stay healthy after stale watcher observation, got %+v", reg)
+	}
+	resp, err := http.Get(reg.EndpointURL + "/healthz")
+	if err != nil {
+		t.Fatalf("healthz GET failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK from /healthz, got %d", resp.StatusCode)
+	}
+}
+
+func TestResumeWhileOwnerActiveDoesNotStartServiceUntilIdle(t *testing.T) {
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer coordSrv.Close()
+
+	host := services.NewWorkerServiceHost("wrk_active_res", "echo", 0, 2*time.Second, true)
+	defer host.BeginDrain()
+
+	cfg := DefaultConfig()
+	cfg.WorkerID = "wrk_active_res"
+	cfg.CoordinatorURL = coordSrv.URL
+	cfg.Consent.Paused = true
+	ag := &Agent{
+		dataDir:  t.TempDir(),
+		cfg:      cfg,
+		client:   coordSrv.Client(),
+		detector: idle.NewDetector(idle.Options{ThresholdSec: 60, AssumeIdle: true}),
+		svcHosts: map[string]*services.WorkerServiceHost{"echo": host},
+	}
+
+	ag.detector.ReportActivity("keyboard")
+	resumeResp := ag.handleIPC(types.LocalIPCRequest{Action: "resume"})
+	if !resumeResp.OK || resumeResp.Paused {
+		t.Fatalf("unexpected resume resp: %+v", resumeResp)
+	}
+
+	reg := host.Registration()
+	if reg.HealthStatus != "stopped" || reg.EndpointURL != "" {
+		t.Fatalf("expected service to remain stopped while owner active, got %+v", reg)
+	}
+
+	// Once owner transitions back to idle, the next watcher tick starts the opted-in service.
+	ag.detector.ReportIdle(120, false, "test")
+	ag.idleWatcherTick(context.Background())
+
+	reg2 := host.Registration()
+	if reg2.HealthStatus != "healthy" || reg2.EndpointURL == "" {
+		t.Fatalf("expected service healthy after transitioning back to idle, got %+v", reg2)
+	}
+	resp, err := http.Get(reg2.EndpointURL + "/healthz")
+	if err != nil {
+		t.Fatalf("healthz GET failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK from /healthz, got %d", resp.StatusCode)
+	}
+}
+
 func TestPauseInterruptsInFlightCompleteRetryAttempt(t *testing.T) {
 	retryStarted := make(chan struct{}, 1)
 	var retryCanceled atomic.Bool

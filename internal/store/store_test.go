@@ -537,4 +537,81 @@ func TestJobsCleanupPendingLifecycleAndMigration(t *testing.T) {
 			t.Fatalf("expected job_int_mig backfilled on retry startup, got %+v", pending)
 		}
 	})
+
+	t.Run("repairs_already_interrupted_v099_migration", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "v099_partial.db")
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = rawDB.Exec(`CREATE TABLE jobs (
+			id TEXT PRIMARY KEY,
+			family TEXT NOT NULL,
+			adapter TEXT NOT NULL,
+			name TEXT NOT NULL,
+			status TEXT NOT NULL,
+			spec_json TEXT NOT NULL,
+			requirements_json TEXT NOT NULL,
+			retry_policy_json TEXT NOT NULL,
+			attempt_count INTEGER NOT NULL DEFAULT 0,
+			max_retries INTEGER NOT NULL DEFAULT 2,
+			active_lease_id INTEGER,
+			checkpoint_json TEXT,
+			output_manifest_json TEXT,
+			promoted_path TEXT,
+			cleanup_pending INTEGER NOT NULL DEFAULT 0,
+			error_message TEXT,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			completed_at TEXT
+		)`)
+		if err != nil {
+			rawDB.Close()
+			t.Fatal(err)
+		}
+		ts := fmtTime(time.Now().UTC())
+		if _, err := rawDB.Exec(`INSERT INTO jobs (
+			id, family, adapter, name, status, spec_json, requirements_json, retry_policy_json,
+			attempt_count, max_retries, promoted_path, cleanup_pending, created_at, updated_at, completed_at
+		) VALUES ('job_v099_stuck', 'ci_dev', 'ci_dev', 'old', 'completed', '{}', '{}', '{}', 1, 0, '/tmp/old', 0, ?, ?, ?)`,
+			ts, ts, ts); err != nil {
+			rawDB.Close()
+			t.Fatal(err)
+		}
+		rawDB.Close()
+
+		// First open sees cleanup_pending column present, but missing schema_migrations marker -> runs backfill once.
+		st, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("Open v0.9.9 partial db: %v", err)
+		}
+		pending, err := st.ListJobsPendingCleanup()
+		if err != nil {
+			st.Close()
+			t.Fatal(err)
+		}
+		if len(pending) != 1 || pending[0].ID != "job_v099_stuck" {
+			st.Close()
+			t.Fatalf("expected job_v099_stuck backfilled on repair, got %+v", pending)
+		}
+		if err := st.MarkJobCleanupDone("job_v099_stuck"); err != nil {
+			st.Close()
+			t.Fatal(err)
+		}
+		st.Close()
+
+		// Second open sees schema_migrations marker -> must NOT re-backfill.
+		st2, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("reopen repaired db: %v", err)
+		}
+		defer st2.Close()
+		pending2, err := st2.ListJobsPendingCleanup()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pending2) != 0 {
+			t.Fatalf("expected 0 pending jobs after reopen, got %+v", pending2)
+		}
+	})
 }

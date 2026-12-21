@@ -202,6 +202,7 @@ type Agent struct {
 	completeAttemptTimeout time.Duration
 	beforeCompleteHook     func()
 	beforeDrainHook        func()
+	beforeWatcherDrainHook func()
 }
 
 // SetCompleteRetryPolicy overrides the transient /complete retry backoff delays and overall
@@ -338,20 +339,39 @@ func (a *Agent) Run(ctx context.Context) error {
 	return nil
 }
 
+func (a *Agent) servicesEligible(ctx context.Context) bool {
+	a.cfgMu.RLock()
+	paused := a.cfg.Consent.Paused
+	a.cfgMu.RUnlock()
+	if paused {
+		return false
+	}
+	a.activeMu.Lock()
+	revoked := a.revoked
+	a.activeMu.Unlock()
+	if revoked {
+		return false
+	}
+	if a.detector != nil {
+		snap := a.detector.Snapshot(ctx)
+		if !snap.IsIdle || snap.UserActive || snap.InQuietHours {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *Agent) startEnabledServicesIfIdle(ctx context.Context) {
+	if len(a.svcHosts) == 0 {
+		return
+	}
 	epoch := a.svcEpoch.Add(1)
 	a.svcMu.Lock()
 	defer a.svcMu.Unlock()
 	if a.svcEpoch.Load() != epoch {
 		return
 	}
-	a.cfgMu.RLock()
-	paused := a.cfg.Consent.Paused
-	a.cfgMu.RUnlock()
-	a.activeMu.Lock()
-	revoked := a.revoked
-	a.activeMu.Unlock()
-	if paused || revoked {
+	if !a.servicesEligible(ctx) {
 		return
 	}
 	for _, h := range a.svcHosts {
@@ -359,7 +379,6 @@ func (a *Agent) startEnabledServicesIfIdle(ctx context.Context) {
 			log.Printf("failed to start opted-in service: %v", err)
 		}
 	}
-	_ = ctx
 }
 
 func (a *Agent) drainAllServicesForEpoch(epoch uint64) {
@@ -369,6 +388,10 @@ func (a *Agent) drainAllServicesForEpoch(epoch uint64) {
 	a.svcMu.Lock()
 	defer a.svcMu.Unlock()
 	if a.svcEpoch.Load() != epoch {
+		return
+	}
+	// Re-check live state under svcMu so a stale pre-resume observation never drains an eligible worker.
+	if a.servicesEligible(context.Background()) {
 		return
 	}
 	for _, h := range a.svcHosts {
@@ -628,25 +651,32 @@ func (a *Agent) idleWatcherLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			snap := a.detector.Snapshot(ctx)
-			a.cfgMu.RLock()
-			paused := a.cfg.Consent.Paused
-			a.cfgMu.RUnlock()
-			if paused || !snap.IsIdle || snap.UserActive || snap.InQuietHours {
-				reason := "owner_activity"
-				if paused {
-					reason = "owner_pause_now"
-				} else if snap.InQuietHours {
-					reason = "quiet_hours"
-				}
-				a.triggerPreemption(reason)
-				if paused || snap.UserActive {
-					drainEpoch := a.svcEpoch.Add(1)
-					a.drainAllServicesForEpoch(drainEpoch)
-				}
-			}
+			a.idleWatcherTick(ctx)
 		}
 	}
+}
+
+func (a *Agent) idleWatcherTick(ctx context.Context) {
+	snap := a.detector.Snapshot(ctx)
+	a.cfgMu.RLock()
+	paused := a.cfg.Consent.Paused
+	a.cfgMu.RUnlock()
+	if paused || !snap.IsIdle || snap.UserActive || snap.InQuietHours {
+		reason := "owner_activity"
+		if paused {
+			reason = "owner_pause_now"
+		} else if snap.InQuietHours {
+			reason = "quiet_hours"
+		}
+		a.triggerPreemption(reason)
+		if a.beforeWatcherDrainHook != nil {
+			a.beforeWatcherDrainHook()
+		}
+		drainEpoch := a.svcEpoch.Add(1)
+		a.drainAllServicesForEpoch(drainEpoch)
+		return
+	}
+	a.startEnabledServicesIfIdle(ctx)
 }
 
 func (a *Agent) heartbeatLoop(ctx context.Context) {

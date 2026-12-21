@@ -26,6 +26,8 @@ type WorkerServiceHost struct {
 	draining       atomic.Bool
 	inFlight       atomic.Int64
 	srv            *http.Server
+	ln             net.Listener
+	serveDone      chan struct{}
 	endpointURL    string
 	running        bool
 }
@@ -84,13 +86,18 @@ func (h *WorkerServiceHost) Start() error {
 	if err != nil {
 		return err
 	}
+	srv := &http.Server{Handler: mux}
+	serveDone := make(chan struct{})
 	h.endpointURL = "http://" + ln.Addr().String()
-	h.srv = &http.Server{Handler: mux}
+	h.srv = srv
+	h.ln = ln
+	h.serveDone = serveDone
 	h.running = true
 	h.draining.Store(false)
-	go func() {
-		_ = h.srv.Serve(ln)
-	}()
+	go func(s *http.Server, l net.Listener, done chan struct{}) {
+		defer close(done)
+		_ = s.Serve(l)
+	}(srv, ln, serveDone)
 	return nil
 }
 
@@ -106,7 +113,11 @@ func (h *WorkerServiceHost) BeginDrain() {
 	}
 	h.draining.Store(true)
 	srv := h.srv
+	ln := h.ln
+	done := h.serveDone
 	h.running = false
+	h.ln = nil
+	h.serveDone = nil
 	h.mu.Unlock()
 
 	deadline := time.Now().Add(h.drainWindow)
@@ -116,6 +127,13 @@ func (h *WorkerServiceHost) BeginDrain() {
 	ctx, cancel := context.WithTimeout(context.Background(), h.drainWindow)
 	defer cancel()
 	_ = srv.Shutdown(ctx)
+	// Ensure the listener is closed even if BeginDrain ran before Serve tracked it.
+	if ln != nil {
+		_ = ln.Close()
+	}
+	if done != nil {
+		<-done
+	}
 }
 
 // Registration returns the current heartbeat registration for this service.
