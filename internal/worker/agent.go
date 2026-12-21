@@ -188,6 +188,8 @@ type Agent struct {
 	procRunner  procgroup.Runner
 	ipcSrv      localipc.Server
 	svcMu                  sync.Mutex
+	svcWG                  sync.WaitGroup
+	shuttingDown           atomic.Bool
 	svcHosts               map[string]*services.WorkerServiceHost
 	activeMu               sync.Mutex
 	activeJobID            string
@@ -295,6 +297,7 @@ func (a *Agent) cancelAgent() {
 
 // Run starts local IPC, optional enabled services, idle watcher, heartbeat loop, and job poll loop.
 func (a *Agent) Run(ctx context.Context) error {
+	a.shuttingDown.Store(false)
 	ctx, cancel := context.WithCancel(ctx)
 	a.activeMu.Lock()
 	a.cancelFn = cancel
@@ -315,7 +318,10 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	// Start explicitly owner-enabled services (disabled by default!).
 	a.startEnabledServicesIfIdle(ctx)
-	defer a.drainAllServices()
+	defer func() {
+		a.drainAllServices()
+		a.svcWG.Wait()
+	}()
 
 	// Immediately send initial heartbeat so coordinator sees live capabilities right away.
 	if err := a.sendHeartbeat(ctx); errors.Is(err, ErrRevoked) {
@@ -332,13 +338,18 @@ func (a *Agent) Run(ctx context.Context) error {
 	go func() { defer wg.Done(); a.pollLoop(ctx) }()
 
 	<-ctx.Done()
+	a.shuttingDown.Store(true)
 	a.triggerPreemption("worker_shutdown")
 	a.drainAllServices()
 	wg.Wait()
+	a.svcWG.Wait()
 	return nil
 }
 
 func (a *Agent) servicesEligible(ctx context.Context) bool {
+	if a.shuttingDown.Load() || (ctx != nil && ctx.Err() != nil) {
+		return false
+	}
 	a.cfgMu.RLock()
 	paused := a.cfg.Consent.Paused
 	a.cfgMu.RUnlock()
@@ -400,12 +411,24 @@ func (a *Agent) drainAllServicesAsync() {
 }
 
 func (a *Agent) drainAllServices() {
+	a.shuttingDown.Store(true)
 	if len(a.svcHosts) == 0 {
 		return
 	}
 	a.svcMu.Lock()
 	defer a.svcMu.Unlock()
 	a.drainHostsLocked()
+}
+
+func (a *Agent) spawnAsyncServiceReconcile() {
+	if len(a.svcHosts) == 0 {
+		return
+	}
+	a.svcWG.Add(1)
+	go func() {
+		defer a.svcWG.Done()
+		a.drainAllServicesAsync()
+	}()
 }
 
 func (a *Agent) handleIPC(req types.LocalIPCRequest) types.LocalIPCResponse {
@@ -422,7 +445,7 @@ func (a *Agent) handleIPC(req types.LocalIPCRequest) types.LocalIPCResponse {
 			reason = "owner_pause_now"
 		}
 		_, finalizing := a.triggerPreemption(reason)
-		go a.drainAllServicesAsync()
+		a.spawnAsyncServiceReconcile()
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
@@ -468,7 +491,7 @@ func (a *Agent) handleIPC(req types.LocalIPCRequest) types.LocalIPCResponse {
 		a.detector.ReportIdle(req.IdleSeconds, req.UserActive, req.Source)
 		if req.UserActive {
 			a.triggerPreemption("owner_activity_detected")
-			go a.drainAllServicesAsync()
+			a.spawnAsyncServiceReconcile()
 		}
 		return a.buildIPCStatus("idle updated")
 	case "simulate_activity":
@@ -478,7 +501,7 @@ func (a *Agent) handleIPC(req types.LocalIPCRequest) types.LocalIPCResponse {
 		}
 		a.detector.ReportActivity(src)
 		a.triggerPreemption(src)
-		go a.drainAllServicesAsync()
+		a.spawnAsyncServiceReconcile()
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()

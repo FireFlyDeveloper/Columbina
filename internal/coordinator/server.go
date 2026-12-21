@@ -72,6 +72,8 @@ type Server struct {
 	bgCancel                 context.CancelFunc
 	bgDone                   chan struct{}
 	startupCleanupDone       chan struct{}
+	cleanupWake              chan struct{}
+	cleanupDone              chan struct{}
 	localMu                  sync.Mutex
 	localCancel              context.CancelFunc
 	localDone                chan struct{}
@@ -156,9 +158,10 @@ func New(cfg Config) (*Server, error) {
 		mapper:   storage.NewPathMapper(cfg.SharedMounts),
 		registry: adapters.NewDefaultRegistry(),
 		svcMgr:   services.NewManager(st),
-		stopCh:   make(chan struct{}),
-		bgCtx:    bgCtx,
-		bgCancel: bgCancel,
+		stopCh:      make(chan struct{}),
+		cleanupWake: make(chan struct{}, 1),
+		bgCtx:       bgCtx,
+		bgCancel:    bgCancel,
 	}
 	s.mtlsSrv = &http.Server{
 		Addr:      cfg.MTLSListen,
@@ -216,10 +219,15 @@ func (s *Server) Start() error {
 	}()
 
 	s.startupCleanupDone = make(chan struct{})
+	s.cleanupDone = make(chan struct{})
 	s.bgDone = make(chan struct{})
 	go func() {
 		defer close(s.bgDone)
 		s.backgroundLoops()
+	}()
+	go func() {
+		defer close(s.cleanupDone)
+		s.cleanupLoop()
 	}()
 	if err := s.startLocalWorker(); err != nil {
 		log.Printf("local fallback worker start failed: %v", err)
@@ -244,6 +252,12 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		case <-ctx.Done():
 		}
 	}
+	if s.cleanupDone != nil {
+		select {
+		case <-s.cleanupDone:
+		case <-ctx.Done():
+		}
+	}
 	err3 := s.store.Close()
 	if err1 != nil {
 		return err1
@@ -254,12 +268,32 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return err3
 }
 
-func (s *Server) backgroundLoops() {
+func (s *Server) triggerCompletedCleanup() {
+	if s.cleanupWake == nil {
+		return
+	}
+	select {
+	case s.cleanupWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Server) cleanupLoop() {
 	s.reconcileCompletedCleanup(s.bgCtx)
 	if s.startupCleanupDone != nil {
 		close(s.startupCleanupDone)
 	}
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case <-s.cleanupWake:
+			s.reconcileCompletedCleanup(s.bgCtx)
+		}
+	}
+}
 
+func (s *Server) backgroundLoops() {
 	sweepTicker := time.NewTicker(s.cfg.SweepInterval)
 	healthTicker := time.NewTicker(s.cfg.HealthCheckInterval)
 	pruneTicker := time.NewTicker(6 * time.Hour)
@@ -285,7 +319,8 @@ func (s *Server) backgroundLoops() {
 
 // SweepOnce reconciles pending promotions, expires stale leases, and cleans staging directories.
 func (s *Server) SweepOnce(now time.Time) int {
-	s.reconcilePendingPromotions()
+	s.reconcilePendingPromotionsOnly()
+	s.triggerCompletedCleanup()
 	staleStaging, count, err := s.store.ExpireStaleLeases(now)
 	if err != nil {
 		log.Printf("lease sweep error: %v", err)
@@ -782,17 +817,11 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 	lease, job, err := s.store.ValidateLeaseForCompletion(leaseID, worker.ID, time.Now().UTC())
 	if errors.Is(err, store.ErrAlreadyCompleted) {
 		promoted := ""
-		var jobID string
-		var manifest *types.OutputManifest
 		if job != nil {
-			jobID = job.ID
 			promoted = job.PromotedPath
-			manifest = job.OutputManifest
 		}
 		unlockPromote()
-		if jobID != "" {
-			_ = s.cleanupCompletedJobAndMark(jobID, leaseID, promoted, manifest)
-		}
+		s.triggerCompletedCleanup()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted_path": promoted})
 		return
 	}
@@ -877,7 +906,7 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 	if _, err := s.store.BeginPromotion(leaseID, worker.ID, manifest, destDir, req.Logs, time.Time{}); err != nil {
 		if errors.Is(err, store.ErrAlreadyCompleted) {
 			unlockPromote()
-			_ = s.cleanupCompletedJobAndMark(job.ID, leaseID, destDir, manifest)
+			s.triggerCompletedCleanup()
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted_path": destDir})
 			return
 		}
@@ -916,20 +945,11 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 		return
 	}
 	unlockPromote()
-	_ = s.cleanupCompletedJobAndMark(job.ID, lease.ID, destDir, manifest)
+	s.triggerCompletedCleanup()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted_path": destDir})
 }
 
-type finalizedCleanupItem struct {
-	jobID    string
-	leaseID  int64
-	destDir  string
-	manifest *types.OutputManifest
-}
-
 func (s *Server) reconcilePendingPromotionsOnly() {
-	var justFinalized []finalizedCleanupItem
-
 	s.promoteMu.Lock()
 	pending, err := s.store.ListPendingPromotions()
 	if err != nil {
@@ -937,6 +957,7 @@ func (s *Server) reconcilePendingPromotionsOnly() {
 		log.Printf("list pending promotions error: %v", err)
 		return
 	}
+	didFinalize := false
 	for _, p := range pending {
 		stagingLocal := storage.StagingDir(s.cfg.DataDir, p.JobID, p.LeaseID)
 		if p.Manifest != nil && p.Manifest.Kind == "shared_storage" && p.Manifest.StagingLogical != "" {
@@ -950,9 +971,7 @@ func (s *Server) reconcilePendingPromotionsOnly() {
 				log.Printf("recovery finalize promotion failed for job=%s lease=%d: %v", p.JobID, p.LeaseID, err)
 				continue
 			}
-			justFinalized = append(justFinalized, finalizedCleanupItem{
-				jobID: p.JobID, leaseID: p.LeaseID, destDir: p.PromotedPath, manifest: p.Manifest,
-			})
+			didFinalize = true
 			log.Printf("recovery finalized promoted job=%s lease=%d", p.JobID, p.LeaseID)
 			continue
 		}
@@ -963,9 +982,7 @@ func (s *Server) reconcilePendingPromotionsOnly() {
 					log.Printf("recovery finalize after promotion failed for job=%s lease=%d: %v", p.JobID, p.LeaseID, fErr)
 					continue
 				}
-				justFinalized = append(justFinalized, finalizedCleanupItem{
-					jobID: p.JobID, leaseID: p.LeaseID, destDir: p.PromotedPath, manifest: p.Manifest,
-				})
+				didFinalize = true
 				log.Printf("recovery promoted and finalized job=%s lease=%d", p.JobID, p.LeaseID)
 				continue
 			}
@@ -984,8 +1001,8 @@ func (s *Server) reconcilePendingPromotionsOnly() {
 	}
 	s.promoteMu.Unlock()
 
-	for _, item := range justFinalized {
-		_ = s.cleanupCompletedJobAndMark(item.jobID, item.leaseID, item.destDir, item.manifest)
+	if didFinalize {
+		s.triggerCompletedCleanup()
 	}
 }
 

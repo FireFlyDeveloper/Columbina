@@ -661,6 +661,78 @@ func TestIneligibleStartDoesNotCancelPendingDrain(t *testing.T) {
 	}
 }
 
+func TestDelayedAsyncReconcileDoesNotRestartServiceAfterShutdown(t *testing.T) {
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer coordSrv.Close()
+
+	host := services.NewWorkerServiceHost("wrk_sd_race", "echo", 0, 2*time.Second, true)
+	if err := host.Start(); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := host.Registration().EndpointURL
+
+	drainEntered := make(chan struct{}, 1)
+	releaseDrain := make(chan struct{})
+	var blockOnce sync.Once
+	cfg := DefaultConfig()
+	cfg.WorkerID = "wrk_sd_race"
+	cfg.CoordinatorURL = coordSrv.URL
+	ag := &Agent{
+		dataDir:  t.TempDir(),
+		cfg:      cfg,
+		client:   coordSrv.Client(),
+		detector: idle.NewDetector(idle.Options{ThresholdSec: 60, AssumeIdle: true}),
+		svcHosts: map[string]*services.WorkerServiceHost{"echo": host},
+		beforeDrainHook: func() {
+			blockOnce.Do(func() {
+				drainEntered <- struct{}{}
+				<-releaseDrain
+			})
+		},
+	}
+
+	if p := ag.handleIPC(types.LocalIPCRequest{Action: "pause", Reason: "sd_test"}); !p.OK || !p.Paused {
+		t.Fatalf("unexpected pause resp: %+v", p)
+	}
+	select {
+	case <-drainEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async reconcile to enter beforeDrainHook")
+	}
+
+	// Resume leaves the worker unpaused and idle/eligible before shutdown happens.
+	if r := ag.handleIPC(types.LocalIPCRequest{Action: "resume"}); !r.OK || r.Paused {
+		t.Fatalf("unexpected resume resp: %+v", r)
+	}
+
+	// Shutdown sets shuttingDown=true and drains all opted-in services.
+	ag.drainAllServices()
+
+	// Release the delayed async reconcile and wait for all tracked async service goroutines.
+	close(releaseDrain)
+	ag.svcWG.Wait()
+
+	if got := host.Registration().HealthStatus; got == "healthy" {
+		t.Fatalf("expected service to stay stopped after delayed reconcile post-shutdown, got %q", got)
+	}
+	if resp, err := http.Get(endpoint + "/healthz"); err == nil {
+		code := resp.StatusCode
+		resp.Body.Close()
+		if code == http.StatusOK {
+			t.Fatal("expected /healthz not to return 200 OK after shutdown")
+		}
+	}
+
+	// Direct start attempt after shutdown must also be rejected.
+	ag.startEnabledServicesIfIdle(context.Background())
+	if got := host.Registration().HealthStatus; got == "healthy" {
+		t.Fatalf("expected service to stay stopped on direct start post-shutdown, got %q", got)
+	}
+}
+
 func TestPauseInterruptsInFlightCompleteRetryAttempt(t *testing.T) {
 	retryStarted := make(chan struct{}, 1)
 	var retryCanceled atomic.Bool

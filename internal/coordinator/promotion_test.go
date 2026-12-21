@@ -107,6 +107,7 @@ func TestStartupRecoveryFinalizesPromotedAndPendingJobs(t *testing.T) {
 		defer cancel2()
 		_ = srv2.Shutdown(ctx2)
 	}()
+	waitForStartupCleanup(t, srv2)
 
 	j1, _ := srv2.Store().GetJob(job1.ID)
 	if j1.Status != types.JobCompleted {
@@ -610,6 +611,7 @@ func TestCompletePromotingRetryRejectsConflictingManifestAndCleansCheckpoints(t 
 	if j.Status != types.JobCompleted {
 		t.Fatalf("expected JobCompleted, got %s", j.Status)
 	}
+	waitForCleanupDone(t, srv)
 	if _, err := os.Stat(ckptDir); !os.IsNotExist(err) {
 		t.Fatalf("expected Coordinator to clean up checkpoints dir %s, err=%v", ckptDir, err)
 	}
@@ -894,6 +896,7 @@ func TestStartupRecoveryCleansPostCommitBackupsAndAbortedNewFiles(t *testing.T) 
 		defer cancel2()
 		_ = srv2.Shutdown(ctx2)
 	}()
+	waitForStartupCleanup(t, srv2)
 
 	// Verify Case A.
 	jA, _ := srv2.Store().GetJob(jobA.ID)
@@ -1423,6 +1426,7 @@ func TestStartupRecoveryHandlesLegacyV1JournalUpgrade(t *testing.T) {
 		defer cancel2()
 		_ = srv2.Shutdown(ctx2)
 	}()
+	waitForStartupCleanup(t, srv2)
 
 	j1, _ := srv2.Store().GetJob(job1.ID)
 	if j1.Status != types.JobCompleted {
@@ -2144,5 +2148,296 @@ func TestStartupBindsListenersBeforeSlowCompletedCleanup(t *testing.T) {
 	}
 	if len(pending) != 0 {
 		t.Fatalf("expected 0 jobs pending cleanup, got %d", len(pending))
+	}
+}
+
+func waitForStartupCleanup(t *testing.T, srv *Server) {
+	t.Helper()
+	select {
+	case <-srv.startupCleanupDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for startupCleanupDone")
+	}
+}
+
+func waitForCleanupDone(t *testing.T, srv *Server) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		pending, err := srv.Store().ListJobsPendingCleanup()
+		if err != nil {
+			t.Fatalf("ListJobsPendingCleanup: %v", err)
+		}
+		if len(pending) == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	pending, _ := srv.Store().ListJobsPendingCleanup()
+	t.Fatalf("timed out waiting for cleanup_pending to drain, remaining=%d", len(pending))
+}
+
+func TestSlowCleanupDoesNotBlockHealthChecksOrLeaseComplete(t *testing.T) {
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "coord")
+	cfg := Config{
+		DataDir:             dataDir,
+		MTLSListen:          "127.0.0.1:0",
+		AdminListen:         "127.0.0.1:0",
+		RetentionDays:       14,
+		SweepInterval:       50 * time.Millisecond,
+		HealthCheckInterval: 50 * time.Millisecond,
+	}
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	tok, _ := srv.Store().CreatePairingToken("slow-hist", 5*time.Minute, now)
+	_ = srv.Store().ConsumePairingTokenAndCreateWorker(tok.Token, &types.Worker{ID: "wrk_sh", Name: "sh", OS: "linux", Arch: "amd64", CertSerial: "sh1", CertPEM: "pem"}, now)
+	histJob := &types.Job{ID: "job_slow_hist", Family: types.FamilyCIDev, Name: "hist", Spec: json.RawMessage(`{"command":["echo","ok"]}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 1, LeaseDurationSec: 30}}
+	_ = srv.Store().CreateJob(histJob, now)
+	hl, _, _ := srv.Store().ClaimNextLease("wrk_sh", func(j *types.Job) bool { return j.ID == histJob.ID }, now)
+
+	histDest := filepath.Join(dataDir, "artifacts", histJob.ID)
+	_ = os.MkdirAll(histDest, 0o755)
+	_ = os.WriteFile(filepath.Join(histDest, "a.txt"), []byte("hist-ok"), 0o644)
+	_ = os.WriteFile(filepath.Join(histDest, storage.PromotedMarker), []byte(fmt.Sprintf("job_id=%s\nlease_id=%d\n", histJob.ID, hl.ID)), 0o644)
+	histJournal := storage.PromotionJournalPath(histDest, hl.ID)
+	_ = os.WriteFile(histJournal, []byte(fmt.Sprintf(`{"job_id":"%s","lease_id":%d,"run_token":"tokSH","entries":[]}`, histJob.ID, hl.ID)), 0o644)
+	hm := &types.OutputManifest{JobID: histJob.ID, LeaseID: hl.ID, Kind: "small_http", Entries: []types.ArtifactEntry{{Name: "a.txt", Kind: "small_http", RelPath: "a.txt", SizeBytes: 7, SHA256: "abc"}}}
+	if _, err := srv.Store().BeginPromotion(hl.ID, "wrk_sh", hm, histDest, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Store().FinalizePromotion(hl.ID, "wrk_sh", hm, histDest, now); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = srv.Shutdown(ctx)
+	cancel()
+
+	srv2, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	histStarted := make(chan struct{}, 1)
+	releaseHist := make(chan struct{})
+	var closeOnce sync.Once
+	unlockHist := func() { closeOnce.Do(func() { close(releaseHist) }) }
+	defer unlockHist()
+
+	srv2.cleanupSweepHook = func(jobID string) {
+		if jobID == histJob.ID {
+			select {
+			case histStarted <- struct{}{}:
+			default:
+			}
+			<-releaseHist
+		}
+	}
+
+	if err := srv2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		unlockHist()
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel2()
+		_ = srv2.Shutdown(ctx2)
+	}()
+
+	select {
+	case <-histStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cleanupLoop to enter slow historical job")
+	}
+
+	// 1. Background sweepTicker must still expire stale leases while historical cleanup is blocked.
+	expJob := &types.Job{ID: "job_exp_check", Family: types.FamilyCIDev, Name: "exp", Spec: json.RawMessage(`{"command":["echo","ok"]}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 2, LeaseDurationSec: 1}}
+	_ = srv2.Store().CreateJob(expJob, time.Now().UTC().Add(-10*time.Second))
+	if _, _, err := srv2.Store().ClaimNextLease("wrk_sh", func(j *types.Job) bool { return j.ID == expJob.ID }, time.Now().UTC().Add(-10*time.Second)); err != nil {
+		t.Fatalf("ClaimNextLease expired: %v", err)
+	}
+	expDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(expDeadline) {
+		j, _ := srv2.Store().GetJob(expJob.ID)
+		if j != nil && j.Status == types.JobQueued {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if j, _ := srv2.Store().GetJob(expJob.ID); j == nil || j.Status != types.JobQueued {
+		t.Fatalf("expected sweepTicker to expire stale lease while cleanup blocked, got %+v", j)
+	}
+
+	// 2. /complete for a new job must return 200 OK promptly without blocking on cleanupMu.
+	tokResp, err := http.Post("http://"+srv2.AdminAddr()+"/api/v1/pairing/tokens", "application/json", strings.NewReader(`{"label":"fast-w","ttl_minutes":5}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info types.PairingTokenInfo
+	_ = json.NewDecoder(tokResp.Body).Decode(&info)
+	tokResp.Body.Close()
+
+	wDir := filepath.Join(t.TempDir(), "w")
+	paired, err := worker.Pair(context.Background(), "https://"+srv2.MTLSAddr(), info.Token, srv2.CAFingerprint(), wDir, worker.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM, _ := os.ReadFile(paired.CACertPath)
+	certPEM, _ := os.ReadFile(paired.ClientCertPath)
+	keyPEM, _ := os.ReadFile(paired.ClientKeyPath)
+	tlsCfg, err := pki.WorkerMTLSConfig(caPEM, certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{TLSClientConfig: tlsCfg}}
+
+	fastJob := &types.Job{ID: "job_fast_comp", Family: types.FamilyCIDev, Name: "fast", Spec: json.RawMessage(`{"command":["echo","ok"]}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 1, LeaseDurationSec: 30}}
+	_ = srv2.Store().CreateJob(fastJob, time.Now().UTC())
+	fl, _, err := srv2.Store().ClaimNextLease(paired.WorkerID, func(j *types.Job) bool { return j.ID == fastJob.ID }, time.Now().UTC())
+	if err != nil || fl == nil {
+		t.Fatalf("ClaimNextLease fast: %v", err)
+	}
+	upURL := fmt.Sprintf("https://%s/api/v1/worker/leases/%d/artifacts?name=out.txt", srv2.MTLSAddr(), fl.ID)
+	upResp, err := cli.Post(upURL, "application/octet-stream", strings.NewReader("fast-result"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	upResp.Body.Close()
+	if upResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 Created uploading artifact, got %d", upResp.StatusCode)
+	}
+	fastStaging := storage.StagingDir(dataDir, fastJob.ID, fl.ID)
+	fastManifest, err := storage.BuildManifest(fastJob.ID, fl.ID, fastStaging, "small_http", "", filepath.Join(dataDir, "artifacts", fastJob.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	compBody, _ := json.Marshal(types.CompleteRequest{Manifest: fastManifest})
+	compURL := fmt.Sprintf("https://%s/api/v1/worker/leases/%d/complete", srv2.MTLSAddr(), fl.ID)
+	compResp, err := cli.Post(compURL, "application/json", bytes.NewReader(compBody))
+	if err != nil {
+		t.Fatalf("expected /complete to return promptly while historical cleanup blocked: %v", err)
+	}
+	compResp.Body.Close()
+	if compResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK from /complete, got %d", compResp.StatusCode)
+	}
+	if fj, _ := srv2.Store().GetJob(fastJob.ID); fj == nil || fj.Status != types.JobCompleted {
+		t.Fatalf("expected fastJob completed, got %+v", fj)
+	}
+
+	// Unblock historical cleanup; both jobs' leftovers must then be reclaimed.
+	unlockHist()
+	waitForStartupCleanup(t, srv2)
+	waitForCleanupDone(t, srv2)
+	if _, err := os.Stat(histJournal); !os.IsNotExist(err) {
+		t.Fatalf("expected histJournal cleaned after unblock, err=%v", err)
+	}
+	if _, err := os.Stat(fastStaging); !os.IsNotExist(err) {
+		t.Fatalf("expected fastStaging cleaned after unblock, err=%v", err)
+	}
+}
+
+func TestStartupRecoveryOfPromotingJobDoesNotBlockListenersOnCleanup(t *testing.T) {
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "coord")
+	cfg := Config{
+		DataDir:             dataDir,
+		MTLSListen:          "127.0.0.1:0",
+		AdminListen:         "127.0.0.1:0",
+		RetentionDays:       14,
+		SweepInterval:       time.Hour,
+		HealthCheckInterval: time.Hour,
+	}
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	tok, _ := srv.Store().CreatePairingToken("rec-nonblock", 5*time.Minute, now)
+	_ = srv.Store().ConsumePairingTokenAndCreateWorker(tok.Token, &types.Worker{ID: "wrk_rn", Name: "rn", OS: "linux", Arch: "amd64", CertSerial: "rn1", CertPEM: "pem"}, now)
+	job := &types.Job{ID: "job_rn_prom", Family: types.FamilyCIDev, Name: "rn", Spec: json.RawMessage(`{"command":["echo","ok"]}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 1, LeaseDurationSec: 30}}
+	_ = srv.Store().CreateJob(job, now)
+	l, _, _ := srv.Store().ClaimNextLease("wrk_rn", func(j *types.Job) bool { return j.ID == job.ID }, now)
+
+	dest := filepath.Join(dataDir, "artifacts", job.ID)
+	_ = os.MkdirAll(dest, 0o755)
+	_ = os.WriteFile(filepath.Join(dest, "a.txt"), []byte("final-ok"), 0o644)
+	_ = os.WriteFile(filepath.Join(dest, storage.PromotedMarker), []byte(fmt.Sprintf("job_id=%s\nlease_id=%d\n", job.ID, l.ID)), 0o644)
+	jPath := storage.PromotionJournalPath(dest, l.ID)
+	_ = os.WriteFile(jPath, []byte(fmt.Sprintf(`{"job_id":"%s","lease_id":%d,"run_token":"tokRN","entries":[]}`, job.ID, l.ID)), 0o644)
+
+	m := &types.OutputManifest{JobID: job.ID, LeaseID: l.ID, Kind: "small_http", Entries: []types.ArtifactEntry{{Name: "a.txt", Kind: "small_http", RelPath: "a.txt", SizeBytes: 8, SHA256: "abc"}}}
+	if _, err := srv.Store().BeginPromotion(l.ID, "wrk_rn", m, dest, nil, now); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = srv.Shutdown(ctx)
+	cancel()
+
+	srv2, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanupStarted := make(chan struct{}, 1)
+	releaseCleanup := make(chan struct{})
+	var closeOnce sync.Once
+	unlockCleanup := func() { closeOnce.Do(func() { close(releaseCleanup) }) }
+	defer unlockCleanup()
+
+	srv2.cleanupSweepHook = func(jobID string) {
+		if jobID == job.ID {
+			select {
+			case cleanupStarted <- struct{}{}:
+			default:
+			}
+			<-releaseCleanup
+		}
+	}
+
+	if err := srv2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		unlockCleanup()
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel2()
+		_ = srv2.Shutdown(ctx2)
+	}()
+
+	select {
+	case <-cleanupStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cleanupLoop to start recovery job cleanup")
+	}
+
+	if j, _ := srv2.Store().GetJob(job.ID); j == nil || j.Status != types.JobCompleted {
+		t.Fatalf("expected recovery job finalized to JobCompleted before cleanup finished, got %+v", j)
+	}
+	resp, err := http.Get("http://" + srv2.AdminAddr() + "/api/v1/status")
+	if err != nil {
+		t.Fatalf("expected /api/v1/status reachable while recovery cleanup blocked: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK from /api/v1/status, got %d", resp.StatusCode)
+	}
+
+	unlockCleanup()
+	waitForStartupCleanup(t, srv2)
+	waitForCleanupDone(t, srv2)
+	if _, err := os.Stat(jPath); !os.IsNotExist(err) {
+		t.Fatalf("expected journal deleted after recovery cleanup unblocked, err=%v", err)
 	}
 }
