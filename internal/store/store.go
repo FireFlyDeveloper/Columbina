@@ -40,8 +40,9 @@ type PendingPromotion struct {
 
 // Store wraps a strictly local SQLite database for durable Columbina coordinator state.
 type Store struct {
-	db     *sql.DB
-	dbPath string
+	db                                 *sql.DB
+	dbPath                             string
+	beforeCleanupMigrationBackfillHook func() error
 }
 
 // Open opens or initializes the local SQLite database with WAL, foreign keys, and FULL synchronous durability.
@@ -214,24 +215,41 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 	if _, err := s.db.Exec(schema); err != nil {
 		return err
 	}
-	hasCleanupCol, err := s.tableHasColumn("jobs", "cleanup_pending")
+	return s.migrateCleanupPending()
+}
+
+func (s *Store) migrateCleanupPending() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	hasCleanupCol, err := tableHasColumnTx(tx, "jobs", "cleanup_pending")
 	if err != nil {
 		return err
 	}
 	if !hasCleanupCol {
-		if _, err := s.db.Exec(`ALTER TABLE jobs ADD COLUMN cleanup_pending INTEGER NOT NULL DEFAULT 0`); err != nil {
+		if _, err := tx.Exec(`ALTER TABLE jobs ADD COLUMN cleanup_pending INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return err
 		}
-		if _, err := s.db.Exec(`UPDATE jobs SET cleanup_pending = 1 WHERE status = ? AND promoted_path != ''`, string(types.JobCompleted)); err != nil {
+		if s.beforeCleanupMigrationBackfillHook != nil {
+			if err := s.beforeCleanupMigrationBackfillHook(); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(`UPDATE jobs SET cleanup_pending = 1 WHERE status = ? AND promoted_path != ''`, string(types.JobCompleted)); err != nil {
 			return err
 		}
 	}
-	_, err = s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_jobs_cleanup_pending ON jobs(status, cleanup_pending)`)
-	return err
+	if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_jobs_cleanup_pending ON jobs(status, cleanup_pending)`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
-func (s *Store) tableHasColumn(table, column string) (bool, error) {
-	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+func tableHasColumnTx(tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.Query(`PRAGMA table_info(` + table + `)`)
 	if err != nil {
 		return false, err
 	}

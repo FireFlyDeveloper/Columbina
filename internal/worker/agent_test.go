@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"columbina/internal/adapters"
 	"columbina/internal/idle"
 	"columbina/internal/procgroup"
+	"columbina/internal/services"
 	"columbina/internal/storage"
 	"columbina/internal/types"
 )
@@ -341,6 +343,129 @@ func TestFailedResumeOnActiveWorkerPreservesUnpausedState(t *testing.T) {
 		t.Fatal("expected running job not to be preempted on failed redundant resume")
 	default:
 	}
+}
+
+func TestRapidPauseResumeKeepsOptedInServiceRunning(t *testing.T) {
+	t.Run("delayed_drain_superseded_by_resume", func(t *testing.T) {
+		coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer coordSrv.Close()
+
+		host := services.NewWorkerServiceHost("wrk_rpr", "echo", 0, 2*time.Second, true)
+		if err := host.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer host.BeginDrain()
+
+		drainEntered := make(chan struct{}, 1)
+		releaseDrain := make(chan struct{})
+		cfg := DefaultConfig()
+		cfg.WorkerID = "wrk_rpr"
+		cfg.CoordinatorURL = coordSrv.URL
+		ag := &Agent{
+			dataDir:  t.TempDir(),
+			cfg:      cfg,
+			client:   coordSrv.Client(),
+			detector: idle.NewDetector(idle.Options{AssumeIdle: true}),
+			svcHosts: map[string]*services.WorkerServiceHost{"echo": host},
+			beforeDrainHook: func() {
+				select {
+				case drainEntered <- struct{}{}:
+				default:
+				}
+				<-releaseDrain
+			},
+		}
+
+		pauseResp := ag.handleIPC(types.LocalIPCRequest{Action: "pause", Reason: "rapid_test"})
+		if !pauseResp.OK || !pauseResp.Paused {
+			t.Fatalf("unexpected pause resp: %+v", pauseResp)
+		}
+		select {
+		case <-drainEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for async drain goroutine to enter beforeDrainHook")
+		}
+
+		resumeResp := ag.handleIPC(types.LocalIPCRequest{Action: "resume"})
+		if !resumeResp.OK || resumeResp.Paused {
+			t.Fatalf("unexpected resume resp: %+v", resumeResp)
+		}
+
+		// Release the delayed drain; it must see the superseded epoch and leave the service healthy.
+		close(releaseDrain)
+		time.Sleep(100 * time.Millisecond)
+
+		reg := host.Registration()
+		if reg.HealthStatus != "healthy" || reg.EndpointURL == "" {
+			t.Fatalf("expected service to remain healthy after superseded drain, got %+v", reg)
+		}
+		resp, err := http.Get(reg.EndpointURL + "/healthz")
+		if err != nil {
+			t.Fatalf("healthz GET failed: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 OK from /healthz, got %d", resp.StatusCode)
+		}
+	})
+
+	t.Run("fixed_port_pause_resume_restarts_cleanly", func(t *testing.T) {
+		coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer coordSrv.Close()
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+
+		host := services.NewWorkerServiceHost("wrk_rpr_port", "echo", port, 2*time.Second, true)
+		if err := host.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer host.BeginDrain()
+
+		cfg := DefaultConfig()
+		cfg.WorkerID = "wrk_rpr_port"
+		cfg.CoordinatorURL = coordSrv.URL
+		ag := &Agent{
+			dataDir:  t.TempDir(),
+			cfg:      cfg,
+			client:   coordSrv.Client(),
+			detector: idle.NewDetector(idle.Options{AssumeIdle: true}),
+			svcHosts: map[string]*services.WorkerServiceHost{"echo": host},
+		}
+
+		for i := 0; i < 5; i++ {
+			if p := ag.handleIPC(types.LocalIPCRequest{Action: "pause", Reason: "rapid"}); !p.OK || !p.Paused {
+				t.Fatalf("iter %d pause failed: %+v", i, p)
+			}
+			if r := ag.handleIPC(types.LocalIPCRequest{Action: "resume"}); !r.OK || r.Paused {
+				t.Fatalf("iter %d resume failed: %+v", i, r)
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+
+		reg := host.Registration()
+		if reg.HealthStatus != "healthy" || reg.EndpointURL == "" {
+			t.Fatalf("expected service healthy after rapid pause/resume cycles, got %+v", reg)
+		}
+		resp, err := http.Get(reg.EndpointURL + "/healthz")
+		if err != nil {
+			t.Fatalf("healthz GET failed: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 OK from /healthz, got %d", resp.StatusCode)
+		}
+	})
 }
 
 func TestPauseInterruptsInFlightCompleteRetryAttempt(t *testing.T) {

@@ -1938,3 +1938,89 @@ func TestReconcileCompletedCleanupReleasesPromoteMuAndClearsPendingFlag(t *testi
 		t.Fatalf("expected 0 jobs pending cleanup after sweep, got %d", len(pending))
 	}
 }
+
+func TestReconcileRetainsCleanupPendingWhenMarkerMissingOrCorrupt(t *testing.T) {
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "coord")
+	cfg := Config{
+		DataDir:             dataDir,
+		MTLSListen:          "127.0.0.1:0",
+		AdminListen:         "127.0.0.1:0",
+		RetentionDays:       14,
+		SweepInterval:       time.Hour,
+		HealthCheckInterval: time.Hour,
+	}
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	now := time.Now().UTC()
+	tok, _ := srv.Store().CreatePairingToken("bad-marker", 5*time.Minute, now)
+	_ = srv.Store().ConsumePairingTokenAndCreateWorker(tok.Token, &types.Worker{ID: "wrk_bm", Name: "bm", OS: "linux", Arch: "amd64", CertSerial: "bm1", CertPEM: "pem"}, now)
+	job := &types.Job{ID: "job_bm_done", Family: types.FamilyCIDev, Name: "bm", Spec: json.RawMessage(`{"command":["echo","ok"]}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 1, LeaseDurationSec: 30}}
+	_ = srv.Store().CreateJob(job, now)
+	l, _, _ := srv.Store().ClaimNextLease("wrk_bm", func(j *types.Job) bool { return j.ID == job.ID }, now)
+
+	dest := filepath.Join(dataDir, "artifacts", job.ID)
+	_ = os.MkdirAll(dest, 0o755)
+	_ = os.WriteFile(filepath.Join(dest, "a.txt"), []byte("final-ok"), 0o644)
+	markerPath := filepath.Join(dest, storage.PromotedMarker)
+	_ = os.WriteFile(markerPath, []byte("corrupt-marker"), 0o644)
+	jPath := storage.PromotionJournalPath(dest, l.ID)
+	_ = os.WriteFile(jPath, []byte(fmt.Sprintf(`{"job_id":"%s","lease_id":%d,"run_token":"tokBM","entries":[]}`, job.ID, l.ID)), 0o644)
+
+	m := &types.OutputManifest{JobID: job.ID, LeaseID: l.ID, Kind: "small_http", Entries: []types.ArtifactEntry{{Name: "a.txt", Kind: "small_http", RelPath: "a.txt", SizeBytes: 8, SHA256: "abc"}}}
+	if _, err := srv.Store().BeginPromotion(l.ID, "wrk_bm", m, dest, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Store().FinalizePromotion(l.ID, "wrk_bm", m, dest, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt marker must fail cleanup and retain cleanup_pending=1 + journal.
+	srv.reconcilePendingPromotions()
+	pending, err := srv.Store().ListJobsPendingCleanup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].ID != job.ID {
+		t.Fatalf("expected %s to stay cleanup_pending on corrupt marker, got %+v", job.ID, pending)
+	}
+	if _, err := os.Stat(jPath); err != nil {
+		t.Fatalf("expected journal retained on corrupt marker, err=%v", err)
+	}
+
+	// Missing marker with journal still present must also retain cleanup_pending=1.
+	_ = os.Remove(markerPath)
+	srv.reconcilePendingPromotions()
+	pending, err = srv.Store().ListJobsPendingCleanup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0].ID != job.ID {
+		t.Fatalf("expected %s to stay cleanup_pending when marker missing with journal, got %+v", job.ID, pending)
+	}
+
+	// Once marker is restored, retry cleans the journal and clears cleanup_pending.
+	_ = os.WriteFile(markerPath, []byte(fmt.Sprintf("job_id=%s\nlease_id=%d\n", job.ID, l.ID)), 0o644)
+	srv.reconcilePendingPromotions()
+	if _, err := os.Stat(jPath); !os.IsNotExist(err) {
+		t.Fatalf("expected journal deleted after marker restored, err=%v", err)
+	}
+	pending, err = srv.Store().ListJobsPendingCleanup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 0 {
+		t.Fatalf("expected 0 pending cleanup after retry, got %d", len(pending))
+	}
+}

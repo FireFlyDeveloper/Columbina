@@ -187,7 +187,9 @@ type Agent struct {
 	registry    *adapters.Registry
 	procRunner  procgroup.Runner
 	ipcSrv      localipc.Server
-	svcHosts    map[string]*services.WorkerServiceHost
+	svcMu                  sync.Mutex
+	svcEpoch               atomic.Uint64
+	svcHosts               map[string]*services.WorkerServiceHost
 	activeMu               sync.Mutex
 	activeJobID            string
 	activeYield            chan struct{}
@@ -199,6 +201,7 @@ type Agent struct {
 	completeRetryTimeout   time.Duration
 	completeAttemptTimeout time.Duration
 	beforeCompleteHook     func()
+	beforeDrainHook        func()
 }
 
 // SetCompleteRetryPolicy overrides the transient /complete retry backoff delays and overall
@@ -336,10 +339,19 @@ func (a *Agent) Run(ctx context.Context) error {
 }
 
 func (a *Agent) startEnabledServicesIfIdle(ctx context.Context) {
+	epoch := a.svcEpoch.Add(1)
+	a.svcMu.Lock()
+	defer a.svcMu.Unlock()
+	if a.svcEpoch.Load() != epoch {
+		return
+	}
 	a.cfgMu.RLock()
 	paused := a.cfg.Consent.Paused
 	a.cfgMu.RUnlock()
-	if paused {
+	a.activeMu.Lock()
+	revoked := a.revoked
+	a.activeMu.Unlock()
+	if paused || revoked {
 		return
 	}
 	for _, h := range a.svcHosts {
@@ -350,7 +362,24 @@ func (a *Agent) startEnabledServicesIfIdle(ctx context.Context) {
 	_ = ctx
 }
 
+func (a *Agent) drainAllServicesForEpoch(epoch uint64) {
+	if a.beforeDrainHook != nil {
+		a.beforeDrainHook()
+	}
+	a.svcMu.Lock()
+	defer a.svcMu.Unlock()
+	if a.svcEpoch.Load() != epoch {
+		return
+	}
+	for _, h := range a.svcHosts {
+		h.BeginDrain()
+	}
+}
+
 func (a *Agent) drainAllServices() {
+	a.svcEpoch.Add(1)
+	a.svcMu.Lock()
+	defer a.svcMu.Unlock()
 	for _, h := range a.svcHosts {
 		h.BeginDrain()
 	}
@@ -370,7 +399,8 @@ func (a *Agent) handleIPC(req types.LocalIPCRequest) types.LocalIPCResponse {
 			reason = "owner_pause_now"
 		}
 		_, finalizing := a.triggerPreemption(reason)
-		go a.drainAllServices()
+		drainEpoch := a.svcEpoch.Add(1)
+		go a.drainAllServicesForEpoch(drainEpoch)
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
@@ -416,7 +446,8 @@ func (a *Agent) handleIPC(req types.LocalIPCRequest) types.LocalIPCResponse {
 		a.detector.ReportIdle(req.IdleSeconds, req.UserActive, req.Source)
 		if req.UserActive {
 			a.triggerPreemption("owner_activity_detected")
-			go a.drainAllServices()
+			drainEpoch := a.svcEpoch.Add(1)
+			go a.drainAllServicesForEpoch(drainEpoch)
 		}
 		return a.buildIPCStatus("idle updated")
 	case "simulate_activity":
@@ -426,7 +457,8 @@ func (a *Agent) handleIPC(req types.LocalIPCRequest) types.LocalIPCResponse {
 		}
 		a.detector.ReportActivity(src)
 		a.triggerPreemption(src)
-		go a.drainAllServices()
+		drainEpoch := a.svcEpoch.Add(1)
+		go a.drainAllServicesForEpoch(drainEpoch)
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
@@ -609,7 +641,8 @@ func (a *Agent) idleWatcherLoop(ctx context.Context) {
 				}
 				a.triggerPreemption(reason)
 				if paused || snap.UserActive {
-					a.drainAllServices()
+					drainEpoch := a.svcEpoch.Add(1)
+					a.drainAllServicesForEpoch(drainEpoch)
 				}
 			}
 		}

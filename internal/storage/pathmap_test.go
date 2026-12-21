@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"columbina/internal/types"
@@ -1173,6 +1174,193 @@ func TestCleanupCommittedPromotionRetainsJournalWhenJournalTmpFailsAndCleansStan
 		}
 		if _, err := os.Stat(jTmp); !os.IsNotExist(err) {
 			t.Fatalf("expected standalone journalTmp removed, err=%v", err)
+		}
+	})
+}
+
+func TestCleanupCommittedPromotionMarkerErrorsRetainRetryState(t *testing.T) {
+	t.Run("transient_read_error_retains_journal_then_retries", func(t *testing.T) {
+		base := t.TempDir()
+		dest := filepath.Join(base, "dest_merr")
+		_ = os.MkdirAll(dest, 0o755)
+		_ = os.WriteFile(filepath.Join(dest, "a.txt"), []byte("final-a"), 0o644)
+		markerPath := filepath.Join(dest, PromotedMarker)
+		_ = os.WriteFile(markerPath, []byte("job_id=job_merr\nlease_id=91\n"), 0o644)
+		jPath := PromotionJournalPath(dest, 91)
+		_ = os.WriteFile(jPath, []byte(`{"job_id":"job_merr","lease_id":91,"run_token":"tok91","entries":[]}`), 0o644)
+
+		origRead := markerReadHook
+		defer func() { markerReadHook = origRead }()
+		markerReadHook = func(path string) ([]byte, error) {
+			if path == markerPath {
+				return nil, errors.New("injected marker EIO")
+			}
+			return os.ReadFile(path)
+		}
+
+		m := &types.OutputManifest{JobID: "job_merr", LeaseID: 91, Kind: "small_http"}
+		if err := CleanupCommittedPromotion(dest, 91, m); err == nil {
+			t.Fatal("expected error on transient marker read failure")
+		}
+		if _, err := os.Stat(jPath); err != nil {
+			t.Fatalf("expected journal retained on marker read error, err=%v", err)
+		}
+
+		markerReadHook = nil
+		if err := CleanupCommittedPromotion(dest, 91, m); err != nil {
+			t.Fatalf("expected retry after marker readable to succeed, got %v", err)
+		}
+		if _, err := os.Stat(jPath); !os.IsNotExist(err) {
+			t.Fatalf("expected journal removed after retry, err=%v", err)
+		}
+	})
+
+	t.Run("corrupt_marker_returns_error", func(t *testing.T) {
+		base := t.TempDir()
+		dest := filepath.Join(base, "dest_mcorrupt")
+		_ = os.MkdirAll(dest, 0o755)
+		_ = os.WriteFile(filepath.Join(dest, PromotedMarker), []byte("garbage"), 0o644)
+		jPath := PromotionJournalPath(dest, 92)
+		_ = os.WriteFile(jPath, []byte(`{"job_id":"job_mc","lease_id":92,"run_token":"tok92","entries":[]}`), 0o644)
+
+		if err := CleanupCommittedPromotion(dest, 92, nil); err == nil {
+			t.Fatal("expected error on corrupt marker")
+		}
+		if _, err := os.Stat(jPath); err != nil {
+			t.Fatalf("expected journal retained on corrupt marker, err=%v", err)
+		}
+	})
+
+	t.Run("missing_marker_with_leftover_artifacts_returns_error", func(t *testing.T) {
+		base := t.TempDir()
+		dest := filepath.Join(base, "dest_mmiss")
+		_ = os.MkdirAll(dest, 0o755)
+		promTmp := PromotingTempDir(dest, 93)
+		_ = os.MkdirAll(promTmp, 0o755)
+		if err := CleanupCommittedPromotion(dest, 93, nil); err == nil {
+			t.Fatal("expected error when marker missing while PromotingTempDir remains")
+		}
+
+		_ = os.RemoveAll(promTmp)
+		jPath := PromotionJournalPath(dest, 93)
+		_ = os.WriteFile(jPath, []byte(`{"job_id":"job_mm","lease_id":93,"run_token":"tok93","entries":[]}`), 0o644)
+		if err := CleanupCommittedPromotion(dest, 93, nil); err == nil {
+			t.Fatal("expected error when marker missing while journal remains")
+		}
+	})
+
+	t.Run("missing_dest_without_artifacts_returns_nil", func(t *testing.T) {
+		dest := filepath.Join(t.TempDir(), "does-not-exist")
+		if err := CleanupCommittedPromotion(dest, 94, nil); err != nil {
+			t.Fatalf("expected nil for absent dest with no artifacts, got %v", err)
+		}
+	})
+
+	t.Run("different_lease_marker_leaves_dest_untouched", func(t *testing.T) {
+		base := t.TempDir()
+		dest := filepath.Join(base, "dest_other")
+		_ = os.MkdirAll(dest, 0o755)
+		_ = os.WriteFile(filepath.Join(dest, PromotedMarker), []byte("job_id=job_other\nlease_id=999\n"), 0o644)
+		jPath := PromotionJournalPath(dest, 95)
+		_ = os.WriteFile(jPath, []byte(`{"job_id":"job_other","lease_id":95,"run_token":"tok95","entries":[]}`), 0o644)
+
+		if err := CleanupCommittedPromotion(dest, 95, nil); err != nil {
+			t.Fatalf("expected nil when marker validly belongs to another lease, got %v", err)
+		}
+		if _, err := os.Stat(jPath); err != nil {
+			t.Fatalf("expected files left untouched when marker belongs to another lease, err=%v", err)
+		}
+	})
+}
+
+func TestSafeRemoveAllWithinRootNestedSymlinksAndConcurrentSwap(t *testing.T) {
+	t.Run("nested_symlink_unlinked_without_touching_target", func(t *testing.T) {
+		base := t.TempDir()
+		root := filepath.Join(base, "root")
+		outside := filepath.Join(base, "outside")
+		if err := os.MkdirAll(filepath.Join(root, "target", "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(outside, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		precious := filepath.Join(outside, "precious.txt")
+		if err := os.WriteFile(precious, []byte("precious"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "target", "sub", "data.txt"), []byte("tmp"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(precious, filepath.Join(root, "target", "evil_link")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		if err := os.Symlink(outside, filepath.Join(root, "target", "sub", "dir_link")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+
+		if err := SafeRemoveAllWithinRoot(root, "target"); err != nil {
+			t.Fatalf("expected nested dir cleanup with symlink entries to succeed, got %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(root, "target")); !os.IsNotExist(err) {
+			t.Fatalf("expected target removed, err=%v", err)
+		}
+		if got, err := os.ReadFile(precious); err != nil || string(got) != "precious" {
+			t.Fatalf("outside file mutated or deleted: got=%q err=%v", string(got), err)
+		}
+	})
+
+	t.Run("concurrent_parent_swap_never_deletes_outside", func(t *testing.T) {
+		base := t.TempDir()
+		root := filepath.Join(base, "root")
+		outside := filepath.Join(base, "outside")
+		realBackup := filepath.Join(base, "real_ckpts_bak")
+		ckptsPath := filepath.Join(root, ".checkpoints")
+		if err := os.MkdirAll(filepath.Join(root, ".checkpoints"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(outside, "job_race"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		precious := filepath.Join(outside, "job_race", "precious.txt")
+		if err := os.WriteFile(precious, []byte("precious"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Probe symlink support before spawning swapper.
+		probe := filepath.Join(base, "probe_link")
+		if err := os.Symlink(outside, probe); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		_ = os.Remove(probe)
+
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				if err := os.Rename(ckptsPath, realBackup); err == nil {
+					_ = os.Symlink(outside, ckptsPath)
+					_ = os.Remove(ckptsPath)
+					_ = os.Rename(realBackup, ckptsPath)
+				}
+			}
+		}()
+
+		for i := 0; i < 200; i++ {
+			_ = os.MkdirAll(filepath.Join(root, ".checkpoints", "job_race"), 0o755)
+			_ = SafeRemoveAllWithinRoot(root, ".checkpoints/job_race")
+		}
+		close(done)
+		wg.Wait()
+
+		if got, err := os.ReadFile(precious); err != nil || string(got) != "precious" {
+			t.Fatalf("outside file mutated or deleted during concurrent swap: got=%q err=%v", string(got), err)
 		}
 	})
 }

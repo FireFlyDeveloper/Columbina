@@ -16,8 +16,9 @@ import (
 // WorkerServiceHost manages opt-in live service endpoints on a worker.
 // Services are disabled by default and must be explicitly enabled by the device owner.
 type WorkerServiceHost struct {
-	mu             sync.Mutex
-	workerID       string
+	lifecycleMu sync.Mutex
+	mu          sync.Mutex
+	workerID    string
 	name           string
 	port           int
 	drainWindow    time.Duration
@@ -45,6 +46,8 @@ func NewWorkerServiceHost(workerID, name string, port int, drainWindow time.Dura
 
 // Start starts the HTTP listener only when explicitly enabled by the owner.
 func (h *WorkerServiceHost) Start() error {
+	h.lifecycleMu.Lock()
+	defer h.lifecycleMu.Unlock()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if !h.enabled || h.running {
@@ -94,6 +97,8 @@ func (h *WorkerServiceHost) Start() error {
 // BeginDrain marks the service draining immediately, waits up to drainWindow for in-flight requests,
 // and shuts down the listener cleanly.
 func (h *WorkerServiceHost) BeginDrain() {
+	h.lifecycleMu.Lock()
+	defer h.lifecycleMu.Unlock()
 	h.mu.Lock()
 	if !h.running {
 		h.mu.Unlock()

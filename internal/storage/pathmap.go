@@ -410,6 +410,44 @@ var stagePublishFailHook func(stage string, relPath string) error
 var restoreRenameHook func(src, dst string) error
 var restoreRemoveHook func(path string) error
 var restoreRemoveAllHook func(path string) error
+var markerReadHook func(path string) ([]byte, error)
+
+func doReadMarker(path string) ([]byte, error) {
+	if markerReadHook != nil {
+		return markerReadHook(path)
+	}
+	return os.ReadFile(path)
+}
+
+func readPromotionMarkerStrict(absDest string) (jobID string, leaseID int64, err error) {
+	if err := validateDestinationNoSymlinks(absDest, PromotedMarker); err != nil {
+		return "", 0, err
+	}
+	markerPath := filepath.Join(absDest, PromotedMarker)
+	fi, err := os.Lstat(markerPath)
+	if err != nil {
+		return "", 0, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return "", 0, fmt.Errorf("%w: promotion marker %q is not a regular file", ErrPathTraversal, markerPath)
+	}
+	raw, err := doReadMarker(markerPath)
+	if err != nil {
+		return "", 0, err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "job_id=") {
+			jobID = strings.TrimPrefix(line, "job_id=")
+		} else if strings.HasPrefix(line, "lease_id=") {
+			leaseID, _ = strconv.ParseInt(strings.TrimPrefix(line, "lease_id="), 10, 64)
+		}
+	}
+	if jobID == "" || leaseID <= 0 {
+		return "", 0, fmt.Errorf("invalid promotion marker %q", markerPath)
+	}
+	return jobID, leaseID, nil
+}
 
 func doRestoreRename(src, dst string) error {
 	if restoreRenameHook != nil {
@@ -523,8 +561,8 @@ func validateDestinationNoSymlinks(absDest, relPath string) error {
 	return nil
 }
 
-// SafeRemoveAllWithinRoot recursively removes relPath strictly underneath root, failing closed
-// if root, any parent directory, or the target itself is a symlink or escapes root.
+// SafeRemoveAllWithinRoot recursively removes relPath strictly underneath root using pinned
+// os.Root handles and os.SameFile identity checks so concurrent symlink swaps cannot escape root.
 func SafeRemoveAllWithinRoot(root, relPath string) error {
 	if strings.TrimSpace(root) == "" || strings.TrimSpace(relPath) == "" {
 		return fmt.Errorf("%w: empty root or relative path", ErrPathTraversal)
@@ -537,28 +575,190 @@ func SafeRemoveAllWithinRoot(root, relPath string) error {
 	if filepath.IsAbs(cleanRel) || cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(os.PathSeparator)) {
 		return fmt.Errorf("%w: %q", ErrPathTraversal, relPath)
 	}
-	if fi, err := os.Lstat(absRoot); err == nil {
-		if fi.Mode()&os.ModeSymlink == 0 && !fi.IsDir() {
-			return fmt.Errorf("root %q is not a directory", absRoot)
-		}
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	if err := validateDestinationNoSymlinks(absRoot, filepath.ToSlash(cleanRel)); err != nil {
-		return err
-	}
-	target := filepath.Join(absRoot, cleanRel)
-	relCheck, err := filepath.Rel(absRoot, target)
-	if err != nil || relCheck == "." || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(os.PathSeparator)) {
-		return fmt.Errorf("%w: %q escapes %q", ErrPathTraversal, relPath, absRoot)
-	}
-	if _, err := os.Lstat(target); err != nil {
+	rfi, err := os.Lstat(absRoot)
+	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return err
 	}
-	return doRestoreRemoveAll(target)
+	if rfi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: root %q is a symlink", ErrPathTraversal, absRoot)
+	}
+	if !rfi.IsDir() {
+		return fmt.Errorf("root %q is not a directory", absRoot)
+	}
+
+	cur, err := os.OpenRoot(absRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	defer func() {
+		if cur != nil {
+			_ = cur.Close()
+		}
+	}()
+
+	curDir, err := cur.Open(".")
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	curFi, err := curDir.Stat()
+	_ = curDir.Close()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(rfi, curFi) {
+		return fmt.Errorf("%w: root %q changed concurrently", ErrPathTraversal, absRoot)
+	}
+
+	rawSegs := strings.Split(filepath.ToSlash(cleanRel), "/")
+	segs := make([]string, 0, len(rawSegs))
+	for _, s := range rawSegs {
+		if s == "" || s == "." {
+			continue
+		}
+		segs = append(segs, s)
+	}
+	if len(segs) == 0 {
+		return fmt.Errorf("%w: %q", ErrPathTraversal, relPath)
+	}
+
+	for _, seg := range segs[:len(segs)-1] {
+		fi, err := cur.Lstat(seg)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: path %q traverses symlink segment %q", ErrPathTraversal, relPath, seg)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("parent segment %q in %q is not a directory", seg, relPath)
+		}
+		next, err := cur.OpenRoot(seg)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return fmt.Errorf("%w: open %q: %v", ErrPathTraversal, seg, err)
+		}
+		nextDir, err := next.Open(".")
+		if err != nil {
+			_ = next.Close()
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		nextFi, err := nextDir.Stat()
+		_ = nextDir.Close()
+		if err != nil {
+			_ = next.Close()
+			return err
+		}
+		if !os.SameFile(fi, nextFi) {
+			_ = next.Close()
+			return fmt.Errorf("%w: path segment %q changed concurrently", ErrPathTraversal, seg)
+		}
+		_ = cur.Close()
+		cur = next
+	}
+
+	leaf := segs[len(segs)-1]
+	fi, err := cur.Lstat(leaf)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: target %q is a symlink", ErrPathTraversal, relPath)
+	}
+	if restoreRemoveAllHook != nil {
+		return restoreRemoveAllHook(filepath.Join(absRoot, cleanRel))
+	}
+	if !fi.IsDir() {
+		if err := cur.Remove(leaf); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	return removeDirInRoot(cur, leaf, fi)
+}
+
+func removeDirInRoot(parent *os.Root, name string, expectedFi os.FileInfo) error {
+	childRoot, err := parent.OpenRoot(name)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("%w: open %q: %v", ErrPathTraversal, name, err)
+	}
+	d, err := childRoot.Open(".")
+	if err != nil {
+		_ = childRoot.Close()
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	childFi, err := d.Stat()
+	if err != nil {
+		_ = d.Close()
+		_ = childRoot.Close()
+		return err
+	}
+	if !os.SameFile(expectedFi, childFi) {
+		_ = d.Close()
+		_ = childRoot.Close()
+		return fmt.Errorf("%w: directory %q changed concurrently", ErrPathTraversal, name)
+	}
+	entries, err := d.ReadDir(-1)
+	_ = d.Close()
+	if err != nil {
+		_ = childRoot.Close()
+		return err
+	}
+	for _, ent := range entries {
+		entName := ent.Name()
+		efi, err := childRoot.Lstat(entName)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			_ = childRoot.Close()
+			return err
+		}
+		if efi.Mode()&os.ModeSymlink != 0 || !efi.IsDir() {
+			if err := childRoot.Remove(entName); err != nil && !os.IsNotExist(err) {
+				_ = childRoot.Close()
+				return err
+			}
+			continue
+		}
+		if err := removeDirInRoot(childRoot, entName, efi); err != nil {
+			_ = childRoot.Close()
+			return err
+		}
+	}
+	// Close childRoot before removing leaf so open directory handles never block removal on Windows.
+	if err := childRoot.Close(); err != nil {
+		return err
+	}
+	if err := parent.Remove(name); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 // PromotingTempDir returns the sibling temporary directory used for two-phase promotion of leaseID.
@@ -961,8 +1161,28 @@ func CleanupCommittedPromotion(destDir string, leaseID int64, manifest *types.Ou
 	if err := validateDestinationNoSymlinks(absDest, ""); err != nil {
 		return err
 	}
-	mJob, mLease, ok := ReadPromotionMarker(absDest)
-	if !ok || mLease != leaseID {
+	mJob, mLease, mErr := readPromotionMarkerStrict(absDest)
+	if mErr != nil {
+		if !os.IsNotExist(mErr) {
+			return mErr
+		}
+		journalPath := PromotionJournalPath(absDest, leaseID)
+		checkPaths := []string{
+			PromotingTempDir(absDest, leaseID),
+			journalPath,
+			journalPath + ".columbina_tmp",
+			filepath.Join(absDest, PromotedMarker+".columbina_tmp"),
+		}
+		for _, p := range checkPaths {
+			if _, sErr := os.Lstat(p); sErr == nil {
+				return fmt.Errorf("promotion marker missing in %q while cleanup artifact %q remains", absDest, p)
+			} else if !os.IsNotExist(sErr) {
+				return sErr
+			}
+		}
+		return nil
+	}
+	if mLease != leaseID {
 		return nil
 	}
 	var errs []error

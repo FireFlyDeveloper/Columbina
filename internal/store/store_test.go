@@ -454,4 +454,87 @@ func TestJobsCleanupPendingLifecycleAndMigration(t *testing.T) {
 			t.Fatalf("expected 0 pending after mark done, got %d", len(pending))
 		}
 	})
+
+	t.Run("rollback_on_interrupted_migration_preserves_backfill", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "interrupted_mig.db")
+		rawDB, err := sql.Open("sqlite", dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawDB.SetMaxOpenConns(1)
+		_, err = rawDB.Exec(`CREATE TABLE jobs (
+			id TEXT PRIMARY KEY,
+			family TEXT NOT NULL,
+			adapter TEXT NOT NULL,
+			name TEXT NOT NULL,
+			status TEXT NOT NULL,
+			spec_json TEXT NOT NULL,
+			requirements_json TEXT NOT NULL,
+			retry_policy_json TEXT NOT NULL,
+			attempt_count INTEGER NOT NULL DEFAULT 0,
+			max_retries INTEGER NOT NULL DEFAULT 2,
+			active_lease_id INTEGER,
+			checkpoint_json TEXT,
+			output_manifest_json TEXT,
+			promoted_path TEXT,
+			error_message TEXT,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL,
+			completed_at TEXT
+		)`)
+		if err != nil {
+			rawDB.Close()
+			t.Fatal(err)
+		}
+		ts := fmtTime(time.Now().UTC())
+		if _, err := rawDB.Exec(`INSERT INTO jobs (
+			id, family, adapter, name, status, spec_json, requirements_json, retry_policy_json,
+			attempt_count, max_retries, promoted_path, created_at, updated_at, completed_at
+		) VALUES ('job_int_mig', 'ci_dev', 'ci_dev', 'old', 'completed', '{}', '{}', '{}', 1, 0, '/tmp/old', ?, ?, ?)`,
+			ts, ts, ts); err != nil {
+			rawDB.Close()
+			t.Fatal(err)
+		}
+
+		// Simulate crash/interruption between ALTER TABLE and backfill UPDATE.
+		partial := &Store{
+			db:     rawDB,
+			dbPath: dbPath,
+			beforeCleanupMigrationBackfillHook: func() error {
+				return errors.New("simulated crash before backfill")
+			},
+		}
+		if err := partial.migrateCleanupPending(); err == nil {
+			rawDB.Close()
+			t.Fatal("expected simulated migration failure")
+		}
+		tx, err := rawDB.Begin()
+		if err != nil {
+			rawDB.Close()
+			t.Fatal(err)
+		}
+		hasCol, err := tableHasColumnTx(tx, "jobs", "cleanup_pending")
+		_ = tx.Rollback()
+		rawDB.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hasCol {
+			t.Fatal("expected ALTER TABLE cleanup_pending to roll back on interrupted migration")
+		}
+
+		// Next startup must perform both column addition and backfill cleanly.
+		st, err := Open(dbPath)
+		if err != nil {
+			t.Fatalf("Open after rolled-back migration: %v", err)
+		}
+		defer st.Close()
+		pending, err := st.ListJobsPendingCleanup()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pending) != 1 || pending[0].ID != "job_int_mig" {
+			t.Fatalf("expected job_int_mig backfilled on retry startup, got %+v", pending)
+		}
+	})
 }
