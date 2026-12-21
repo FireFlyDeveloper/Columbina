@@ -274,3 +274,72 @@ func TestRoutingRemoteOnlyNeverUsesLocal(t *testing.T) {
 		t.Fatalf("expected remote_only job to stay queued with no leases, got status=%s leases=%d", detail.Job.Status, len(detail.Leases))
 	}
 }
+
+func TestRoutingPreferRemoteOverflowsImmediatelyToLocalWhenRemoteBusy(t *testing.T) {
+	srv := startRoutingCoordinator(t, types.PolicyPreferRemote, 15*time.Second, true)
+	remoteID, _, _ := pairTestRemoteWorker(t, srv, "remote-busy", false)
+
+	var localID string
+	waitForWorkers(t, srv, func(list []types.Worker) bool {
+		var hasLocal, hasRemote bool
+		for _, w := range list {
+			if w.Capabilities.IsLocal && w.Status == types.WorkerIdle {
+				localID = w.ID
+				hasLocal = true
+			}
+			if w.ID == remoteID && !w.Capabilities.IsLocal && w.Status == types.WorkerIdle {
+				hasRemote = true
+			}
+		}
+		return hasLocal && hasRemote
+	})
+
+	// Submit a 4s job; the idle remote worker claims it immediately.
+	slowPayload := types.SubmitJobRequest{
+		Family: types.FamilyCIDev,
+		Name:   "remote-occupy",
+		Spec:   json.RawMessage(`{"command":["sh","-c","sleep 4 && echo remote-done"]}`),
+	}
+	b, _ := json.Marshal(slowPayload)
+	resp, err := http.Post("http://"+srv.AdminAddr()+"/api/v1/jobs", "application/json", bytes.NewReader(b))
+	if err != nil {
+		t.Fatalf("submit job1: %v", err)
+	}
+	var job1 types.Job
+	_ = json.NewDecoder(resp.Body).Decode(&job1)
+	resp.Body.Close()
+
+	claimDeadline := time.Now().Add(5 * time.Second)
+	var claimedByRemote bool
+	for time.Now().Before(claimDeadline) {
+		detail, err := srv.Store().GetJobDetail(job1.ID)
+		if err == nil && len(detail.Leases) > 0 && detail.Leases[len(detail.Leases)-1].WorkerID == remoteID {
+			claimedByRemote = true
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !claimedByRemote {
+		t.Fatalf("expected job1 to be claimed by remote worker %s", remoteID)
+	}
+
+	// Submit job2 while job1 is running on remote; local MUST overflow immediately (< 3s, well under 15s fallback).
+	start2 := time.Now()
+	job2 := submitSimpleJob(t, srv, "overflow-fast", nil)
+	d2 := waitForJobTerminal(t, srv, job2.ID, 5*time.Second)
+	elapsed2 := time.Since(start2)
+	if d2.Job.Status != types.JobCompleted {
+		t.Fatalf("expected job2 completed, got %s err=%s", d2.Job.Status, d2.Job.ErrorMessage)
+	}
+	if len(d2.Leases) == 0 || d2.Leases[len(d2.Leases)-1].WorkerID != localID {
+		t.Fatalf("expected job2 to overflow immediately to local worker %s, got leases=%+v", localID, d2.Leases)
+	}
+	if elapsed2 >= 10*time.Second {
+		t.Fatalf("expected immediate overflow without 15s wait, took %v", elapsed2)
+	}
+
+	d1 := waitForJobTerminal(t, srv, job1.ID, 10*time.Second)
+	if d1.Job.Status != types.JobCompleted || d1.Leases[len(d1.Leases)-1].WorkerID != remoteID {
+		t.Fatalf("expected job1 completed on remote %s, got status=%s leases=%+v", remoteID, d1.Job.Status, d1.Leases)
+	}
+}

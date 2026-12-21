@@ -733,6 +733,25 @@ func (s *Store) ListCompletedJobsWithPromotedPath() ([]types.Job, error) {
 	return out, rows.Err()
 }
 
+// ActiveLeaseWorkerIDs returns the set of worker IDs currently holding an active or promoting lease.
+func (s *Store) ActiveLeaseWorkerIDs() (map[string]bool, error) {
+	rows, err := s.db.Query(`SELECT DISTINCT worker_id FROM leases WHERE state IN (?, ?)`,
+		string(types.LeaseActive), string(types.LeasePromoting))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var wid string
+		if err := rows.Scan(&wid); err != nil {
+			return nil, err
+		}
+		out[wid] = true
+	}
+	return out, rows.Err()
+}
+
 // ListJobsPendingCleanup returns completed jobs whose post-commit cleanup has not yet succeeded.
 func (s *Store) ListJobsPendingCleanup() ([]types.Job, error) {
 	rows, err := s.db.Query(`SELECT id, family, adapter, name, status, spec_json, requirements_json, retry_policy_json,

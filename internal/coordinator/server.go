@@ -620,6 +620,13 @@ func (s *Server) handleWorkerPoll(w http.ResponseWriter, _ *http.Request, worker
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	if busyWorkers, bErr := s.store.ActiveLeaseWorkerIDs(); bErr == nil && len(busyWorkers) > 0 {
+		for i := range allWorkers {
+			if busyWorkers[allWorkers[i].ID] {
+				allWorkers[i].Status = types.WorkerBusy
+			}
+		}
+	}
 	routingCfg := s.routingConfig()
 	lease, job, err := s.store.ClaimNextLease(fresh.ID, func(candidate *types.Job) bool {
 		ok, _ := scheduler.AllowDispatch(fresh, candidate, allWorkers, routingCfg, now)

@@ -247,7 +247,7 @@ func AllowDispatch(worker *types.Worker, job *types.Job, allWorkers []types.Work
 		if !worker.Capabilities.IsLocal {
 			return true, nil
 		}
-		var capableOnlineRemote bool
+		var capableHoldingRemote bool
 		var idleEligibleRemote bool
 		for i := range allWorkers {
 			w := &allWorkers[i]
@@ -269,8 +269,13 @@ func AllowDispatch(worker *types.Worker, job *types.Job, allWorkers []types.Work
 			if hwOK, _ := MatchesHardwareAndCapabilities(w, job); !hwOK {
 				continue
 			}
-			capableOnlineRemote = true
-			if ok, _ := Match(w, job, now, cfg.StaleWorkerAfter); ok && w.Status != types.WorkerBusy {
+			if w.Status == types.WorkerBusy {
+				// Already running a job; allow immediate overflow to another idle worker (including local)
+				// unless another compatible remote worker is idle or holding.
+				continue
+			}
+			capableHoldingRemote = true
+			if ok, _ := Match(w, job, now, cfg.StaleWorkerAfter); ok {
 				idleEligibleRemote = true
 				break
 			}
@@ -283,8 +288,8 @@ func AllowDispatch(worker *types.Worker, job *types.Job, allWorkers []types.Work
 			if waited < hold {
 				return false, []string{"holding local fallback while idle eligible remote worker is online"}
 			}
-		} else if capableOnlineRemote && waited < fallbackWait {
-			return false, []string{"holding local fallback while capable remote worker is busy or paused"}
+		} else if capableHoldingRemote && waited < fallbackWait {
+			return false, []string{"holding local fallback while capable remote worker is temporarily unavailable"}
 		}
 		return true, nil
 

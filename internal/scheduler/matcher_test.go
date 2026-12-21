@@ -191,6 +191,18 @@ func TestAllowDispatchPolicies(t *testing.T) {
 		t.Fatalf("expected local allowed after fallback window with paused remote, got %v", reasons)
 	}
 
+	// 4b. prefer_remote with only busy compatible remote -> immediate local overflow without waiting fallbackWait.
+	remoteBusy := baseWorker(now)
+	remoteBusy.ID = "wrk_remote_busy"
+	remoteBusy.Status = types.WorkerBusy
+	if ok, reasons := AllowDispatch(local, freshJob, []types.Worker{*local, *remoteBusy}, cfg, now); !ok {
+		t.Fatalf("expected immediate local overflow when compatible remote is busy, got %v", reasons)
+	}
+	// If a second compatible remote is idle, still prefer that idle remote over local.
+	if ok, _ := AllowDispatch(local, freshJob, []types.Worker{*local, *remoteBusy, *remoteIdle}, cfg, now); ok {
+		t.Fatal("expected local held when a second idle compatible remote is online alongside a busy remote")
+	}
+
 	// Per-job RemoteFallbackSec overrides DefaultFallbackSec.
 	shortJob := *freshJob
 	shortJob.Requirements.RemoteFallbackSec = 5
