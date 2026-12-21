@@ -409,6 +409,7 @@ var stagePublishCrashHook func(stage string, relPath string) bool
 var stagePublishFailHook func(stage string, relPath string) error
 var restoreRenameHook func(src, dst string) error
 var restoreRemoveHook func(path string) error
+var restoreRemoveAllHook func(path string) error
 
 func doRestoreRename(src, dst string) error {
 	if restoreRenameHook != nil {
@@ -422,6 +423,13 @@ func doRestoreRemove(path string) error {
 		return restoreRemoveHook(path)
 	}
 	return os.Remove(path)
+}
+
+func doRestoreRemoveAll(path string) error {
+	if restoreRemoveAllHook != nil {
+		return restoreRemoveAllHook(path)
+	}
+	return os.RemoveAll(path)
 }
 
 func newPromotionToken() (string, error) {
@@ -918,7 +926,10 @@ func CleanupCommittedPromotion(destDir string, leaseID int64, manifest *types.Ou
 	if err := validateDestinationNoSymlinks(absDest, ""); err != nil {
 		return
 	}
-	_ = os.RemoveAll(PromotingTempDir(absDest, leaseID))
+	allCleaned := true
+	if rErr := doRestoreRemoveAll(PromotingTempDir(absDest, leaseID)); rErr != nil && !os.IsNotExist(rErr) {
+		allCleaned = false
+	}
 	journalPath := PromotionJournalPath(absDest, leaseID)
 	journalTmp := journalPath + ".columbina_tmp"
 	jfi, err := os.Lstat(journalPath)
@@ -940,7 +951,6 @@ func CleanupCommittedPromotion(destDir string, leaseID int64, manifest *types.Ou
 	if err := normalizeLoadedJournal(&journal, expectedJobID, leaseID); err != nil {
 		return
 	}
-	allCleaned := true
 	for _, je := range journal.Entries {
 		if je.StageRel != "" {
 			if err := validateDestinationNoSymlinks(absDest, je.StageRel); err == nil {

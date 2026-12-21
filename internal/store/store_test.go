@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -254,5 +255,52 @@ func TestBeginPromotionZeroTimeChecksExpiryInsideTx(t *testing.T) {
 	m2 := &types.OutputManifest{JobID: j2.ID, LeaseID: l2.ID, Kind: "small_http"}
 	if _, err := st.BeginPromotion(l2.ID, "wrk_txexp", m2, "/tmp/d2", nil, time.Time{}); !errors.Is(err, ErrStaleLease) {
 		t.Fatalf("expected ErrStaleLease after expiry with zero time, got %v", err)
+	}
+}
+
+func TestListCompletedJobsWithPromotedPathUnbounded(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	tx, err := st.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := tx.Prepare(`INSERT INTO jobs (
+		id, family, adapter, name, status, spec_json, requirements_json, retry_policy_json,
+		attempt_count, max_retries, promoted_path, created_at, updated_at, completed_at
+	) VALUES (?, 'ci_dev', 'ci_dev', ?, 'completed', '{}', '{}', '{}', 1, 0, ?, ?, ?, ?)`)
+	if err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	base := time.Now().UTC().Add(-2000 * time.Second)
+	for i := 0; i < 1005; i++ {
+		ts := fmtTime(base.Add(time.Duration(i) * time.Second))
+		if _, err := stmt.Exec(
+			"job_bulk_"+string(rune('a'+(i%26)))+fmtTime(base.Add(time.Duration(i)*time.Millisecond))+strconv.Itoa(i),
+			"bulk",
+			"/tmp/out",
+			ts, ts, ts,
+		); err != nil {
+			stmt.Close()
+			tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	stmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := st.ListCompletedJobsWithPromotedPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1005 {
+		t.Fatalf("expected all 1005 completed jobs returned without 1000-row cap, got %d", len(got))
 	}
 }

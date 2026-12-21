@@ -1671,3 +1671,91 @@ func TestStartupRecoveryRetriesFailedPostCommitCleanupOnCompletedJob(t *testing.
 		t.Fatal("expected promotion marker preserved")
 	}
 }
+
+func TestStartupRecoveryCleansCompletedJobStagingCheckpointsAndTempDir(t *testing.T) {
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "coord")
+	shareRoot := filepath.Join(base, "share")
+	_ = os.MkdirAll(shareRoot, 0o755)
+	cfg := Config{
+		DataDir:             dataDir,
+		MTLSListen:          "127.0.0.1:0",
+		AdminListen:         "127.0.0.1:0",
+		SharedMounts:        map[string]string{"media": shareRoot},
+		RetentionDays:       14,
+		SweepInterval:       time.Hour,
+		HealthCheckInterval: time.Hour,
+	}
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	tok, _ := srv.Store().CreatePairingToken("all-clean", 5*time.Minute, now)
+	_ = srv.Store().ConsumePairingTokenAndCreateWorker(tok.Token, &types.Worker{ID: "wrk_ac", Name: "ac", OS: "linux", Arch: "amd64", CertSerial: "ac1", CertPEM: "pem"}, now)
+
+	job := &types.Job{ID: "job_ac_done", Family: types.FamilyMedia, Name: "ac", Spec: json.RawMessage(`{"input_share_path":"share://media/in.bin","output_share_path":"share://media/out"}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 1, LeaseDurationSec: 30}}
+	_ = srv.Store().CreateJob(job, now)
+	l, _, _ := srv.Store().ClaimNextLease("wrk_ac", func(j *types.Job) bool { return j.ID == job.ID }, now)
+
+	stagingRel := fmt.Sprintf(".staging/%s_%d", job.ID, l.ID)
+	stagingLocal := filepath.Join(shareRoot, filepath.FromSlash(stagingRel))
+	ckptDir := filepath.Join(shareRoot, ".checkpoints", job.ID)
+	dest := filepath.Join(shareRoot, "out")
+	promTmp := storage.PromotingTempDir(dest, l.ID)
+	for _, d := range []string{stagingLocal, ckptDir, dest, promTmp} {
+		_ = os.MkdirAll(d, 0o755)
+	}
+	_ = os.WriteFile(filepath.Join(stagingLocal, "video.bin"), []byte("staged"), 0o644)
+	_ = os.WriteFile(filepath.Join(ckptDir, "lease_1_video.bin.part"), []byte("ckpt"), 0o644)
+	_ = os.WriteFile(filepath.Join(promTmp, "partial"), []byte("tmp"), 0o644)
+	_ = os.WriteFile(filepath.Join(dest, "video.bin"), []byte("final-video"), 0o644)
+	_ = os.WriteFile(filepath.Join(dest, storage.PromotedMarker), []byte(fmt.Sprintf("job_id=%s\nlease_id=%d\n", job.ID, l.ID)), 0o644)
+	jPath := storage.PromotionJournalPath(dest, l.ID)
+	_ = os.WriteFile(jPath, []byte(fmt.Sprintf(`{"job_id":"%s","lease_id":%d,"run_token":"tokAC","entries":[{"rel_path":"video.bin","existed":false,"stage_rel":"video.bin.columbina_stage_%d_tokAC"}]}`, job.ID, l.ID, l.ID)), 0o644)
+
+	m := &types.OutputManifest{
+		JobID:          job.ID,
+		LeaseID:        l.ID,
+		Kind:           "shared_storage",
+		StagingLogical: "share://media/" + stagingRel,
+		DestinationDir: dest,
+		Entries:        []types.ArtifactEntry{{Name: "video.bin", Kind: "shared_storage", RelPath: "video.bin", SizeBytes: 11, SHA256: "abc"}},
+	}
+	if _, err := srv.Store().BeginPromotion(l.ID, "wrk_ac", m, dest, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Store().FinalizePromotion(l.ID, "wrk_ac", m, dest, now); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = srv.Shutdown(ctx)
+	cancel()
+
+	srv2, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel2()
+		_ = srv2.Shutdown(ctx2)
+	}()
+
+	for _, p := range []string{stagingLocal, ckptDir, promTmp, jPath} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected leftover %s removed during startup recovery, err=%v", p, err)
+		}
+	}
+	if got, _ := os.ReadFile(filepath.Join(dest, "video.bin")); string(got) != "final-video" {
+		t.Fatalf("expected final-video preserved, got %q", string(got))
+	}
+}

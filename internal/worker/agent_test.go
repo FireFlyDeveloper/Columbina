@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -258,4 +260,256 @@ func TestPauseVsFinalizationMutuallyExclusive(t *testing.T) {
 			t.Fatalf("iter %d: /complete called (%d) without triggerPreemption observing activeFinalizing=true", iter, completeCalls.Load())
 		}
 	}
+}
+
+func TestPauseAndResumeReportConfigPersistenceError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+	// Point dataDir at a regular file so SaveConfig fails with ENOTDIR even when running as root.
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	yieldCh := make(chan struct{})
+	cfg := DefaultConfig()
+	cfg.WorkerID = "wrk_save_err"
+	cfg.CoordinatorURL = srv.URL
+	ag := &Agent{
+		dataDir:     blocker,
+		cfg:         cfg,
+		client:      srv.Client(),
+		detector:    idle.NewDetector(idle.Options{AssumeIdle: true}),
+		activeJobID: "job_active",
+		activeYield: yieldCh,
+	}
+
+	pauseResp := ag.handleIPC(types.LocalIPCRequest{Action: "pause", Reason: "save_err_test"})
+	if pauseResp.OK || !pauseResp.Paused || !strings.Contains(pauseResp.Error, "persist") {
+		t.Fatalf("expected pause OK=false Paused=true with persistence error, got %+v", pauseResp)
+	}
+	select {
+	case <-yieldCh:
+	default:
+		t.Fatal("expected pause to still preempt active job even when SaveConfig fails")
+	}
+
+	resumeResp := ag.handleIPC(types.LocalIPCRequest{Action: "resume"})
+	if resumeResp.OK || !resumeResp.Paused || !strings.Contains(resumeResp.Error, "persist") {
+		t.Fatalf("expected resume fail-closed OK=false Paused=true with persistence error, got %+v", resumeResp)
+	}
+}
+
+func TestPauseInterruptsInFlightCompleteRetryAttempt(t *testing.T) {
+	retryStarted := make(chan struct{}, 1)
+	var retryCanceled atomic.Bool
+	var compCalls atomic.Int32
+	var yieldCalled atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/artifacts"):
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case strings.HasSuffix(r.URL.Path, "/complete"):
+			n := compCalls.Add(1)
+			_, _ = io.Copy(io.Discard, r.Body)
+			if n == 1 {
+				http.Error(w, "temporary error", http.StatusServiceUnavailable)
+				return
+			}
+			select {
+			case retryStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+				retryCanceled.Store(true)
+			case <-time.After(10 * time.Second):
+			}
+		case strings.HasSuffix(r.URL.Path, "/yield"):
+			yieldCalled.Store(true)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(types.LeaseHeartbeatResponse{Active: true, ExpiresAt: time.Now().Add(30 * time.Second)})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := DefaultConfig()
+	cfg.WorkerID = "wrk_retry_cancel"
+	cfg.CoordinatorURL = srv.URL
+	cfg.AssumeIdle = true
+	cfg.Consent.OptedIn = true
+	cfg.Consent.MaxHostCPUPercent = 100
+	cfg.Consent.MaxHostRAMPercent = 100
+	cfg.Consent.MinFreeDiskMB = 1
+
+	ag := &Agent{
+		dataDir:    t.TempDir(),
+		cfg:        cfg,
+		client:     srv.Client(),
+		detector:   idle.NewDetector(idle.Options{AssumeIdle: true}),
+		mapper:     storage.NewPathMapper(nil),
+		registry:   adapters.NewDefaultRegistry(),
+		procRunner: procgroup.NewRunner(),
+	}
+	ag.SetCompleteRetryPolicy([]time.Duration{20 * time.Millisecond}, 5*time.Second)
+
+	job := types.Job{
+		ID:          "job_retry_cancel",
+		Family:      types.FamilyAI,
+		Adapter:     string(types.FamilyAI),
+		Name:        "retry-cancel",
+		Spec:        json.RawMessage(`{"batch_items":["a"],"chunk_size":1}`),
+		RetryPolicy: types.RetryPolicy{RetrySafe: true, SupportsCheckpoints: true, MaxRetries: 0, LeaseDurationSec: 10},
+	}
+	lease := types.Lease{ID: 1, JobID: job.ID, WorkerID: cfg.WorkerID, State: types.LeaseActive}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ag.executeLease(context.Background(), job, lease)
+	}()
+
+	select {
+	case <-retryStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for retry /complete attempt to start")
+	}
+
+	start := time.Now()
+	ag.triggerPreemption("pause_retry")
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected retry /complete canceled promptly on pause")
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("retry cancel took too long: %v", time.Since(start))
+	}
+	if !retryCanceled.Load() {
+		t.Fatal("expected server context canceled on /complete retry")
+	}
+	if !yieldCalled.Load() {
+		t.Fatal("expected /yield reported after canceling /complete retry")
+	}
+}
+
+func TestPauseVsFinalizationBothOrderings(t *testing.T) {
+	t.Run("pause_wins_before_finalizing", func(t *testing.T) {
+		var completeCalls atomic.Int32
+		var yieldCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/artifacts"):
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			case strings.HasSuffix(r.URL.Path, "/complete"):
+				completeCalls.Add(1)
+				w.WriteHeader(http.StatusOK)
+			case strings.HasSuffix(r.URL.Path, "/yield"):
+				yieldCalls.Add(1)
+				w.WriteHeader(http.StatusOK)
+			case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(types.LeaseHeartbeatResponse{Active: true, ExpiresAt: time.Now().Add(30 * time.Second)})
+			}
+		}))
+		defer srv.Close()
+
+		cfg := DefaultConfig()
+		cfg.WorkerID = "wrk_ord_1"
+		cfg.CoordinatorURL = srv.URL
+		cfg.AssumeIdle = true
+		cfg.Consent.OptedIn = true
+		cfg.Consent.MaxHostCPUPercent = 100
+		cfg.Consent.MaxHostRAMPercent = 100
+		cfg.Consent.MinFreeDiskMB = 1
+		ag := &Agent{
+			dataDir:    t.TempDir(),
+			cfg:        cfg,
+			client:     srv.Client(),
+			detector:   idle.NewDetector(idle.Options{AssumeIdle: true}),
+			mapper:     storage.NewPathMapper(nil),
+			registry:   adapters.NewDefaultRegistry(),
+			procRunner: procgroup.NewRunner(),
+		}
+		var wasActive, wasFinalizing bool
+		ag.beforeCompleteHook = func() {
+			wasActive, wasFinalizing = ag.triggerPreemption("pause_first")
+		}
+		job := types.Job{ID: "job_ord_1", Family: types.FamilyAI, Adapter: string(types.FamilyAI), Spec: json.RawMessage(`{"batch_items":["a"],"chunk_size":1}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, LeaseDurationSec: 30}}
+		ag.executeLease(context.Background(), job, types.Lease{ID: 1, JobID: job.ID, WorkerID: cfg.WorkerID, State: types.LeaseActive})
+		if !wasActive || wasFinalizing || completeCalls.Load() != 0 || yieldCalls.Load() != 1 {
+			t.Fatalf("expected pause-first ordering: active=%v fin=%v comp=%d yield=%d", wasActive, wasFinalizing, completeCalls.Load(), yieldCalls.Load())
+		}
+	})
+
+	t.Run("finalizing_wins_before_pause", func(t *testing.T) {
+		inComplete := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var completeCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/artifacts"):
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			case strings.HasSuffix(r.URL.Path, "/complete"):
+				completeCalls.Add(1)
+				select {
+				case inComplete <- struct{}{}:
+				default:
+				}
+				<-release
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(types.LeaseHeartbeatResponse{Active: true, ExpiresAt: time.Now().Add(30 * time.Second)})
+			}
+		}))
+		defer srv.Close()
+
+		cfg := DefaultConfig()
+		cfg.WorkerID = "wrk_ord_2"
+		cfg.CoordinatorURL = srv.URL
+		cfg.AssumeIdle = true
+		cfg.Consent.OptedIn = true
+		cfg.Consent.MaxHostCPUPercent = 100
+		cfg.Consent.MaxHostRAMPercent = 100
+		cfg.Consent.MinFreeDiskMB = 1
+		ag := &Agent{
+			dataDir:    t.TempDir(),
+			cfg:        cfg,
+			client:     srv.Client(),
+			detector:   idle.NewDetector(idle.Options{AssumeIdle: true}),
+			mapper:     storage.NewPathMapper(nil),
+			registry:   adapters.NewDefaultRegistry(),
+			procRunner: procgroup.NewRunner(),
+		}
+		job := types.Job{ID: "job_ord_2", Family: types.FamilyAI, Adapter: string(types.FamilyAI), Spec: json.RawMessage(`{"batch_items":["a"],"chunk_size":1}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, LeaseDurationSec: 30}}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ag.executeLease(context.Background(), job, types.Lease{ID: 1, JobID: job.ID, WorkerID: cfg.WorkerID, State: types.LeaseActive})
+		}()
+		select {
+		case <-inComplete:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for /complete")
+		}
+		wasActive, wasFinalizing := ag.triggerPreemption("pause_second")
+		close(release)
+		<-done
+		if !wasActive || !wasFinalizing || completeCalls.Load() != 1 {
+			t.Fatalf("expected finalizing-first ordering: active=%v fin=%v comp=%d", wasActive, wasFinalizing, completeCalls.Load())
+		}
+	})
 }

@@ -363,7 +363,7 @@ func (a *Agent) handleIPC(req types.LocalIPCRequest) types.LocalIPCResponse {
 	case "pause":
 		a.cfgMu.Lock()
 		a.cfg.Consent.Paused = true
-		_ = SaveConfig(a.dataDir, a.cfg)
+		saveErr := SaveConfig(a.dataDir, a.cfg)
 		a.cfgMu.Unlock()
 		reason := req.Reason
 		if reason == "" {
@@ -384,12 +384,27 @@ func (a *Agent) handleIPC(req types.LocalIPCRequest) types.LocalIPCResponse {
 		if finalizing {
 			resp.Finalizing = true
 		}
+		if saveErr != nil {
+			resp.OK = false
+			resp.Error = "paused in memory, but failed to persist worker config: " + saveErr.Error()
+		}
 		return resp
 	case "resume":
 		a.cfgMu.Lock()
 		a.cfg.Consent.Paused = false
-		_ = SaveConfig(a.dataDir, a.cfg)
+		saveErr := SaveConfig(a.dataDir, a.cfg)
+		if saveErr != nil {
+			// Fail closed: keep worker paused in memory when persistence fails.
+			a.cfg.Consent.Paused = true
+		}
 		a.cfgMu.Unlock()
+		if saveErr != nil {
+			resp := a.buildIPCStatus("resume failed")
+			resp.OK = false
+			resp.Paused = true
+			resp.Error = "failed to persist worker config: " + saveErr.Error()
+			return resp
+		}
 		a.startEnabledServicesIfIdle(context.Background())
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -1046,8 +1061,31 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 			}
 		}
 		attemptCtx, attemptCancel := context.WithTimeout(ctx, attemptTimeout)
+		var retryDone chan struct{}
+		if attempt > 0 {
+			// Retry attempts (attempt > 0) abort immediately if the owner pauses mid-request.
+			retryDone = make(chan struct{})
+			go func() {
+				select {
+				case <-yieldCh:
+					attemptCancel()
+				case <-retryDone:
+				}
+			}()
+		}
 		compErr = a.postMTLS(attemptCtx, compPath, compBody, nil)
+		if retryDone != nil {
+			close(retryDone)
+		}
 		attemptCancel()
+		if attempt > 0 && compErr != nil {
+			select {
+			case <-yieldCh:
+				pausedDuringComplete = true
+				goto completeDone
+			default:
+			}
+		}
 		if compErr == nil || errors.Is(compErr, ErrRevoked) || strings.HasPrefix(compErr.Error(), "HTTP 4") {
 			break
 		}

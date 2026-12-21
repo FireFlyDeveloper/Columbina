@@ -635,6 +635,28 @@ func (s *Store) ListJobs(limit int) ([]types.Job, error) {
 	return out, rows.Err()
 }
 
+// ListCompletedJobsWithPromotedPath returns all completed jobs that recorded a promoted_path
+// (without the ListJobs limit) so startup recovery can retry leftover post-commit cleanup.
+func (s *Store) ListCompletedJobsWithPromotedPath() ([]types.Job, error) {
+	rows, err := s.db.Query(`SELECT id, family, adapter, name, status, spec_json, requirements_json, retry_policy_json,
+		attempt_count, max_retries, active_lease_id, checkpoint_json, output_manifest_json, promoted_path,
+		error_message, created_at, updated_at, completed_at FROM jobs
+		WHERE status = ? AND promoted_path != '' ORDER BY created_at DESC`, string(types.JobCompleted))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]types.Job, 0)
+	for rows.Next() {
+		j, err := scanJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *j)
+	}
+	return out, rows.Err()
+}
+
 // GetJobDetail returns a job with its leases, artifacts, and recent logs.
 func (s *Store) GetJobDetail(jobID string) (*types.JobDetail, error) {
 	job, err := s.GetJob(jobID)

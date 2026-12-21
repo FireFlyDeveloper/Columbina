@@ -637,6 +637,29 @@ func (s *Server) cleanupJobCheckpoints(jobID string, manifest *types.OutputManif
 	_ = os.RemoveAll(filepath.Join(mountRoot, ".checkpoints", jobID))
 }
 
+func (s *Server) cleanupCompletedJobArtifacts(job *types.Job, leaseID int64) {
+	if job == nil || leaseID <= 0 {
+		return
+	}
+	stagingLocal := storage.StagingDir(s.cfg.DataDir, job.ID, leaseID)
+	if job.OutputManifest != nil && job.OutputManifest.Kind == "shared_storage" && job.OutputManifest.StagingLogical != "" {
+		if _, resolved, _, rErr := s.mapper.Resolve(job.OutputManifest.StagingLogical); rErr == nil {
+			stagingLocal = resolved
+		}
+	}
+	if _, err := os.Lstat(stagingLocal); err == nil {
+		_ = os.RemoveAll(stagingLocal)
+	}
+	if job.PromotedPath != "" {
+		_, jErr := os.Lstat(storage.PromotionJournalPath(job.PromotedPath, leaseID))
+		_, tErr := os.Lstat(storage.PromotingTempDir(job.PromotedPath, leaseID))
+		if jErr == nil || tErr == nil {
+			storage.CleanupCommittedPromotion(job.PromotedPath, leaseID, job.OutputManifest)
+		}
+	}
+	s.cleanupJobCheckpoints(job.ID, job.OutputManifest)
+}
+
 func (s *Server) finalizePromotion(leaseID int64, workerID string, manifest *types.OutputManifest, destDir string, now time.Time) error {
 	if s.finalizePromotionHook != nil {
 		if err := s.finalizePromotionHook(leaseID); err != nil {
@@ -667,9 +690,7 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 		promoted := ""
 		if job != nil {
 			promoted = job.PromotedPath
-			if promoted != "" {
-				storage.CleanupCommittedPromotion(promoted, leaseID, job.OutputManifest)
-			}
+			s.cleanupCompletedJobArtifacts(job, leaseID)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted_path": promoted})
 		return
@@ -852,24 +873,18 @@ func (s *Server) reconcilePendingPromotions() {
 		}
 	}
 
-	// Retry post-commit cleanup for any completed jobs whose promotion journal remained on disk.
-	if completedJobs, err := s.store.ListJobs(1000); err == nil {
-		for _, j := range completedJobs {
-			if j.Status != types.JobCompleted || j.PromotedPath == "" {
-				continue
-			}
+	// Retry post-commit cleanup for ALL completed jobs (no 1,000-row cap) so leftover journals,
+	// promoting temp dirs, staging dirs, and checkpoints are eventually reclaimed.
+	if completedJobs, err := s.store.ListCompletedJobsWithPromotedPath(); err == nil {
+		for i := range completedJobs {
+			j := &completedJobs[i]
 			var leaseID int64
 			if j.ActiveLeaseID != nil && *j.ActiveLeaseID > 0 {
 				leaseID = *j.ActiveLeaseID
 			} else if j.OutputManifest != nil && j.OutputManifest.LeaseID > 0 {
 				leaseID = j.OutputManifest.LeaseID
 			}
-			if leaseID <= 0 {
-				continue
-			}
-			if _, jErr := os.Lstat(storage.PromotionJournalPath(j.PromotedPath, leaseID)); jErr == nil {
-				storage.CleanupCommittedPromotion(j.PromotedPath, leaseID, j.OutputManifest)
-			}
+			s.cleanupCompletedJobArtifacts(j, leaseID)
 		}
 	}
 }

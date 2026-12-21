@@ -932,6 +932,44 @@ func TestCleanupAndRollbackRemoveStageAndMarkerTmpFiles(t *testing.T) {
 	})
 }
 
+func TestCleanupCommittedPromotionRetainsJournalWhenTempDirRemoveFails(t *testing.T) {
+	base := t.TempDir()
+	dest := filepath.Join(base, "dest_tmp_fault")
+	_ = os.MkdirAll(dest, 0o755)
+	_ = os.WriteFile(filepath.Join(dest, "a.txt"), []byte("final-a"), 0o644)
+	_ = os.WriteFile(filepath.Join(dest, PromotedMarker), []byte("job_id=job_tmp_fault\nlease_id=83\n"), 0o644)
+	promTmp := PromotingTempDir(dest, 83)
+	_ = os.MkdirAll(promTmp, 0o755)
+	_ = os.WriteFile(filepath.Join(promTmp, "junk"), []byte("junk"), 0o644)
+	jPath := PromotionJournalPath(dest, 83)
+	j := `{"job_id":"job_tmp_fault","lease_id":83,"run_token":"tok83","entries":[{"rel_path":"a.txt","existed":false,"stage_rel":"a.txt.columbina_stage_83_tok83"}]}`
+	_ = os.WriteFile(jPath, []byte(j), 0o644)
+
+	origAll := restoreRemoveAllHook
+	defer func() { restoreRemoveAllHook = origAll }()
+	restoreRemoveAllHook = func(path string) error {
+		if path == promTmp {
+			return errors.New("injected temp dir remove error")
+		}
+		return os.RemoveAll(path)
+	}
+
+	m := &types.OutputManifest{JobID: "job_tmp_fault", LeaseID: 83, Kind: "small_http"}
+	CleanupCommittedPromotion(dest, 83, m)
+	if _, err := os.Stat(jPath); err != nil {
+		t.Fatalf("expected journal retained when PromotingTempDir removal fails, err=%v", err)
+	}
+
+	restoreRemoveAllHook = nil
+	CleanupCommittedPromotion(dest, 83, m)
+	if _, err := os.Stat(promTmp); !os.IsNotExist(err) {
+		t.Fatalf("expected PromotingTempDir removed on retry, err=%v", err)
+	}
+	if _, err := os.Stat(jPath); !os.IsNotExist(err) {
+		t.Fatalf("expected journal removed after clean retry, err=%v", err)
+	}
+}
+
 func TestBuildAndVerifyManifestRejectsReservedPromotionNames(t *testing.T) {
 	cases := []string{
 		".columbina_journal_2.json",
