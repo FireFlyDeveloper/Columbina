@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"columbina/internal/types"
@@ -30,8 +31,12 @@ func defaultOSAddress(dataDir string) string {
 }
 
 type unixServer struct {
-	addr string
-	ln   net.Listener
+	addr      string
+	ln        net.Listener
+	mu        sync.Mutex
+	conns     map[net.Conn]struct{}
+	closed    bool
+	closeOnce sync.Once
 }
 
 func listenOS(addr string) (Server, error) {
@@ -47,15 +52,23 @@ func listenOS(addr string) (Server, error) {
 		_ = ln.Close()
 		return nil, err
 	}
-	return &unixServer{addr: addr, ln: ln}, nil
+	return &unixServer{addr: addr, ln: ln, conns: make(map[net.Conn]struct{})}, nil
 }
 
 func (s *unixServer) Addr() string { return s.addr }
 
 func (s *unixServer) Serve(ctx context.Context, handler Handler) error {
+	var connWG sync.WaitGroup
+	defer connWG.Wait()
+
+	ctxDone := make(chan struct{})
+	defer close(ctxDone)
 	go func() {
-		<-ctx.Done()
-		_ = s.Close()
+		select {
+		case <-ctx.Done():
+			_ = s.Close()
+		case <-ctxDone:
+		}
 	}()
 	for {
 		conn, err := s.ln.Accept()
@@ -65,8 +78,23 @@ func (s *unixServer) Serve(ctx context.Context, handler Handler) error {
 			}
 			return err
 		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			_ = conn.Close()
+			return nil
+		}
+		s.conns[conn] = struct{}{}
+		connWG.Add(1)
+		s.mu.Unlock()
 		go func(c net.Conn) {
-			defer c.Close()
+			defer func() {
+				s.mu.Lock()
+				delete(s.conns, c)
+				s.mu.Unlock()
+				_ = c.Close()
+				connWG.Done()
+			}()
 			_ = c.SetDeadline(time.Now().Add(5 * time.Second))
 			handleConn(c, handler)
 		}(conn)
@@ -74,8 +102,24 @@ func (s *unixServer) Serve(ctx context.Context, handler Handler) error {
 }
 
 func (s *unixServer) Close() error {
-	err := s.ln.Close()
-	_ = os.Remove(s.addr)
+	var err error
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		active := make([]net.Conn, 0, len(s.conns))
+		for c := range s.conns {
+			active = append(active, c)
+		}
+		s.mu.Unlock()
+
+		err = s.ln.Close()
+		_ = os.Remove(s.addr)
+		// Unblock idle connections waiting to read a request without cutting off in-flight responses.
+		now := time.Now()
+		for _, c := range active {
+			_ = c.SetReadDeadline(now)
+		}
+	})
 	return err
 }
 

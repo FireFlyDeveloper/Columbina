@@ -107,7 +107,9 @@ func TestStartupRecoveryFinalizesPromotedAndPendingJobs(t *testing.T) {
 		defer cancel2()
 		_ = srv2.Shutdown(ctx2)
 	}()
+	waitForStartupRecovery(t, srv2)
 	waitForStartupCleanup(t, srv2)
+	waitForCleanupDone(t, srv2)
 
 	j1, _ := srv2.Store().GetJob(job1.ID)
 	if j1.Status != types.JobCompleted {
@@ -896,7 +898,9 @@ func TestStartupRecoveryCleansPostCommitBackupsAndAbortedNewFiles(t *testing.T) 
 		defer cancel2()
 		_ = srv2.Shutdown(ctx2)
 	}()
+	waitForStartupRecovery(t, srv2)
 	waitForStartupCleanup(t, srv2)
+	waitForCleanupDone(t, srv2)
 
 	// Verify Case A.
 	jA, _ := srv2.Store().GetJob(jobA.ID)
@@ -1426,7 +1430,9 @@ func TestStartupRecoveryHandlesLegacyV1JournalUpgrade(t *testing.T) {
 		defer cancel2()
 		_ = srv2.Shutdown(ctx2)
 	}()
+	waitForStartupRecovery(t, srv2)
 	waitForStartupCleanup(t, srv2)
+	waitForCleanupDone(t, srv2)
 
 	j1, _ := srv2.Store().GetJob(job1.ID)
 	if j1.Status != types.JobCompleted {
@@ -1925,9 +1931,8 @@ func TestReconcileCompletedCleanupReleasesPromoteMuAndClearsPendingFlag(t *testi
 	srv.cleanupSweepHook = func(jobID string) {
 		if jobID == job.ID {
 			hookFired = true
-			if srv.promoteMu.TryLock() {
+			if srv.tryLockJobPromotion(jobID) {
 				promoteUnlocked = true
-				srv.promoteMu.Unlock()
 			}
 		}
 	}
@@ -2148,6 +2153,15 @@ func TestStartupBindsListenersBeforeSlowCompletedCleanup(t *testing.T) {
 	}
 	if len(pending) != 0 {
 		t.Fatalf("expected 0 jobs pending cleanup, got %d", len(pending))
+	}
+}
+
+func waitForStartupRecovery(t *testing.T, srv *Server) {
+	t.Helper()
+	select {
+	case <-srv.startupRecoveryDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for startupRecoveryDone")
 	}
 }
 
@@ -2421,6 +2435,7 @@ func TestStartupRecoveryOfPromotingJobDoesNotBlockListenersOnCleanup(t *testing.
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for cleanupLoop to start recovery job cleanup")
 	}
+	waitForStartupRecovery(t, srv2)
 
 	if j, _ := srv2.Store().GetJob(job.ID); j == nil || j.Status != types.JobCompleted {
 		t.Fatalf("expected recovery job finalized to JobCompleted before cleanup finished, got %+v", j)
@@ -2439,5 +2454,267 @@ func TestStartupRecoveryOfPromotingJobDoesNotBlockListenersOnCleanup(t *testing.
 	waitForCleanupDone(t, srv2)
 	if _, err := os.Stat(jPath); !os.IsNotExist(err) {
 		t.Fatalf("expected journal deleted after recovery cleanup unblocked, err=%v", err)
+	}
+}
+
+func TestSlowPromotionRecoveryDoesNotBlockStartupLeaseExpiryOrUnrelatedComplete(t *testing.T) {
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "coord")
+	cfg := Config{
+		DataDir:             dataDir,
+		MTLSListen:          "127.0.0.1:0",
+		AdminListen:         "127.0.0.1:0",
+		RetentionDays:       14,
+		SweepInterval:       50 * time.Millisecond,
+		HealthCheckInterval: 50 * time.Millisecond,
+	}
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	tok, _ := srv.Store().CreatePairingToken("slow-rec", 5*time.Minute, now)
+	_ = srv.Store().ConsumePairingTokenAndCreateWorker(tok.Token, &types.Worker{ID: "wrk_sr", Name: "sr", OS: "linux", Arch: "amd64", CertSerial: "sr1", CertPEM: "pem"}, now)
+	slowJob := &types.Job{ID: "job_slow_rec", Family: types.FamilyCIDev, Name: "slow-rec", Spec: json.RawMessage(`{"command":["echo","ok"]}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 1, LeaseDurationSec: 30}}
+	_ = srv.Store().CreateJob(slowJob, now)
+	sl, _, _ := srv.Store().ClaimNextLease("wrk_sr", func(j *types.Job) bool { return j.ID == slowJob.ID }, now)
+
+	dest := filepath.Join(dataDir, "artifacts", slowJob.ID)
+	_ = os.MkdirAll(dest, 0o755)
+	_ = os.WriteFile(filepath.Join(dest, "a.txt"), []byte("final-sr"), 0o644)
+	_ = os.WriteFile(filepath.Join(dest, storage.PromotedMarker), []byte(fmt.Sprintf("job_id=%s\nlease_id=%d\n", slowJob.ID, sl.ID)), 0o644)
+	jPath := storage.PromotionJournalPath(dest, sl.ID)
+	_ = os.WriteFile(jPath, []byte(fmt.Sprintf(`{"job_id":"%s","lease_id":%d,"run_token":"tokSR","entries":[]}`, slowJob.ID, sl.ID)), 0o644)
+	sm := &types.OutputManifest{JobID: slowJob.ID, LeaseID: sl.ID, Kind: "small_http", Entries: []types.ArtifactEntry{{Name: "a.txt", Kind: "small_http", RelPath: "a.txt", SizeBytes: 8, SHA256: "abc"}}}
+	if _, err := srv.Store().BeginPromotion(sl.ID, "wrk_sr", sm, dest, nil, now); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = srv.Shutdown(ctx)
+	cancel()
+
+	srv2, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recEntered := make(chan struct{}, 1)
+	releaseRec := make(chan struct{})
+	var closeOnce sync.Once
+	unlockRec := func() { closeOnce.Do(func() { close(releaseRec) }) }
+	defer unlockRec()
+
+	srv2.beforeRecoveryJobHook = func(jobID string) {
+		if jobID == slowJob.ID {
+			select {
+			case recEntered <- struct{}{}:
+			default:
+			}
+			<-releaseRec
+		}
+	}
+
+	// Start must bind listeners immediately even while recovery is blocked on slowJob.
+	if err := srv2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		unlockRec()
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel2()
+		_ = srv2.Shutdown(ctx2)
+	}()
+
+	select {
+	case <-recEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for recoveryLoop to enter job_slow_rec")
+	}
+
+	// 1. /api/v1/status responds while recovery is blocked.
+	statusResp, err := http.Get("http://" + srv2.AdminAddr() + "/api/v1/status")
+	if err != nil {
+		t.Fatalf("status GET failed while recovery blocked: %v", err)
+	}
+	statusResp.Body.Close()
+	if statusResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK from /api/v1/status, got %d", statusResp.StatusCode)
+	}
+
+	// 2. sweepTicker still expires stale leases while recovery is blocked.
+	expJob := &types.Job{ID: "job_exp_rec", Family: types.FamilyCIDev, Name: "exp", Spec: json.RawMessage(`{"command":["echo","ok"]}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 2, LeaseDurationSec: 1}}
+	_ = srv2.Store().CreateJob(expJob, time.Now().UTC().Add(-10*time.Second))
+	if _, _, err := srv2.Store().ClaimNextLease("wrk_sr", func(j *types.Job) bool { return j.ID == expJob.ID }, time.Now().UTC().Add(-10*time.Second)); err != nil {
+		t.Fatalf("ClaimNextLease expired: %v", err)
+	}
+	expDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(expDeadline) {
+		j, _ := srv2.Store().GetJob(expJob.ID)
+		if j != nil && j.Status == types.JobQueued {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if j, _ := srv2.Store().GetJob(expJob.ID); j == nil || j.Status != types.JobQueued {
+		t.Fatalf("expected stale lease expired while recovery blocked, got %+v", j)
+	}
+
+	// 3. Unrelated job /complete succeeds promptly while job_slow_rec holds only its own per-job lock.
+	tokResp, err := http.Post("http://"+srv2.AdminAddr()+"/api/v1/pairing/tokens", "application/json", strings.NewReader(`{"label":"unrel-w","ttl_minutes":5}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info types.PairingTokenInfo
+	_ = json.NewDecoder(tokResp.Body).Decode(&info)
+	tokResp.Body.Close()
+
+	wDir := filepath.Join(t.TempDir(), "w")
+	paired, err := worker.Pair(context.Background(), "https://"+srv2.MTLSAddr(), info.Token, srv2.CAFingerprint(), wDir, worker.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM, _ := os.ReadFile(paired.CACertPath)
+	certPEM, _ := os.ReadFile(paired.ClientCertPath)
+	keyPEM, _ := os.ReadFile(paired.ClientKeyPath)
+	tlsCfg, err := pki.WorkerMTLSConfig(caPEM, certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{TLSClientConfig: tlsCfg}}
+
+	unrelJob := &types.Job{ID: "job_unrel_comp", Family: types.FamilyCIDev, Name: "unrel", Spec: json.RawMessage(`{"command":["echo","ok"]}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 1, LeaseDurationSec: 30}}
+	_ = srv2.Store().CreateJob(unrelJob, time.Now().UTC())
+	ul, _, err := srv2.Store().ClaimNextLease(paired.WorkerID, func(j *types.Job) bool { return j.ID == unrelJob.ID }, time.Now().UTC())
+	if err != nil || ul == nil {
+		t.Fatalf("ClaimNextLease unrel: %v", err)
+	}
+	upURL := fmt.Sprintf("https://%s/api/v1/worker/leases/%d/artifacts?name=out.txt", srv2.MTLSAddr(), ul.ID)
+	upResp, err := cli.Post(upURL, "application/octet-stream", strings.NewReader("unrel-result"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	upResp.Body.Close()
+	if upResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 Created, got %d", upResp.StatusCode)
+	}
+	unrelStaging := storage.StagingDir(dataDir, unrelJob.ID, ul.ID)
+	unrelManifest, err := storage.BuildManifest(unrelJob.ID, ul.ID, unrelStaging, "small_http", "", filepath.Join(dataDir, "artifacts", unrelJob.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	compBody, _ := json.Marshal(types.CompleteRequest{Manifest: unrelManifest})
+	compURL := fmt.Sprintf("https://%s/api/v1/worker/leases/%d/complete", srv2.MTLSAddr(), ul.ID)
+	compResp, err := cli.Post(compURL, "application/json", bytes.NewReader(compBody))
+	if err != nil {
+		t.Fatalf("expected unrelated /complete to succeed while slowJob recovery blocked: %v", err)
+	}
+	compResp.Body.Close()
+	if compResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK from /complete, got %d", compResp.StatusCode)
+	}
+	if uj, _ := srv2.Store().GetJob(unrelJob.ID); uj == nil || uj.Status != types.JobCompleted {
+		t.Fatalf("expected unrelJob completed, got %+v", uj)
+	}
+
+	unlockRec()
+	waitForStartupRecovery(t, srv2)
+	waitForCleanupDone(t, srv2)
+	if sj, _ := srv2.Store().GetJob(slowJob.ID); sj == nil || sj.Status != types.JobCompleted {
+		t.Fatalf("expected slowJob completed after unblock, got %+v", sj)
+	}
+	if _, err := os.Stat(jPath); !os.IsNotExist(err) {
+		t.Fatalf("expected slowJob journal removed after unblock, err=%v", err)
+	}
+}
+
+func TestShutdownDeadlineReturnsErrorAndDefersStoreClose(t *testing.T) {
+	base := t.TempDir()
+	dataDir := filepath.Join(base, "coord")
+	cfg := Config{
+		DataDir:             dataDir,
+		MTLSListen:          "127.0.0.1:0",
+		AdminListen:         "127.0.0.1:0",
+		RetentionDays:       14,
+		SweepInterval:       time.Hour,
+		HealthCheckInterval: time.Hour,
+	}
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	tok, _ := srv.Store().CreatePairingToken("sd-deadline", 5*time.Minute, now)
+	_ = srv.Store().ConsumePairingTokenAndCreateWorker(tok.Token, &types.Worker{ID: "wrk_sd", Name: "sd", OS: "linux", Arch: "amd64", CertSerial: "sd1", CertPEM: "pem"}, now)
+	job := &types.Job{ID: "job_sd_clean", Family: types.FamilyCIDev, Name: "sd", Spec: json.RawMessage(`{"command":["echo","ok"]}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 1, LeaseDurationSec: 30}}
+	_ = srv.Store().CreateJob(job, now)
+	l, _, _ := srv.Store().ClaimNextLease("wrk_sd", func(j *types.Job) bool { return j.ID == job.ID }, now)
+	dest := filepath.Join(dataDir, "artifacts", job.ID)
+	_ = os.MkdirAll(dest, 0o755)
+	_ = os.WriteFile(filepath.Join(dest, "a.txt"), []byte("final-sd"), 0o644)
+	_ = os.WriteFile(filepath.Join(dest, storage.PromotedMarker), []byte(fmt.Sprintf("job_id=%s\nlease_id=%d\n", job.ID, l.ID)), 0o644)
+	m := &types.OutputManifest{JobID: job.ID, LeaseID: l.ID, Kind: "small_http", Entries: []types.ArtifactEntry{{Name: "a.txt", Kind: "small_http", RelPath: "a.txt", SizeBytes: 8, SHA256: "abc"}}}
+	if _, err := srv.Store().BeginPromotion(l.ID, "wrk_sd", m, dest, nil, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Store().FinalizePromotion(l.ID, "wrk_sd", m, dest, now); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = srv.Shutdown(ctx)
+	cancel()
+
+	srv2, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var closeOnce sync.Once
+	unlock := func() { closeOnce.Do(func() { close(release) }) }
+	defer unlock()
+
+	srv2.cleanupSweepHook = func(jobID string) {
+		if jobID == job.ID {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-release
+		}
+	}
+	if err := srv2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for cleanupSweepHook")
+	}
+
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer shortCancel()
+	sdErr := srv2.Shutdown(shortCtx)
+	if !errors.Is(sdErr, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded from Shutdown, got %v", sdErr)
+	}
+	select {
+	case <-srv2.storeClosedDone:
+		t.Fatal("expected SQLite store NOT to close while cleanup loop is still running")
+	default:
+	}
+
+	unlock()
+	select {
+	case <-srv2.storeClosedDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for deferred store close after cleanup exited")
 	}
 }

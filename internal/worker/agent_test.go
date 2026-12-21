@@ -17,6 +17,7 @@ import (
 
 	"columbina/internal/adapters"
 	"columbina/internal/idle"
+	"columbina/internal/localipc"
 	"columbina/internal/procgroup"
 	"columbina/internal/services"
 	"columbina/internal/storage"
@@ -730,6 +731,75 @@ func TestDelayedAsyncReconcileDoesNotRestartServiceAfterShutdown(t *testing.T) {
 	ag.startEnabledServicesIfIdle(context.Background())
 	if got := host.Registration().HealthStatus; got == "healthy" {
 		t.Fatalf("expected service to stay stopped on direct start post-shutdown, got %q", got)
+	}
+}
+
+func TestShutdownDrainsAcceptedIPCAndRejectsMutatingRequests(t *testing.T) {
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer coordSrv.Close()
+
+	dataDir := t.TempDir()
+	host := services.NewWorkerServiceHost("wrk_ipc_sd", "echo", 0, 2*time.Second, true)
+	cfg := DefaultConfig()
+	cfg.WorkerID = "wrk_ipc_sd"
+	cfg.CoordinatorURL = coordSrv.URL
+	cfg.HeartbeatIntervalSec = 60
+	cfg.IPCAddr = localipc.DefaultAddress(dataDir)
+	ag := &Agent{
+		dataDir:  dataDir,
+		cfg:      cfg,
+		client:   coordSrv.Client(),
+		detector: idle.NewDetector(idle.Options{ThresholdSec: 60, AssumeIdle: true}),
+		svcHosts: map[string]*services.WorkerServiceHost{"echo": host},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- ag.Run(ctx)
+	}()
+
+	// Wait until IPC listener is ready.
+	readyDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(readyDeadline) {
+		if resp, err := localipc.Send(context.Background(), cfg.IPCAddr, types.LocalIPCRequest{Action: "status"}); err == nil && resp.OK {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Send pause/status concurrently with shutdown cancellation.
+	var ipcWG sync.WaitGroup
+	ipcWG.Add(1)
+	go func() {
+		defer ipcWG.Done()
+		_, _ = localipc.Send(context.Background(), cfg.IPCAddr, types.LocalIPCRequest{Action: "pause", Reason: "overlap_sd"})
+	}()
+	time.Sleep(5 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-runDone:
+		if err != nil {
+			t.Fatalf("Agent.Run returned error: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Agent.Run shutdown")
+	}
+	ipcWG.Wait()
+
+	// After shutdown, mutating IPC actions must be rejected while status remains readable.
+	if resp := ag.handleIPC(types.LocalIPCRequest{Action: "resume"}); resp.OK || !strings.Contains(resp.Error, "shutting down") {
+		t.Fatalf("expected mutating IPC rejected during/after shutdown, got %+v", resp)
+	}
+	if resp := ag.handleIPC(types.LocalIPCRequest{Action: "status"}); !resp.OK {
+		t.Fatalf("expected status IPC still readable after shutdown, got %+v", resp)
+	}
+	if got := host.Registration().HealthStatus; got == "healthy" {
+		t.Fatalf("expected service drained after shutdown, got %q", got)
 	}
 }
 

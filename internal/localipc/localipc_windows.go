@@ -49,9 +49,17 @@ func (s *pipeServer) Serve(ctx context.Context, handler Handler) error {
 	if err != nil {
 		return err
 	}
+	var connWG sync.WaitGroup
+	defer connWG.Wait()
+
+	ctxDone := make(chan struct{})
+	defer close(ctxDone)
 	go func() {
-		<-ctx.Done()
-		_ = s.Close()
+		select {
+		case <-ctx.Done():
+			_ = s.Close()
+		case <-ctxDone:
+		}
 	}()
 	for {
 		s.mu.Lock()
@@ -82,11 +90,21 @@ func (s *pipeServer) Serve(ctx context.Context, handler Handler) error {
 			}
 			continue
 		}
+		s.mu.Lock()
+		if s.closed || ctx.Err() != nil {
+			s.mu.Unlock()
+			_ = windows.DisconnectNamedPipe(pipeHandle)
+			_ = windows.CloseHandle(pipeHandle)
+			return nil
+		}
+		connWG.Add(1)
+		s.mu.Unlock()
 		go func(h windows.Handle) {
 			defer func() {
 				_ = windows.FlushFileBuffers(h)
 				_ = windows.DisconnectNamedPipe(h)
 				_ = windows.CloseHandle(h)
+				connWG.Done()
 			}()
 			rw := &pipeReadWriter{h: h}
 			handleConn(rw, handler)

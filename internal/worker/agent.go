@@ -309,19 +309,30 @@ func (a *Agent) Run(ctx context.Context) error {
 		return fmt.Errorf("start local IPC at %s: %w", a.IPCAddr(), err)
 	}
 	a.ipcSrv = ipcSrv
+	ipcDone := make(chan struct{})
 	go func() {
+		defer close(ipcDone)
 		if err := ipcSrv.Serve(ctx, a.handleIPC); err != nil {
 			log.Printf("worker IPC error: %v", err)
 		}
 	}()
-	defer ipcSrv.Close()
+
+	var wg sync.WaitGroup
+	// Strict shutdown order on any exit: mark shuttingDown, cancel ctx, close IPC & wait for all
+	// accepted IPC handlers to exit, preempt active job, drain services, wait loops, then wait svcWG.
+	defer func() {
+		a.shuttingDown.Store(true)
+		cancel()
+		_ = ipcSrv.Close()
+		<-ipcDone
+		a.triggerPreemption("worker_shutdown")
+		a.drainAllServices()
+		wg.Wait()
+		a.svcWG.Wait()
+	}()
 
 	// Start explicitly owner-enabled services (disabled by default!).
 	a.startEnabledServicesIfIdle(ctx)
-	defer func() {
-		a.drainAllServices()
-		a.svcWG.Wait()
-	}()
 
 	// Immediately send initial heartbeat so coordinator sees live capabilities right away.
 	if err := a.sendHeartbeat(ctx); errors.Is(err, ErrRevoked) {
@@ -331,18 +342,12 @@ func (a *Agent) Run(ctx context.Context) error {
 		return nil
 	}
 
-	var wg sync.WaitGroup
 	wg.Add(3)
 	go func() { defer wg.Done(); a.idleWatcherLoop(ctx) }()
 	go func() { defer wg.Done(); a.heartbeatLoop(ctx) }()
 	go func() { defer wg.Done(); a.pollLoop(ctx) }()
 
 	<-ctx.Done()
-	a.shuttingDown.Store(true)
-	a.triggerPreemption("worker_shutdown")
-	a.drainAllServices()
-	wg.Wait()
-	a.svcWG.Wait()
 	return nil
 }
 
@@ -432,6 +437,9 @@ func (a *Agent) spawnAsyncServiceReconcile() {
 }
 
 func (a *Agent) handleIPC(req types.LocalIPCRequest) types.LocalIPCResponse {
+	if a.shuttingDown.Load() && req.Action != "status" {
+		return types.LocalIPCResponse{OK: false, Error: "worker is shutting down"}
+	}
 	switch req.Action {
 	case "status":
 		return a.buildIPCStatus("ok")

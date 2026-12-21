@@ -54,6 +54,11 @@ type Config struct {
 	LocalWorkerMaxCPUPercent int
 }
 
+type jobLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // Server hosts both the mTLS worker control-plane server and the local admin/dashboard server.
 type Server struct {
 	cfg         Config
@@ -71,15 +76,23 @@ type Server struct {
 	bgCtx                    context.Context
 	bgCancel                 context.CancelFunc
 	bgDone                   chan struct{}
+	startupRecoveryDone      chan struct{}
+	recoveryWake             chan struct{}
+	recoveryDone             chan struct{}
 	startupCleanupDone       chan struct{}
 	cleanupWake              chan struct{}
 	cleanupDone              chan struct{}
+	storeCloseOnce           sync.Once
+	storeCloseErr            error
+	storeClosedDone          chan struct{}
 	localMu                  sync.Mutex
 	localCancel              context.CancelFunc
 	localDone                chan struct{}
-	promoteMu                sync.Mutex
+	jobLocksMu               sync.Mutex
+	jobLocks                 map[string]*jobLockEntry
 	cleanupMu                sync.Mutex
 	cleanupSweepHook         func(jobID string)
+	beforeRecoveryJobHook    func(jobID string)
 	beforeBeginPromotionHook func(leaseID int64)
 	finalizePromotionHook    func(leaseID int64) error
 }
@@ -158,10 +171,13 @@ func New(cfg Config) (*Server, error) {
 		mapper:   storage.NewPathMapper(cfg.SharedMounts),
 		registry: adapters.NewDefaultRegistry(),
 		svcMgr:   services.NewManager(st),
-		stopCh:      make(chan struct{}),
-		cleanupWake: make(chan struct{}, 1),
-		bgCtx:       bgCtx,
-		bgCancel:    bgCancel,
+		stopCh:          make(chan struct{}),
+		recoveryWake:    make(chan struct{}, 1),
+		cleanupWake:     make(chan struct{}, 1),
+		storeClosedDone: make(chan struct{}),
+		jobLocks:        make(map[string]*jobLockEntry),
+		bgCtx:           bgCtx,
+		bgCancel:        bgCancel,
 	}
 	s.mtlsSrv = &http.Server{
 		Addr:      cfg.MTLSListen,
@@ -187,13 +203,65 @@ func (s *Server) CAFingerprint() string { return s.ca.Fingerprint }
 // Store exposes the underlying SQLite store (for integration tests/maintenance).
 func (s *Server) Store() *store.Store { return s.store }
 
-// Start binds both listeners, reconciles any interrupted two-phase promotions, and starts
-// background lease sweeper, log pruner, and health checker.
-func (s *Server) Start() error {
-	// Settle only interrupted JobPromoting rows synchronously before binding listeners.
-	// Historical cleanup_pending work runs right away in backgroundLoops so large upgrades never block startup.
-	s.reconcilePendingPromotionsOnly()
+func (s *Server) lockJobPromotion(jobID string) func() {
+	s.jobLocksMu.Lock()
+	ent, ok := s.jobLocks[jobID]
+	if !ok {
+		ent = &jobLockEntry{}
+		s.jobLocks[jobID] = ent
+	}
+	ent.refs++
+	s.jobLocksMu.Unlock()
 
+	ent.mu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			ent.mu.Unlock()
+			s.releaseJobLock(jobID, ent)
+		})
+	}
+}
+
+func (s *Server) releaseJobLock(jobID string, ent *jobLockEntry) {
+	s.jobLocksMu.Lock()
+	ent.refs--
+	if ent.refs == 0 && s.jobLocks[jobID] == ent {
+		delete(s.jobLocks, jobID)
+	}
+	s.jobLocksMu.Unlock()
+}
+
+func (s *Server) tryLockJobPromotion(jobID string) bool {
+	s.jobLocksMu.Lock()
+	ent, ok := s.jobLocks[jobID]
+	if !ok {
+		s.jobLocksMu.Unlock()
+		return true
+	}
+	ent.refs++
+	s.jobLocksMu.Unlock()
+
+	locked := ent.mu.TryLock()
+	if locked {
+		ent.mu.Unlock()
+	}
+	s.releaseJobLock(jobID, ent)
+	return locked
+}
+
+func (s *Server) closeStoreOnce() error {
+	s.storeCloseOnce.Do(func() {
+		s.storeCloseErr = s.store.Close()
+		if s.storeClosedDone != nil {
+			close(s.storeClosedDone)
+		}
+	})
+	return s.storeCloseErr
+}
+
+// Start binds both listeners and starts background lease sweeper, recovery, cleanup, log pruner, and health checker.
+func (s *Server) Start() error {
 	mtlsLn, err := net.Listen("tcp", s.cfg.MTLSListen)
 	if err != nil {
 		return fmt.Errorf("listen mTLS %s: %w", s.cfg.MTLSListen, err)
@@ -218,12 +286,18 @@ func (s *Server) Start() error {
 		}
 	}()
 
+	s.startupRecoveryDone = make(chan struct{})
+	s.recoveryDone = make(chan struct{})
 	s.startupCleanupDone = make(chan struct{})
 	s.cleanupDone = make(chan struct{})
 	s.bgDone = make(chan struct{})
 	go func() {
 		defer close(s.bgDone)
 		s.backgroundLoops()
+	}()
+	go func() {
+		defer close(s.recoveryDone)
+		s.recoveryLoop()
 	}()
 	go func() {
 		defer close(s.cleanupDone)
@@ -236,6 +310,7 @@ func (s *Server) Start() error {
 }
 
 // Shutdown gracefully stops the local fallback worker, HTTP servers, background loops, and closes SQLite.
+// If ctx expires before background loops exit, Shutdown returns ctx.Err() and defers closing SQLite until they exit.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.stopLocalWorker()
 	s.stopOnce.Do(func() {
@@ -246,26 +321,63 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	})
 	err1 := s.mtlsSrv.Shutdown(ctx)
 	err2 := s.adminSrv.Shutdown(ctx)
-	if s.bgDone != nil {
+
+	var waitErr error
+	timedOut := false
+	for _, done := range []chan struct{}{s.bgDone, s.recoveryDone, s.cleanupDone} {
+		if done == nil {
+			continue
+		}
 		select {
-		case <-s.bgDone:
+		case <-done:
 		case <-ctx.Done():
+			timedOut = true
+			if waitErr == nil {
+				waitErr = ctx.Err()
+			}
 		}
 	}
-	if s.cleanupDone != nil {
+	if timedOut {
+		bgDone := s.bgDone
+		recDone := s.recoveryDone
+		cleanDone := s.cleanupDone
+		go func() {
+			for _, done := range []chan struct{}{bgDone, recDone, cleanDone} {
+				if done != nil {
+					<-done
+				}
+			}
+			_ = s.closeStoreOnce()
+		}()
+		return errors.Join(err1, err2, waitErr)
+	}
+	err3 := s.closeStoreOnce()
+	return errors.Join(err1, err2, err3)
+}
+
+func (s *Server) triggerPromotionRecovery() {
+	if s.recoveryWake == nil {
+		return
+	}
+	select {
+	case s.recoveryWake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Server) recoveryLoop() {
+	s.reconcilePendingPromotionsOnly(s.bgCtx)
+	if s.startupRecoveryDone != nil {
+		close(s.startupRecoveryDone)
+	}
+	for {
 		select {
-		case <-s.cleanupDone:
-		case <-ctx.Done():
+		case <-s.stopCh:
+			return
+		case <-s.recoveryWake:
+			s.reconcilePendingPromotionsOnly(s.bgCtx)
 		}
 	}
-	err3 := s.store.Close()
-	if err1 != nil {
-		return err1
-	}
-	if err2 != nil {
-		return err2
-	}
-	return err3
 }
 
 func (s *Server) triggerCompletedCleanup() {
@@ -317,9 +429,10 @@ func (s *Server) backgroundLoops() {
 	}
 }
 
-// SweepOnce reconciles pending promotions, expires stale leases, and cleans staging directories.
+// SweepOnce triggers promotion recovery and completed-job cleanup asynchronously,
+// expires stale leases, and cleans staging directories.
 func (s *Server) SweepOnce(now time.Time) int {
-	s.reconcilePendingPromotionsOnly()
+	s.triggerPromotionRecovery()
 	s.triggerCompletedCleanup()
 	staleStaging, count, err := s.store.ExpireStaleLeases(now)
 	if err != nil {
@@ -803,14 +916,27 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 		return
 	}
 
-	s.promoteMu.Lock()
-	promoteLocked := true
-	unlockPromote := func() {
-		if promoteLocked {
-			promoteLocked = false
-			s.promoteMu.Unlock()
+	// Pre-check to resolve job ID for per-job promotion locking (also handles already-completed fast path).
+	_, jobHint, err := s.store.ValidateLeaseForCompletion(leaseID, worker.ID, time.Now().UTC())
+	if errors.Is(err, store.ErrAlreadyCompleted) {
+		promoted := ""
+		if jobHint != nil {
+			promoted = jobHint.PromotedPath
 		}
+		s.triggerCompletedCleanup()
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted_path": promoted})
+		return
 	}
+	if err != nil || jobHint == nil {
+		msg := "stale lease"
+		if err != nil {
+			msg = err.Error()
+		}
+		writeJSON(w, http.StatusConflict, map[string]string{"error": msg})
+		return
+	}
+
+	unlockPromote := s.lockJobPromotion(jobHint.ID)
 	defer unlockPromote()
 
 	// Allow completion retries for active, promoting, and already-completed leases owned by worker.
@@ -949,16 +1075,24 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted_path": destDir})
 }
 
-func (s *Server) reconcilePendingPromotionsOnly() {
-	s.promoteMu.Lock()
+func (s *Server) reconcilePendingPromotionsOnly(ctx context.Context) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
 	pending, err := s.store.ListPendingPromotions()
 	if err != nil {
-		s.promoteMu.Unlock()
 		log.Printf("list pending promotions error: %v", err)
 		return
 	}
 	didFinalize := false
 	for _, p := range pending {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
+		unlock := s.lockJobPromotion(p.JobID)
+		if s.beforeRecoveryJobHook != nil {
+			s.beforeRecoveryJobHook(p.JobID)
+		}
 		stagingLocal := storage.StagingDir(s.cfg.DataDir, p.JobID, p.LeaseID)
 		if p.Manifest != nil && p.Manifest.Kind == "shared_storage" && p.Manifest.StagingLogical != "" {
 			if _, resolved, _, rErr := s.mapper.Resolve(p.Manifest.StagingLogical); rErr == nil {
@@ -969,10 +1103,12 @@ func (s *Server) reconcilePendingPromotionsOnly() {
 		if mJob, mLease, ok := storage.ReadPromotionMarker(p.PromotedPath); ok && mJob == p.JobID && mLease == p.LeaseID {
 			if err := s.finalizePromotion(p.LeaseID, p.WorkerID, p.Manifest, p.PromotedPath, now); err != nil {
 				log.Printf("recovery finalize promotion failed for job=%s lease=%d: %v", p.JobID, p.LeaseID, err)
+				unlock()
 				continue
 			}
 			didFinalize = true
 			log.Printf("recovery finalized promoted job=%s lease=%d", p.JobID, p.LeaseID)
+			unlock()
 			continue
 		}
 		if p.Manifest != nil && storage.VerifyManifest(stagingLocal, p.Manifest) == nil {
@@ -980,26 +1116,30 @@ func (s *Server) reconcilePendingPromotionsOnly() {
 				// Output is now published; NEVER fall through to AbortPromotion if DB finalization fails.
 				if fErr := s.finalizePromotion(p.LeaseID, p.WorkerID, p.Manifest, p.PromotedPath, now); fErr != nil {
 					log.Printf("recovery finalize after promotion failed for job=%s lease=%d: %v", p.JobID, p.LeaseID, fErr)
+					unlock()
 					continue
 				}
 				didFinalize = true
 				log.Printf("recovery promoted and finalized job=%s lease=%d", p.JobID, p.LeaseID)
+				unlock()
 				continue
 			}
 			if mJob, mLease, ok := storage.ReadPromotionMarker(p.PromotedPath); ok && mJob == p.JobID && mLease == p.LeaseID {
 				log.Printf("recovery marker present after promote error for job=%s lease=%d; keeping JobPromoting", p.JobID, p.LeaseID)
+				unlock()
 				continue
 			}
 		}
 		if rbErr := storage.RestoreAbortedPromotion(p.PromotedPath, p.LeaseID, p.Manifest); rbErr != nil {
 			log.Printf("recovery rollback incomplete for job=%s lease=%d; keeping JobPromoting: %v", p.JobID, p.LeaseID, rbErr)
+			unlock()
 			continue
 		}
 		if err := s.store.AbortPromotion(p.LeaseID, "coordinator_recovery", "incomplete promotion aborted during startup recovery", true, now); err != nil {
 			log.Printf("recovery abort promotion failed for job=%s lease=%d: %v", p.JobID, p.LeaseID, err)
 		}
+		unlock()
 	}
-	s.promoteMu.Unlock()
 
 	if didFinalize {
 		s.triggerCompletedCleanup()
@@ -1007,8 +1147,8 @@ func (s *Server) reconcilePendingPromotionsOnly() {
 }
 
 func (s *Server) reconcilePendingPromotions() {
-	s.reconcilePendingPromotionsOnly()
-	// Run completed-job cleanup outside promoteMu using O(dirty) cleanup_pending rows.
+	s.reconcilePendingPromotionsOnly(s.bgCtx)
+	// Run completed-job cleanup outside job promotion locks using O(dirty) cleanup_pending rows.
 	s.reconcileCompletedCleanup(s.bgCtx)
 }
 
