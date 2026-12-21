@@ -69,6 +69,7 @@ type Controller struct {
 	workerCan   context.CancelFunc
 	workerDn    chan error
 	workerIPC   string
+	stopTimeout time.Duration
 	httpSrv     *http.Server
 	boundAddr   string
 	appCtx      context.Context
@@ -412,7 +413,11 @@ func (c *Controller) stopWorkerLocked() error {
 	c.mu.Lock()
 	cancel := c.workerCan
 	done := c.workerDn
+	timeout := c.stopTimeout
 	c.mu.Unlock()
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
 	if cancel == nil {
 		return nil
 	}
@@ -420,7 +425,8 @@ func (c *Controller) stopWorkerLocked() error {
 	if done != nil {
 		select {
 		case <-done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(timeout):
+			return errors.New("timed out waiting for worker to stop")
 		}
 	}
 	return nil
@@ -581,7 +587,16 @@ func (c *Controller) handleWorkerPair(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
 	}
-	cfg := worker.DefaultConfig()
+	cfg, err := worker.LoadConfig(c.workerDir())
+	if err != nil {
+		cfg = worker.DefaultConfig()
+	}
+	// Reset stale identity/cert paths while preserving pre-saved owner consent and resource limits.
+	cfg.WorkerID = ""
+	cfg.CertSerial = ""
+	cfg.CACertPath = ""
+	cfg.ClientCertPath = ""
+	cfg.ClientKeyPath = ""
 	if strings.TrimSpace(body.WorkerName) != "" {
 		cfg.WorkerName = strings.TrimSpace(body.WorkerName)
 	}
@@ -814,7 +829,11 @@ func (c *Controller) handleWorkerConfig(w http.ResponseWriter, r *http.Request) 
 	wasRunning := c.workerAg != nil
 	c.mu.Unlock()
 	if wasRunning && c.isWorkerPaired() {
-		_ = c.stopWorkerLocked()
+		if err := c.stopWorkerLocked(); err != nil {
+			c.workerOpMu.Unlock()
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "saved, restart failed: " + err.Error()})
+			return
+		}
 		if err := c.startWorkerLocked(); err != nil {
 			c.workerOpMu.Unlock()
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "saved, restart failed: " + err.Error()})

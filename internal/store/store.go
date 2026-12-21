@@ -920,6 +920,34 @@ func (s *Store) ValidateActiveLease(leaseID int64, workerID string, now time.Tim
 	return l, j, nil
 }
 
+// ValidateLeaseForCompletion allows completion retries for active, promoting, and already-completed
+// leases belonging to workerID. Already-completed leases return ErrAlreadyCompleted so callers can
+// respond idempotently with 200 OK.
+func (s *Store) ValidateLeaseForCompletion(leaseID int64, workerID string, now time.Time) (*types.Lease, *types.Job, error) {
+	l, err := s.GetLease(leaseID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if l.WorkerID != workerID {
+		return nil, nil, ErrStaleLease
+	}
+	j, err := s.GetJob(l.JobID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if l.State == types.LeaseCompleted && j.Status == types.JobCompleted {
+		return l, j, ErrAlreadyCompleted
+	}
+	if l.State == types.LeasePromoting && j.ActiveLeaseID != nil && *j.ActiveLeaseID == leaseID && j.Status == types.JobPromoting {
+		return l, j, nil
+	}
+	if l.State == types.LeaseActive && l.ExpiresAt.After(now.UTC()) && j.ActiveLeaseID != nil && *j.ActiveLeaseID == leaseID &&
+		(j.Status == types.JobLeased || j.Status == types.JobRunning) {
+		return l, j, nil
+	}
+	return nil, nil, ErrStaleLease
+}
+
 // HeartbeatLease renews an active lease and persists optional checkpoints and logs.
 func (s *Store) HeartbeatLease(leaseID int64, workerID string, checkpoint json.RawMessage, logs []types.LogChunk, now time.Time) (expiresAt time.Time, cancel bool, err error) {
 	tx, err := s.db.Begin()

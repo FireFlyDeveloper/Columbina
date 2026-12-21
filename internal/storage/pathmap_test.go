@@ -154,3 +154,37 @@ func TestPromoteRecoverableIdempotentAndCrashSafe(t *testing.T) {
 		t.Fatalf("expected ErrAlreadyPromoted for different lease, got %v", err)
 	}
 }
+
+func TestPromoteNonEmptyDestinationRollbackOnFailure(t *testing.T) {
+	base := t.TempDir()
+	staging := StagingDir(base, "job_rb", 9)
+	if err := os.MkdirAll(staging, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(staging, "a.txt"), []byte("artifact-a"), 0o644)
+	_ = os.WriteFile(filepath.Join(staging, "b.txt"), []byte("artifact-b"), 0o644)
+
+	dest := filepath.Join(base, "dest_nonempty")
+	if err := os.MkdirAll(filepath.Join(dest, "b.txt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dest, "existing.txt"), []byte("keep-me"), 0o644)
+
+	manifest, err := BuildManifest("job_rb", 9, staging, "small_http", "", dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := PromoteRecoverable(staging, dest, manifest); err == nil {
+		t.Fatal("expected promotion failure when b.txt collides with directory")
+	}
+	if _, err := os.Stat(filepath.Join(dest, "a.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected a.txt rolled back on failure, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, PromotedMarker)); !os.IsNotExist(err) {
+		t.Fatalf("expected no promotion marker after rollback, err=%v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dest, "existing.txt"))
+	if err != nil || string(got) != "keep-me" {
+		t.Fatalf("expected existing unrelated file untouched, got %q err=%v", string(got), err)
+	}
+}

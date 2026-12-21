@@ -2,7 +2,9 @@ package adapters
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -25,8 +27,22 @@ type DataBatchSpec struct {
 }
 
 type dataBatchCheckpoint struct {
-	LastFileIndex int            `json:"last_file_index"`
-	Counts        map[string]int `json:"counts,omitempty"`
+	LastFileIndex    int            `json:"last_file_index"`
+	InputFingerprint string         `json:"input_fingerprint,omitempty"`
+	Counts           map[string]int `json:"counts,omitempty"`
+}
+
+func fingerprintInputFiles(baseDir string, files []string) (string, error) {
+	h := sha256.New()
+	for _, f := range files {
+		info, err := os.Stat(f)
+		if err != nil {
+			return "", err
+		}
+		rel, _ := filepath.Rel(baseDir, f)
+		_, _ = fmt.Fprintf(h, "%s|%d|%d\n", filepath.ToSlash(rel), info.Size(), info.ModTime().UTC().UnixNano())
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // DataBatchAdapter executes deterministic repeat-safe batch jobs with lease-fenced output promotion.
@@ -84,21 +100,34 @@ func (a *DataBatchAdapter) Run(ctx context.Context, ec *ExecutionContext) (*RunR
 		if err != nil {
 			return nil, err
 		}
+		inputFP, err := fingerprintInputFiles(inLocal, files)
+		if err != nil {
+			return nil, err
+		}
 		counts := make(map[string]int)
 		var cp dataBatchCheckpoint
 		startIdx := 0
 		if len(ec.Job.Checkpoint) > 0 {
-			if err := json.Unmarshal(ec.Job.Checkpoint, &cp); err == nil && cp.LastFileIndex > 0 && cp.LastFileIndex <= len(files) && cp.Counts != nil {
+			if err := json.Unmarshal(ec.Job.Checkpoint, &cp); err == nil &&
+				cp.InputFingerprint == inputFP &&
+				cp.LastFileIndex > 0 &&
+				cp.LastFileIndex <= len(files) &&
+				cp.Counts != nil {
 				counts = cp.Counts
 				startIdx = cp.LastFileIndex
 				ec.logf("stdout", "resuming data_batch word_index from file %d/%d", startIdx, len(files))
 			} else {
+				if cp.InputFingerprint != "" && cp.InputFingerprint != inputFP {
+					ec.logf("stdout", "data_batch inputs changed since checkpoint; restarting from file 0")
+				}
 				cp = dataBatchCheckpoint{}
 			}
 		}
+		cp.InputFingerprint = inputFP
 		for i := startIdx; i < len(files); i++ {
 			f := files[i]
 			if ec.yielded() {
+				cp.InputFingerprint = inputFP
 				cp.Counts = counts
 				cpBytes, _ := json.Marshal(cp)
 				_ = ec.saveCheckpoint(cp)
@@ -112,6 +141,7 @@ func (a *DataBatchAdapter) Run(ctx context.Context, ec *ExecutionContext) (*RunR
 				counts[w]++
 			}
 			cp.LastFileIndex = i + 1
+			cp.InputFingerprint = inputFP
 			cp.Counts = counts
 			_ = ec.saveCheckpoint(cp)
 			if ec.ProgressFunc != nil && len(files) > 0 {

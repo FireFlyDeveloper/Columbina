@@ -66,10 +66,12 @@ type Server struct {
 	adminSrv    *http.Server
 	mtlsAddr    string
 	adminAddr   string
-	stopCh      chan struct{}
-	localMu     sync.Mutex
-	localCancel context.CancelFunc
-	localDone   chan struct{}
+	stopCh                chan struct{}
+	localMu               sync.Mutex
+	localCancel           context.CancelFunc
+	localDone             chan struct{}
+	promoteMu             sync.Mutex
+	finalizePromotionHook func(leaseID int64) error
 }
 
 // New initializes the local CA, verifies SQLite locality, opens SQLite, and constructs the coordinator server.
@@ -247,8 +249,9 @@ func (s *Server) backgroundLoops() {
 	}
 }
 
-// SweepOnce expires stale leases and garbage-collects their staging directories.
+// SweepOnce reconciles pending promotions, expires stale leases, and cleans staging directories.
 func (s *Server) SweepOnce(now time.Time) int {
+	s.reconcilePendingPromotions()
 	staleStaging, count, err := s.store.ExpireStaleLeases(now)
 	if err != nil {
 		log.Printf("lease sweep error: %v", err)
@@ -572,6 +575,15 @@ func (s *Server) handleLeaseFail(w http.ResponseWriter, r *http.Request, worker 
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (s *Server) finalizePromotion(leaseID int64, workerID string, manifest *types.OutputManifest, destDir string, now time.Time) error {
+	if s.finalizePromotionHook != nil {
+		if err := s.finalizePromotionHook(leaseID); err != nil {
+			return err
+		}
+	}
+	return s.store.FinalizePromotion(leaseID, workerID, manifest, destDir, now)
+}
+
 func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, worker *types.Worker) {
 	leaseID, err := parseLeaseID(r)
 	if err != nil {
@@ -584,14 +596,26 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 		return
 	}
 	now := time.Now().UTC()
-	// Lease fencing validation BEFORE touching destination paths!
-	lease, job, err := s.store.ValidateActiveLease(leaseID, worker.ID, now)
+	// Allow completion retries for active, promoting, and already-completed leases owned by worker.
+	lease, job, err := s.store.ValidateLeaseForCompletion(leaseID, worker.ID, now)
+	if errors.Is(err, store.ErrAlreadyCompleted) {
+		promoted := ""
+		if job != nil {
+			promoted = job.PromotedPath
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted_path": promoted})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
 
-	if req.Manifest == nil {
+	manifest := req.Manifest
+	if manifest == nil && lease.State == types.LeasePromoting && job.OutputManifest != nil {
+		manifest = job.OutputManifest
+	}
+	if manifest == nil {
 		if err := s.store.CompleteLease(leaseID, worker.ID, nil, "", req.Logs, now); err != nil {
 			if errors.Is(err, store.ErrStaleLease) {
 				writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
@@ -606,8 +630,8 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 
 	var stagingLocal string
 	var destDir string
-	if req.Manifest.Kind == "shared_storage" && req.Manifest.StagingLogical != "" && req.Manifest.DestinationDir != "" {
-		_, resolved, _, err := s.mapper.Resolve(req.Manifest.StagingLogical)
+	if manifest.Kind == "shared_storage" && manifest.StagingLogical != "" && manifest.DestinationDir != "" {
+		_, resolved, _, err := s.mapper.Resolve(manifest.StagingLogical)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "resolve staging logical path: " + err.Error()})
 			return
@@ -619,11 +643,14 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 			return
 		}
 		stagingLocal = resolved
-		destDir = req.Manifest.DestinationDir
+		destDir = manifest.DestinationDir
 	} else {
 		stagingLocal = storage.StagingDir(s.cfg.DataDir, job.ID, lease.ID)
 		destDir = filepath.Join(s.cfg.DataDir, "artifacts", job.ID)
 	}
+
+	s.promoteMu.Lock()
+	defer s.promoteMu.Unlock()
 
 	// Pre-flight checks before entering DB promoting state.
 	if err := storage.CheckDestinationPromotable(destDir, job.ID, lease.ID); err != nil {
@@ -637,14 +664,14 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 	mJob, mLease, hasMarker := storage.ReadPromotionMarker(destDir)
 	alreadyPromotedThisLease := hasMarker && mJob == job.ID && mLease == lease.ID
 	if !alreadyPromotedThisLease {
-		if err := storage.VerifyManifest(stagingLocal, req.Manifest); err != nil {
+		if err := storage.VerifyManifest(stagingLocal, manifest); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "atomic promotion failed: " + err.Error()})
 			return
 		}
 	}
 
 	// Phase 1: commit JobPromoting/LeasePromoting BEFORE touching destDir.
-	if _, err := s.store.BeginPromotion(leaseID, worker.ID, req.Manifest, destDir, req.Logs, now); err != nil {
+	if _, err := s.store.BeginPromotion(leaseID, worker.ID, manifest, destDir, req.Logs, now); err != nil {
 		if errors.Is(err, store.ErrAlreadyCompleted) {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted_path": destDir})
 			return
@@ -658,9 +685,11 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 	}
 
 	// Phase 2: crash-safe, idempotent promotion (keeps stagingDir until DB finalizes).
-	if err := storage.PromoteRecoverable(stagingLocal, destDir, req.Manifest); err != nil {
-		_ = os.RemoveAll(storage.PromotingTempDir(destDir, lease.ID))
-		_ = s.store.AbortPromotion(leaseID, "coordinator", "atomic promotion failed: "+err.Error(), true, time.Now().UTC())
+	if err := storage.PromoteRecoverable(stagingLocal, destDir, manifest); err != nil {
+		if mJob2, mLease2, ok2 := storage.ReadPromotionMarker(destDir); !ok2 || mJob2 != job.ID || mLease2 != lease.ID {
+			_ = os.RemoveAll(storage.PromotingTempDir(destDir, lease.ID))
+			_ = s.store.AbortPromotion(leaseID, "coordinator", "atomic promotion failed: "+err.Error(), true, time.Now().UTC())
+		}
 		code := http.StatusBadRequest
 		if errors.Is(err, storage.ErrAlreadyPromoted) {
 			code = http.StatusConflict
@@ -670,7 +699,7 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 	}
 
 	// Phase 3: finalize DB completion and only then delete stagingDir.
-	if err := s.store.FinalizePromotion(leaseID, worker.ID, req.Manifest, destDir, time.Now().UTC()); err != nil {
+	if err := s.finalizePromotion(leaseID, worker.ID, manifest, destDir, time.Now().UTC()); err != nil {
 		if errors.Is(err, store.ErrStaleLease) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 			return
@@ -683,6 +712,9 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 }
 
 func (s *Server) reconcilePendingPromotions() {
+	s.promoteMu.Lock()
+	defer s.promoteMu.Unlock()
+
 	pending, err := s.store.ListPendingPromotions()
 	if err != nil {
 		log.Printf("list pending promotions error: %v", err)
@@ -697,7 +729,7 @@ func (s *Server) reconcilePendingPromotions() {
 		}
 		now := time.Now().UTC()
 		if mJob, mLease, ok := storage.ReadPromotionMarker(p.PromotedPath); ok && mJob == p.JobID && mLease == p.LeaseID {
-			if err := s.store.FinalizePromotion(p.LeaseID, p.WorkerID, p.Manifest, p.PromotedPath, now); err != nil {
+			if err := s.finalizePromotion(p.LeaseID, p.WorkerID, p.Manifest, p.PromotedPath, now); err != nil {
 				log.Printf("recovery finalize promotion failed for job=%s lease=%d: %v", p.JobID, p.LeaseID, err)
 				continue
 			}
@@ -707,11 +739,18 @@ func (s *Server) reconcilePendingPromotions() {
 		}
 		if p.Manifest != nil && storage.VerifyManifest(stagingLocal, p.Manifest) == nil {
 			if err := storage.PromoteRecoverable(stagingLocal, p.PromotedPath, p.Manifest); err == nil {
-				if fErr := s.store.FinalizePromotion(p.LeaseID, p.WorkerID, p.Manifest, p.PromotedPath, now); fErr == nil {
-					_ = os.RemoveAll(stagingLocal)
-					log.Printf("recovery promoted and finalized job=%s lease=%d", p.JobID, p.LeaseID)
+				// Output is now published; NEVER fall through to AbortPromotion if DB finalization fails.
+				if fErr := s.finalizePromotion(p.LeaseID, p.WorkerID, p.Manifest, p.PromotedPath, now); fErr != nil {
+					log.Printf("recovery finalize after promotion failed for job=%s lease=%d: %v", p.JobID, p.LeaseID, fErr)
 					continue
 				}
+				_ = os.RemoveAll(stagingLocal)
+				log.Printf("recovery promoted and finalized job=%s lease=%d", p.JobID, p.LeaseID)
+				continue
+			}
+			if mJob, mLease, ok := storage.ReadPromotionMarker(p.PromotedPath); ok && mJob == p.JobID && mLease == p.LeaseID {
+				log.Printf("recovery marker present after promote error for job=%s lease=%d; keeping JobPromoting", p.JobID, p.LeaseID)
+				continue
 			}
 		}
 		_ = os.RemoveAll(storage.PromotingTempDir(p.PromotedPath, p.LeaseID))

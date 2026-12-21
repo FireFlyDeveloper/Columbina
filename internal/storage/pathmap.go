@@ -466,22 +466,51 @@ func stageAndPublish(stagingDir, destDir string, manifest *types.OutputManifest)
 		}
 	}
 
-	// Non-empty destination (or unremovable mountpoint): move entries into place, then marker last.
+	// Non-empty destination (or unremovable mountpoint): stage all entries beside their final names
+	// first, then rename them into place with rollback on failure, committing the marker last.
+	type stagedMove struct {
+		staged string
+		dst    string
+	}
+	moves := make([]stagedMove, 0, len(manifest.Entries))
+	cleanupStaged := func() {
+		for _, mv := range moves {
+			_ = os.Remove(mv.staged)
+		}
+	}
 	for _, entry := range manifest.Entries {
 		src := filepath.Join(publishTmp, filepath.FromSlash(entry.RelPath))
 		dst := filepath.Join(absDest, filepath.FromSlash(entry.RelPath))
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			cleanupStaged()
 			return fmt.Errorf("create artifact parent dir: %w", err)
 		}
-		if err := os.Rename(src, dst); err != nil {
-			if cpErr := copyAndAtomicRename(src, dst); cpErr != nil {
-				return fmt.Errorf("promote %q: rename=%v fallback=%v", entry.RelPath, err, cpErr)
-			}
+		staged := dst + fmt.Sprintf(".columbina_stage_%d", manifest.LeaseID)
+		if err := copyAndAtomicRename(src, staged); err != nil {
+			cleanupStaged()
+			return fmt.Errorf("stage %q into destination: %w", entry.RelPath, err)
 		}
+		moves = append(moves, stagedMove{staged: staged, dst: dst})
+	}
+
+	var published []string
+	rollback := func() {
+		for _, p := range published {
+			_ = os.Remove(p)
+		}
+		cleanupStaged()
+	}
+	for _, mv := range moves {
+		if err := os.Rename(mv.staged, mv.dst); err != nil {
+			rollback()
+			return fmt.Errorf("promote %q: %w", mv.dst, err)
+		}
+		published = append(published, mv.dst)
 	}
 	dstMarker := filepath.Join(absDest, PromotedMarker)
 	if err := os.Rename(tmpMarker, dstMarker); err != nil {
 		if cpErr := copyAndAtomicRename(tmpMarker, dstMarker); cpErr != nil {
+			rollback()
 			return fmt.Errorf("commit promoted marker: rename=%v fallback=%v", err, cpErr)
 		}
 	}

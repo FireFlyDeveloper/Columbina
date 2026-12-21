@@ -2,8 +2,12 @@ package adapters
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash"
 	"io"
 	"os"
 	"os/exec"
@@ -27,9 +31,31 @@ type MediaSpec struct {
 }
 
 type mediaCheckpoint struct {
+	LeaseID         int64  `json:"lease_id,omitempty"`
+	PartFile        string `json:"part_file,omitempty"`
 	ChunksCompleted int    `json:"chunks_completed"`
 	BytesWritten    int64  `json:"bytes_written"`
 	PartialSHA256   string `json:"partial_sha256,omitempty"`
+}
+
+func cloneSHA256Hex(h hash.Hash) string {
+	m, ok := h.(encoding.BinaryMarshaler)
+	if !ok {
+		return ""
+	}
+	state, err := m.MarshalBinary()
+	if err != nil {
+		return ""
+	}
+	cp := sha256.New()
+	u, ok := cp.(encoding.BinaryUnmarshaler)
+	if !ok {
+		return ""
+	}
+	if err := u.UnmarshalBinary(state); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(cp.Sum(nil))
 }
 
 // MediaAdapter processes media jobs directly over mounted shared storage (SMB/NAS) with integrity checks.
@@ -133,7 +159,9 @@ func (a *MediaAdapter) Run(ctx context.Context, ec *ExecutionContext) (*RunResul
 		if err := os.MkdirAll(ckptDir, 0o755); err != nil {
 			return nil, err
 		}
-		partPath := filepath.Join(ckptDir, outName+".part")
+		// Strictly fence each attempt's partial file per lease so overlapping attempts never collide.
+		partName := fmt.Sprintf("lease_%d_%s.part", ec.Lease.ID, outName)
+		partPath := filepath.Join(ckptDir, partName)
 
 		inF, err := os.Open(inLocal)
 		if err != nil {
@@ -145,39 +173,48 @@ func (a *MediaAdapter) Run(ctx context.Context, ec *ExecutionContext) (*RunResul
 			return nil, err
 		}
 
-		var cp mediaCheckpoint
-		resumed := false
+		outF, err := os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			return nil, err
+		}
+		runningHash := sha256.New()
+		cp := mediaCheckpoint{LeaseID: ec.Lease.ID, PartFile: partName}
+
 		if len(ec.Job.Checkpoint) > 0 {
 			var prev mediaCheckpoint
-			if err := json.Unmarshal(ec.Job.Checkpoint, &prev); err == nil && prev.BytesWritten > 0 && prev.BytesWritten <= inInfo.Size() && prev.PartialSHA256 != "" {
-				if pInfo, sErr := os.Stat(partPath); sErr == nil && pInfo.Size() >= prev.BytesWritten {
-					_ = os.Truncate(partPath, prev.BytesWritten)
-					if digest, _, hErr := storage.FileSHA256(partPath); hErr == nil && digest == prev.PartialSHA256 {
-						cp = prev
-						resumed = true
+			if err := json.Unmarshal(ec.Job.Checkpoint, &prev); err == nil &&
+				prev.PartFile != "" &&
+				filepath.Base(prev.PartFile) == prev.PartFile &&
+				prev.BytesWritten > 0 &&
+				prev.BytesWritten <= inInfo.Size() &&
+				prev.PartialSHA256 != "" {
+				prevPath := filepath.Join(ckptDir, prev.PartFile)
+				if prevF, oErr := os.Open(prevPath); oErr == nil {
+					copied, cErr := io.Copy(io.MultiWriter(outF, runningHash), io.LimitReader(prevF, prev.BytesWritten))
+					prevF.Close()
+					if cErr == nil && copied == prev.BytesWritten && cloneSHA256Hex(runningHash) == prev.PartialSHA256 {
+						if sErr := outF.Sync(); sErr == nil {
+							if _, skErr := inF.Seek(prev.BytesWritten, io.SeekStart); skErr == nil {
+								cp.ChunksCompleted = prev.ChunksCompleted
+								cp.BytesWritten = prev.BytesWritten
+								cp.PartialSHA256 = prev.PartialSHA256
+								ec.logf("stdout", "resuming media copy at %d/%d bytes (chunk %d)", cp.BytesWritten, inInfo.Size(), cp.ChunksCompleted)
+							} else {
+								_ = outF.Truncate(0)
+								_, _ = outF.Seek(0, io.SeekStart)
+								runningHash = sha256.New()
+							}
+						} else {
+							_ = outF.Truncate(0)
+							_, _ = outF.Seek(0, io.SeekStart)
+							runningHash = sha256.New()
+						}
+					} else {
+						_ = outF.Truncate(0)
+						_, _ = outF.Seek(0, io.SeekStart)
+						runningHash = sha256.New()
 					}
 				}
-			}
-		}
-
-		var outF *os.File
-		if resumed {
-			if _, err := inF.Seek(cp.BytesWritten, io.SeekStart); err != nil {
-				return nil, err
-			}
-			outF, err = os.OpenFile(partPath, os.O_WRONLY, 0o644)
-			if err != nil {
-				return nil, err
-			}
-			if _, err := outF.Seek(cp.BytesWritten, io.SeekStart); err != nil {
-				outF.Close()
-				return nil, err
-			}
-			ec.logf("stdout", "resuming media copy at %d/%d bytes (chunk %d)", cp.BytesWritten, inInfo.Size(), cp.ChunksCompleted)
-		} else {
-			outF, err = os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-			if err != nil {
-				return nil, err
 			}
 		}
 
@@ -190,10 +227,6 @@ func (a *MediaAdapter) Run(ctx context.Context, ec *ExecutionContext) (*RunResul
 			if ec.yielded() {
 				_ = outF.Sync()
 				_ = outF.Close()
-				if digest, size, hErr := storage.FileSHA256(partPath); hErr == nil {
-					cp.BytesWritten = size
-					cp.PartialSHA256 = digest
-				}
 				cpBytes, _ := json.Marshal(cp)
 				_ = ec.saveCheckpoint(cp)
 				return &RunResult{Yielded: true, StagingDir: stagingDir, Checkpoint: json.RawMessage(cpBytes)}, ErrYielded
@@ -204,8 +237,14 @@ func (a *MediaAdapter) Run(ctx context.Context, ec *ExecutionContext) (*RunResul
 					outF.Close()
 					return nil, wErr
 				}
+				_, _ = runningHash.Write(buf[:n])
+				if sErr := outF.Sync(); sErr != nil {
+					outF.Close()
+					return nil, sErr
+				}
 				cp.ChunksCompleted++
 				cp.BytesWritten += int64(n)
+				cp.PartialSHA256 = cloneSHA256Hex(runningHash)
 				_ = ec.saveCheckpoint(cp)
 				if inInfo.Size() > 0 && ec.ProgressFunc != nil {
 					ec.ProgressFunc(int((cp.BytesWritten * 100) / inInfo.Size()))

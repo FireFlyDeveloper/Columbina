@@ -1,8 +1,11 @@
 package coordinator
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -11,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"columbina/internal/pki"
 	"columbina/internal/storage"
 	"columbina/internal/types"
 	"columbina/internal/worker"
@@ -226,5 +230,162 @@ func TestWorkerRenewsLeaseDuringSlowArtifactUpload(t *testing.T) {
 	}
 	if hbDuringUpload.Load() < 1 {
 		t.Fatalf("expected at least 1 lease heartbeat during slow upload, got %d", hbDuringUpload.Load())
+	}
+}
+
+func TestCompleteRetryIdempotentForPromotingAndCompletedLease(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "coord")
+	srv, err := New(Config{
+		DataDir:             dataDir,
+		MTLSListen:          "127.0.0.1:0",
+		AdminListen:         "127.0.0.1:0",
+		RetentionDays:       14,
+		SweepInterval:       time.Second,
+		HealthCheckInterval: time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	tokResp, err := http.Post("http://"+srv.AdminAddr()+"/api/v1/pairing/tokens", "application/json", strings.NewReader(`{"label":"retry-w","ttl_minutes":5}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info types.PairingTokenInfo
+	_ = json.NewDecoder(tokResp.Body).Decode(&info)
+	tokResp.Body.Close()
+
+	wDir := filepath.Join(t.TempDir(), "w")
+	paired, err := worker.Pair(context.Background(), "https://"+srv.MTLSAddr(), info.Token, srv.CAFingerprint(), wDir, worker.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM, _ := os.ReadFile(paired.CACertPath)
+	certPEM, _ := os.ReadFile(paired.ClientCertPath)
+	keyPEM, _ := os.ReadFile(paired.ClientKeyPath)
+	tlsCfg, err := pki.WorkerMTLSConfig(caPEM, certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: tlsCfg}}
+
+	now := time.Now().UTC()
+	job := &types.Job{ID: "job_retry_comp", Family: types.FamilyCIDev, Name: "retry", Spec: json.RawMessage(`{"command":["echo","ok"]}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 2, LeaseDurationSec: 30}}
+	_ = srv.Store().CreateJob(job, now)
+	lease, _, err := srv.Store().ClaimNextLease(paired.WorkerID, func(j *types.Job) bool { return j.ID == job.ID }, now)
+	if err != nil || lease == nil {
+		t.Fatalf("ClaimNextLease: %v", err)
+	}
+	staging := storage.StagingDir(dataDir, job.ID, lease.ID)
+	_ = os.MkdirAll(staging, 0o755)
+	_ = os.WriteFile(filepath.Join(staging, "out.txt"), []byte("retry-ok"), 0o644)
+	manifest, err := storage.BuildManifest(job.ID, lease.ID, staging, "small_http", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(dataDir, "artifacts", job.ID)
+	// Put lease into LeasePromoting before calling HTTP /complete.
+	if _, err := srv.Store().BeginPromotion(lease.ID, paired.WorkerID, manifest, dest, nil, now); err != nil {
+		t.Fatal(err)
+	}
+
+	compURL := fmt.Sprintf("https://%s/api/v1/worker/leases/%d/complete", srv.MTLSAddr(), lease.ID)
+	body, _ := json.Marshal(types.CompleteRequest{Manifest: manifest})
+
+	resp1, err := cli.Post(compURL, "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp1.Body.Close()
+	if resp1.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 retrying LeasePromoting completion, got %d", resp1.StatusCode)
+	}
+
+	// Retry again after completion (already LeaseCompleted/JobCompleted) -> still 200 OK.
+	resp2, err := cli.Post(compURL, "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 retrying already-completed lease, got %d", resp2.StatusCode)
+	}
+
+	j, _ := srv.Store().GetJob(job.ID)
+	if j.Status != types.JobCompleted {
+		t.Fatalf("expected completed, got %s", j.Status)
+	}
+}
+
+func TestRecoveryDoesNotAbortAfterPromotionSucceeded(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "coord")
+	srv, err := New(Config{
+		DataDir:             dataDir,
+		MTLSListen:          "127.0.0.1:0",
+		AdminListen:         "127.0.0.1:0",
+		RetentionDays:       14,
+		SweepInterval:       time.Hour,
+		HealthCheckInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	now := time.Now().UTC()
+	tok, _ := srv.Store().CreatePairingToken("rec-fail", 5*time.Minute, now)
+	_ = srv.Store().ConsumePairingTokenAndCreateWorker(tok.Token, &types.Worker{ID: "wrk_rf", Name: "rf", OS: "linux", Arch: "amd64", CertSerial: "rf1", CertPEM: "pem"}, now)
+
+	job := &types.Job{ID: "job_rf", Family: types.FamilyCIDev, Name: "rf", Spec: json.RawMessage(`{"command":["echo","ok"]}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 2, LeaseDurationSec: 30}}
+	_ = srv.Store().CreateJob(job, now)
+	lease, _, _ := srv.Store().ClaimNextLease("wrk_rf", func(j *types.Job) bool { return j.ID == job.ID }, now)
+	staging := storage.StagingDir(dataDir, job.ID, lease.ID)
+	_ = os.MkdirAll(staging, 0o755)
+	_ = os.WriteFile(filepath.Join(staging, "out.txt"), []byte("final-data"), 0o644)
+	manifest, err := storage.BuildManifest(job.ID, lease.ID, staging, "small_http", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(dataDir, "artifacts", job.ID)
+	if _, err := srv.Store().BeginPromotion(lease.ID, "wrk_rf", manifest, dest, nil, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Inject DB finalization failure right after PromoteRecoverable publishes outputs.
+	srv.finalizePromotionHook = func(int64) error {
+		return errors.New("injected finalize failure")
+	}
+	srv.reconcilePendingPromotions()
+
+	// Job MUST stay JobPromoting (never aborted/requeued after output is published).
+	jMid, _ := srv.Store().GetJob(job.ID)
+	if jMid.Status != types.JobPromoting {
+		t.Fatalf("expected job to stay promoting after publish+finalize error, got %s err=%s", jMid.Status, jMid.ErrorMessage)
+	}
+	if _, _, ok := storage.ReadPromotionMarker(dest); !ok {
+		t.Fatal("expected promotion marker present on disk")
+	}
+
+	// Clear injected error and re-run reconcile -> job finalizes cleanly as JobCompleted.
+	srv.finalizePromotionHook = nil
+	srv.reconcilePendingPromotions()
+	jDone, _ := srv.Store().GetJob(job.ID)
+	if jDone.Status != types.JobCompleted {
+		t.Fatalf("expected job completed on subsequent reconcile, got %s err=%s", jDone.Status, jDone.ErrorMessage)
 	}
 }

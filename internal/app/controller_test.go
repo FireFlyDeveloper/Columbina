@@ -443,6 +443,67 @@ func TestDesktopAppUpdateCheckAndState(t *testing.T) {
 	<-done
 }
 
+func TestPairPreservesPreSavedWorkerPreferences(t *testing.T) {
+	_, base, done := startTestController(t, "v0.9.1-test")
+	putJSON(t, base+"/api/app/coordinator/config", map[string]any{
+		"mtls_listen":          "127.0.0.1:0",
+		"admin_listen":         "127.0.0.1:0",
+		"retention_days":       14,
+		"local_worker_enabled": false,
+	})
+	postJSON(t, base+"/api/app/coordinator/start", nil)
+	coordMap := getJSON(t, base+"/api/app/state")["coordinator"].(map[string]any)
+
+	// Save owner consent and caps BEFORE pairing.
+	putJSON(t, base+"/api/app/worker/config", map[string]any{
+		"opted_in":             true,
+		"cpu_percent_cap":      35,
+		"max_host_cpu_percent": 80,
+		"min_free_disk_mb":     1024,
+	})
+
+	tok := postJSON(t, base+"/api/app/coord/pairing/tokens", map[string]any{"label": "presave-w", "ttl_minutes": 5})["token"].(string)
+	postJSON(t, base+"/api/app/worker/pair", map[string]any{
+		"coordinator_url": "https://" + coordMap["mtls_addr"].(string),
+		"token":           tok,
+		"worker_name":     "presave-w",
+		"ca_fingerprint":  coordMap["ca_fingerprint"].(string),
+	})
+
+	st := getJSON(t, base+"/api/app/state")
+	wMap := st["worker"].(map[string]any)
+	if !wMap["paired"].(bool) {
+		t.Fatalf("expected worker paired, got %+v", wMap)
+	}
+	con := wMap["config"].(map[string]any)["consent"].(map[string]any)
+	if !con["opted_in"].(bool) ||
+		int(con["cpu_percent_cap"].(float64)) != 35 ||
+		int(con["max_host_cpu_percent"].(float64)) != 80 ||
+		int(con["min_free_disk_mb"].(float64)) != 1024 {
+		t.Fatalf("expected pre-saved preferences preserved after pairing, got %+v", con)
+	}
+
+	postJSON(t, base+"/api/app/quit", nil)
+	<-done
+}
+
+func TestStopWorkerReturnsTimeoutError(t *testing.T) {
+	ctrl := NewController(Options{
+		DataDir:    t.TempDir(),
+		ListenAddr: "127.0.0.1:0",
+		Version:    "v0.9.1-test",
+		NoBrowser:  true,
+	})
+	ctrl.stopTimeout = 50 * time.Millisecond
+	ctrl.workerCan = func() {} // never closes done
+	ctrl.workerDn = make(chan error, 1)
+
+	err := ctrl.StopWorker()
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected timeout error from StopWorker, got %v", err)
+	}
+}
+
 func getJSON(t *testing.T, url string) map[string]any {
 	t.Helper()
 	resp, err := http.Get(url)
