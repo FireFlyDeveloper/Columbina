@@ -113,3 +113,54 @@ func TestLinuxNamespaceIsolatesOwnerSecretsAndRunsSampleCI(t *testing.T) {
 		t.Fatalf("expected PASS in test report, got:\n%s", string(report))
 	}
 }
+
+func TestLinuxNamespaceLoopbackEnabledAndExternalBlocked(t *testing.T) {
+	workDir := t.TempDir()
+	stagingDir := t.TempDir()
+	script := `import socket, threading
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.bind(("127.0.0.1", 0))
+port = srv.getsockname()[1]
+srv.listen(1)
+received = []
+def accept_one():
+    conn, _ = srv.accept()
+    received.append(conn.recv(16))
+    conn.close()
+    srv.close()
+th = threading.Thread(target=accept_one, daemon=True)
+th.start()
+cli = socket.create_connection(("127.0.0.1", port), timeout=2)
+cli.sendall(b"loopback-ok")
+cli.close()
+th.join(timeout=2)
+assert received == [b"loopback-ok"], f"loopback failed: {received}"
+ext_blocked = False
+try:
+    s = socket.create_connection(("1.1.1.1", 80), timeout=1)
+    s.close()
+except OSError:
+    ext_blocked = True
+assert ext_blocked, "expected external network to be blocked when allow_network=false"
+print("LOOPBACK_OK_EXT_BLOCKED")
+`
+	prep, err := Prepare(Config{
+		Profile:          ProfileStrict,
+		PreferredBackend: "linux_namespace",
+		WorkDir:          workDir,
+		StagingDir:       stagingDir,
+		AllowNetwork:     false,
+		Command:          []string{"python3", "-c", script},
+	})
+	if err != nil {
+		t.Fatalf("Prepare loopback test: %v", err)
+	}
+	defer prep.Cleanup()
+	out, err := prep.Cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("loopback test failed: %v\noutput:\n%s", err, string(out))
+	}
+	if !strings.Contains(string(out), "LOOPBACK_OK_EXT_BLOCKED") {
+		t.Fatalf("unexpected output: %s", string(out))
+	}
+}

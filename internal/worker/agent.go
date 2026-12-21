@@ -262,10 +262,21 @@ func (a *Agent) IPCAddr() string {
 	return a.cfg.IPCAddr
 }
 
+func (a *Agent) cancelAgent() {
+	a.activeMu.Lock()
+	fn := a.cancelFn
+	a.activeMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 // Run starts local IPC, optional enabled services, idle watcher, heartbeat loop, and job poll loop.
 func (a *Agent) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
+	a.activeMu.Lock()
 	a.cancelFn = cancel
+	a.activeMu.Unlock()
 	defer cancel()
 
 	ipcSrv, err := localipc.Listen(a.IPCAddr())
@@ -287,6 +298,9 @@ func (a *Agent) Run(ctx context.Context) error {
 	// Immediately send initial heartbeat so coordinator sees live capabilities right away.
 	if err := a.sendHeartbeat(ctx); errors.Is(err, ErrRevoked) {
 		return ErrRevoked
+	}
+	if ctx.Err() != nil {
+		return nil
 	}
 
 	var wg sync.WaitGroup
@@ -460,9 +474,7 @@ func (a *Agent) SelfRevoke(ctx context.Context, reason string) error {
 	a.cfgMu.RUnlock()
 	_ = os.Remove(certPath)
 	_ = os.Remove(keyPath)
-	if a.cancelFn != nil {
-		a.cancelFn()
-	}
+	a.cancelAgent()
 	return nil
 }
 
@@ -515,9 +527,7 @@ func (a *Agent) heartbeatLoop(ctx context.Context) {
 				a.activeMu.Unlock()
 				a.triggerPreemption("certificate_revoked")
 				a.drainAllServices()
-				if a.cancelFn != nil {
-					a.cancelFn()
-				}
+				a.cancelAgent()
 				return
 			}
 		}
@@ -579,9 +589,7 @@ func (a *Agent) pollLoop(ctx context.Context) {
 			var resp types.PollResponse
 			if err := a.postMTLS(ctx, "/api/v1/worker/poll", []byte(`{}`), &resp); err != nil {
 				if errors.Is(err, ErrRevoked) {
-					if a.cancelFn != nil {
-						a.cancelFn()
-					}
+					a.cancelAgent()
 					return
 				}
 				continue

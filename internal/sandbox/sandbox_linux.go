@@ -191,13 +191,27 @@ func prepareNamespace(cfg Config) (*PreparedCommand, error) {
 		_ = os.RemoveAll(rootMount)
 	}
 
+	allowNetFlag := "0"
+	if cfg.AllowNetwork {
+		allowNetFlag = "1"
+	}
+	modProxyDir := ""
+	if modCache := strings.TrimSpace(os.Getenv("COLUMBINA_SANDBOX_GOMODCACHE")); modCache != "" {
+		cand := filepath.Join(modCache, "cache", "download")
+		if info, err := os.Stat(cand); err == nil && info.IsDir() {
+			modProxyDir = cand
+		}
+	}
+
 	// Bootstrap executes inside unprivileged user/mount/pid/(net) namespaces and pivots into a minimal tmpfs root.
 	// Host /root, /home, ~/.ssh, /var, /mnt, and .env files are completely absent after pivot_root.
 	bootstrap := `set -e
 SBROOT="$1"
 WORKDIR="$2"
 STAGINGDIR="$3"
-shift 3
+ALLOW_NET="$4"
+MODPROXYDIR="$5"
+shift 5
 mount -t tmpfs tmpfs "$SBROOT"
 mkdir -p "$SBROOT/old_root" "$SBROOT/proc" "$SBROOT/tmp" "$SBROOT/workspace" "$SBROOT/staging" "$SBROOT/home/sandbox" "$SBROOT/dev" "$SBROOT/etc"
 for d in usr bin sbin lib lib64; do
@@ -226,6 +240,11 @@ for d in /etc/ssl /etc/alternatives; do
     mount -o remount,ro,bind "$SBROOT$d" 2>/dev/null || true
   fi
 done
+if [ -n "$MODPROXYDIR" ] && [ -d "$MODPROXYDIR" ]; then
+  mkdir -p "$SBROOT/gomodproxy"
+  mount --rbind "$MODPROXYDIR" "$SBROOT/gomodproxy"
+  mount -o remount,ro,bind "$SBROOT/gomodproxy" 2>/dev/null || true
+fi
 mount --bind "$WORKDIR" "$SBROOT/workspace"
 mount --bind "$STAGINGDIR" "$SBROOT/staging"
 mount --bind /proc "$SBROOT/proc"
@@ -239,6 +258,21 @@ export TMPDIR=/tmp
 export GOCACHE=/tmp/go-build
 export GOPATH=/tmp/gopath
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+if [ "$ALLOW_NET" = "0" ]; then
+  if command -v ip >/dev/null 2>&1; then
+    ip link set lo up 2>/dev/null || true
+  elif command -v ifconfig >/dev/null 2>&1; then
+    ifconfig lo 127.0.0.1 up 2>/dev/null || true
+  fi
+fi
+if [ -d /gomodproxy ]; then
+  if [ "$ALLOW_NET" = "0" ]; then
+    export GOPROXY="file:///gomodproxy,off"
+    export GOSUMDB=off
+  else
+    export GOPROXY="file:///gomodproxy,https://proxy.golang.org,direct"
+  fi
+fi
 mkdir -p "$GOCACHE" "$GOPATH"
 exec "$@"
 `
@@ -247,7 +281,7 @@ exec "$@"
 	if !cfg.AllowNetwork {
 		args = append(args, "--net")
 	}
-	args = append(args, "--fork", "--mount-proc", "/bin/sh", "-c", bootstrap, "columbina-sb", rootMount, workAbs, stageAbs)
+	args = append(args, "--fork", "--mount-proc", "/bin/sh", "-c", bootstrap, "columbina-sb", rootMount, workAbs, stageAbs, allowNetFlag, modProxyDir)
 	args = append(args, cfg.Command...)
 
 	cmd := exec.Command("unshare", args...)

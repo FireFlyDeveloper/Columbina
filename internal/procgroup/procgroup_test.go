@@ -5,6 +5,7 @@ package procgroup
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,25 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+func isProcessDead(pid int) bool {
+	if err := unix.Kill(pid, 0); errors.Is(err, unix.ESRCH) {
+		return true
+	}
+	// Inside a PID namespace where the test runner is PID 1, killed grandchildren may remain
+	// as unreaped zombies (state 'Z') for which kill(pid, 0) still succeeds.
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	s := string(raw)
+	idx := strings.LastIndexByte(s, ')')
+	if idx < 0 || idx+2 >= len(s) {
+		return false
+	}
+	state := s[idx+2]
+	return state == 'Z' || state == 'X'
+}
 
 func TestHardPreemptionKillsStubbornGrandchild(t *testing.T) {
 	dir := t.TempDir()
@@ -83,8 +103,7 @@ func TestHardPreemptionKillsStubbornGrandchild(t *testing.T) {
 	// Verify grandchild is dead (allow brief kernel reap window).
 	reapDeadline := time.Now().Add(1 * time.Second)
 	for time.Now().Before(reapDeadline) {
-		err := unix.Kill(grandchildPID, 0)
-		if errors.Is(err, unix.ESRCH) {
+		if isProcessDead(grandchildPID) {
 			return
 		}
 		time.Sleep(25 * time.Millisecond)
