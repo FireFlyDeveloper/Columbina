@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -101,5 +102,157 @@ func TestPauseBetweenFinalUploadAndCompleteYieldsWithoutCompleting(t *testing.T)
 	yieldMu.Unlock()
 	if gotReason != "pause_after_upload" {
 		t.Fatalf("expected yield reason %q, got %q", "pause_after_upload", gotReason)
+	}
+}
+
+func TestStopHBCancelsInFlightHeartbeatImmediatelyOnFinalize(t *testing.T) {
+	hbStarted := make(chan struct{}, 1)
+	var hbCanceled atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case hbStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+				hbCanceled.Store(true)
+			case <-time.After(10 * time.Second):
+			}
+		case strings.HasSuffix(r.URL.Path, "/artifacts"):
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case strings.HasSuffix(r.URL.Path, "/complete"):
+			select {
+			case <-hbStarted:
+			case <-time.After(2 * time.Second):
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := DefaultConfig()
+	cfg.WorkerID = "wrk_hb_cancel"
+	cfg.CoordinatorURL = srv.URL
+	cfg.AssumeIdle = true
+	cfg.Consent.OptedIn = true
+	cfg.Consent.MaxHostCPUPercent = 100
+	cfg.Consent.MaxHostRAMPercent = 100
+	cfg.Consent.MinFreeDiskMB = 1
+
+	ag := &Agent{
+		dataDir:    t.TempDir(),
+		cfg:        cfg,
+		client:     srv.Client(),
+		detector:   idle.NewDetector(idle.Options{AssumeIdle: true}),
+		mapper:     storage.NewPathMapper(nil),
+		registry:   adapters.NewDefaultRegistry(),
+		procRunner: procgroup.NewRunner(),
+	}
+	job := types.Job{
+		ID:          "job_hb_cancel",
+		Family:      types.FamilyAI,
+		Adapter:     string(types.FamilyAI),
+		Name:        "hb-cancel",
+		Spec:        json.RawMessage(`{"batch_items":["a"],"chunk_size":1}`),
+		RetryPolicy: types.RetryPolicy{RetrySafe: true, SupportsCheckpoints: true, MaxRetries: 0, LeaseDurationSec: 1},
+	}
+	lease := types.Lease{ID: 1, JobID: job.ID, WorkerID: cfg.WorkerID, State: types.LeaseActive}
+
+	start := time.Now()
+	ag.executeLease(context.Background(), job, lease)
+	elapsed := time.Since(start)
+	if elapsed > 3*time.Second {
+		t.Fatalf("expected executeLease to abort in-flight heartbeat promptly, took %v", elapsed)
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && !hbCanceled.Load() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !hbCanceled.Load() {
+		t.Fatal("expected in-flight /heartbeat request canceled by stopHB()")
+	}
+}
+
+func TestPauseVsFinalizationMutuallyExclusive(t *testing.T) {
+	for iter := 0; iter < 20; iter++ {
+		var completeCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/artifacts"):
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			case strings.HasSuffix(r.URL.Path, "/complete"):
+				completeCalls.Add(1)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			case strings.HasSuffix(r.URL.Path, "/yield"):
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"ok":true}`))
+			case strings.HasSuffix(r.URL.Path, "/heartbeat"):
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(types.LeaseHeartbeatResponse{Active: true, ExpiresAt: time.Now().Add(30 * time.Second)})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+
+		cfg := DefaultConfig()
+		cfg.WorkerID = "wrk_mutex"
+		cfg.CoordinatorURL = srv.URL
+		cfg.AssumeIdle = true
+		cfg.Consent.OptedIn = true
+		cfg.Consent.MaxHostCPUPercent = 100
+		cfg.Consent.MaxHostRAMPercent = 100
+		cfg.Consent.MinFreeDiskMB = 1
+
+		ag := &Agent{
+			dataDir:    t.TempDir(),
+			cfg:        cfg,
+			client:     srv.Client(),
+			detector:   idle.NewDetector(idle.Options{AssumeIdle: true}),
+			mapper:     storage.NewPathMapper(nil),
+			registry:   adapters.NewDefaultRegistry(),
+			procRunner: procgroup.NewRunner(),
+		}
+		var sawFinalizing atomic.Bool
+		var pauseDone sync.WaitGroup
+		pauseDone.Add(1)
+		ag.beforeCompleteHook = func() {
+			go func() {
+				defer pauseDone.Done()
+				ag.triggerPreemption("pause_race")
+				ag.activeMu.Lock()
+				if ag.activeFinalizing {
+					sawFinalizing.Store(true)
+				}
+				ag.activeMu.Unlock()
+			}()
+		}
+
+		job := types.Job{
+			ID:          "job_mutex",
+			Family:      types.FamilyAI,
+			Adapter:     string(types.FamilyAI),
+			Name:        "mutex",
+			Spec:        json.RawMessage(`{"batch_items":["a"],"chunk_size":1}`),
+			RetryPolicy: types.RetryPolicy{RetrySafe: true, SupportsCheckpoints: true, MaxRetries: 0, LeaseDurationSec: 30},
+		}
+		lease := types.Lease{ID: 1, JobID: job.ID, WorkerID: cfg.WorkerID, State: types.LeaseActive}
+		ag.executeLease(context.Background(), job, lease)
+		pauseDone.Wait()
+		srv.Close()
+
+		// Either pause won (0 /complete calls) OR finalization won (activeFinalizing observed true).
+		if completeCalls.Load() > 0 && !sawFinalizing.Load() {
+			t.Fatalf("iter %d: /complete called (%d) without pause observing activeFinalizing=true", iter, completeCalls.Load())
+		}
 	}
 }

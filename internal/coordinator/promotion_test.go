@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,8 +30,8 @@ func TestStartupRecoveryFinalizesPromotedAndPendingJobs(t *testing.T) {
 		MTLSListen:          "127.0.0.1:0",
 		AdminListen:         "127.0.0.1:0",
 		RetentionDays:       14,
-		SweepInterval:       time.Second,
-		HealthCheckInterval: time.Second,
+		SweepInterval:       time.Hour,
+		HealthCheckInterval: time.Hour,
 	}
 	srv, err := New(cfg)
 	if err != nil {
@@ -242,8 +243,8 @@ func TestCompleteRetryIdempotentForPromotingAndCompletedLease(t *testing.T) {
 		MTLSListen:          "127.0.0.1:0",
 		AdminListen:         "127.0.0.1:0",
 		RetentionDays:       14,
-		SweepInterval:       time.Second,
-		HealthCheckInterval: time.Second,
+		SweepInterval:       time.Hour,
+		HealthCheckInterval: time.Hour,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1331,4 +1332,265 @@ func TestPauseDuringCompleteRetriesStopsRetriesAndYields(t *testing.T) {
 	}
 	j, _ := srv.Store().GetJob(job.ID)
 	t.Fatalf("expected job yielded on pause during /complete retry; calls=%d status=%s err=%q", compCalls.Load(), j.Status, j.ErrorMessage)
+}
+
+func TestStartupRecoveryHandlesLegacyV1JournalUpgrade(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "coord")
+	cfg := Config{
+		DataDir:             dataDir,
+		MTLSListen:          "127.0.0.1:0",
+		AdminListen:         "127.0.0.1:0",
+		RetentionDays:       14,
+		SweepInterval:       time.Hour,
+		HealthCheckInterval: time.Hour,
+	}
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	tok, _ := srv.Store().CreatePairingToken("leg-upg", 5*time.Minute, now)
+	_ = srv.Store().ConsumePairingTokenAndCreateWorker(tok.Token, &types.Worker{ID: "wrk_leg", Name: "leg", OS: "linux", Arch: "amd64", CertSerial: "leg1", CertPEM: "pem"}, now)
+
+	// Job 1: legacy v1 journal + staging intact -> forward recovery completes job & cleans legacy artifacts.
+	job1 := &types.Job{ID: "job_leg_1", Family: types.FamilyCIDev, Name: "leg1", Spec: json.RawMessage(`{"command":["echo","1"]}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 2, LeaseDurationSec: 30}}
+	_ = srv.Store().CreateJob(job1, now)
+	l1, _, _ := srv.Store().ClaimNextLease("wrk_leg", func(j *types.Job) bool { return j.ID == job1.ID }, now)
+	staging1 := storage.StagingDir(dataDir, job1.ID, l1.ID)
+	_ = os.MkdirAll(staging1, 0o755)
+	_ = os.WriteFile(filepath.Join(staging1, "a.txt"), []byte("new-1"), 0o644)
+	_ = os.WriteFile(filepath.Join(staging1, "b.txt"), []byte("new-1b"), 0o644)
+	dest1 := filepath.Join(dataDir, "artifacts", job1.ID)
+	_ = os.MkdirAll(dest1, 0o755)
+	_ = os.WriteFile(filepath.Join(dest1, "a.txt"), []byte("new-1"), 0o644)
+	_ = os.WriteFile(filepath.Join(dest1, fmt.Sprintf("a.txt.columbina_bak_%d", l1.ID)), []byte("old-1"), 0o644)
+	_ = os.WriteFile(storage.PromotionJournalPath(dest1, l1.ID), []byte(fmt.Sprintf(`{"job_id":"%s","lease_id":%d,"entries":[{"rel_path":"a.txt","existed":true},{"rel_path":"b.txt","existed":false}]}`, job1.ID, l1.ID)), 0o644)
+	m1, err := storage.BuildManifest(job1.ID, l1.ID, staging1, "small_http", "", dest1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.Store().BeginPromotion(l1.ID, "wrk_leg", m1, dest1, nil, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Job 2: legacy v1 journal + marker already committed -> finalize completes job & cleans legacy backup/journal.
+	job2 := &types.Job{ID: "job_leg_2", Family: types.FamilyCIDev, Name: "leg2", Spec: json.RawMessage(`{"command":["echo","2"]}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 2, LeaseDurationSec: 30}}
+	_ = srv.Store().CreateJob(job2, now)
+	l2, _, _ := srv.Store().ClaimNextLease("wrk_leg", func(j *types.Job) bool { return j.ID == job2.ID }, now)
+	dest2 := filepath.Join(dataDir, "artifacts", job2.ID)
+	_ = os.MkdirAll(dest2, 0o755)
+	_ = os.WriteFile(filepath.Join(dest2, "a.txt"), []byte("final-2"), 0o644)
+	_ = os.WriteFile(filepath.Join(dest2, fmt.Sprintf("a.txt.columbina_bak_%d", l2.ID)), []byte("old-2"), 0o644)
+	_ = os.WriteFile(filepath.Join(dest2, storage.PromotedMarker), []byte(fmt.Sprintf("job_id=%s\nlease_id=%d\n", job2.ID, l2.ID)), 0o644)
+	_ = os.WriteFile(storage.PromotionJournalPath(dest2, l2.ID), []byte(fmt.Sprintf(`{"job_id":"%s","lease_id":%d,"entries":[{"rel_path":"a.txt","existed":true}]}`, job2.ID, l2.ID)), 0o644)
+	m2 := &types.OutputManifest{JobID: job2.ID, LeaseID: l2.ID, Kind: "small_http", Entries: []types.ArtifactEntry{{Name: "a.txt", Kind: "small_http", RelPath: "a.txt", SizeBytes: 7, SHA256: "deadbeef"}}}
+	if _, err := srv.Store().BeginPromotion(l2.ID, "wrk_leg", m2, dest2, nil, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Job 3: legacy v1 journal + staging missing -> abort restores orig-3, deletes stranded aa_new.txt, requeues job.
+	job3 := &types.Job{ID: "job_leg_3", Family: types.FamilyCIDev, Name: "leg3", Spec: json.RawMessage(`{"command":["echo","3"]}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 2, LeaseDurationSec: 30}}
+	_ = srv.Store().CreateJob(job3, now)
+	l3, _, _ := srv.Store().ClaimNextLease("wrk_leg", func(j *types.Job) bool { return j.ID == job3.ID }, now)
+	dest3 := filepath.Join(dataDir, "artifacts", job3.ID)
+	_ = os.MkdirAll(dest3, 0o755)
+	_ = os.WriteFile(filepath.Join(dest3, "a.txt"), []byte("partial-3"), 0o644)
+	_ = os.WriteFile(filepath.Join(dest3, fmt.Sprintf("a.txt.columbina_bak_%d", l3.ID)), []byte("orig-3"), 0o644)
+	_ = os.WriteFile(filepath.Join(dest3, "aa_new.txt"), []byte("stranded-3"), 0o644)
+	_ = os.WriteFile(storage.PromotionJournalPath(dest3, l3.ID), []byte(fmt.Sprintf(`{"job_id":"%s","lease_id":%d,"entries":[{"rel_path":"a.txt","existed":true},{"rel_path":"aa_new.txt","existed":false}]}`, job3.ID, l3.ID)), 0o644)
+	m3 := &types.OutputManifest{JobID: job3.ID, LeaseID: l3.ID, Kind: "small_http", Entries: []types.ArtifactEntry{{Name: "a.txt", Kind: "small_http", RelPath: "a.txt", SizeBytes: 9, SHA256: "deadbeef"}}}
+	if _, err := srv.Store().BeginPromotion(l3.ID, "wrk_leg", m3, dest3, nil, now); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = srv.Shutdown(ctx)
+	cancel()
+
+	srv2, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel2()
+		_ = srv2.Shutdown(ctx2)
+	}()
+
+	j1, _ := srv2.Store().GetJob(job1.ID)
+	if j1.Status != types.JobCompleted {
+		t.Fatalf("expected legacy job1 completed, got %s err=%s", j1.Status, j1.ErrorMessage)
+	}
+	if _, err := os.Stat(storage.PromotionJournalPath(dest1, l1.ID)); !os.IsNotExist(err) {
+		t.Fatalf("expected job1 legacy journal removed, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest1, fmt.Sprintf("a.txt.columbina_bak_%d", l1.ID))); !os.IsNotExist(err) {
+		t.Fatalf("expected job1 legacy backup removed, err=%v", err)
+	}
+
+	j2, _ := srv2.Store().GetJob(job2.ID)
+	if j2.Status != types.JobCompleted {
+		t.Fatalf("expected legacy job2 completed, got %s err=%s", j2.Status, j2.ErrorMessage)
+	}
+	if _, err := os.Stat(storage.PromotionJournalPath(dest2, l2.ID)); !os.IsNotExist(err) {
+		t.Fatalf("expected job2 legacy journal removed, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest2, fmt.Sprintf("a.txt.columbina_bak_%d", l2.ID))); !os.IsNotExist(err) {
+		t.Fatalf("expected job2 legacy backup removed, err=%v", err)
+	}
+
+	j3, _ := srv2.Store().GetJob(job3.ID)
+	if j3.Status != types.JobQueued {
+		t.Fatalf("expected legacy job3 requeued after abort (not stuck promoting), got %s err=%s", j3.Status, j3.ErrorMessage)
+	}
+	if got, _ := os.ReadFile(filepath.Join(dest3, "a.txt")); string(got) != "orig-3" {
+		t.Fatalf("expected orig-3 restored for job3, got %q", string(got))
+	}
+	if _, err := os.Stat(filepath.Join(dest3, "aa_new.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected stranded aa_new.txt removed for job3, err=%v", err)
+	}
+	if _, err := os.Stat(storage.PromotionJournalPath(dest3, l3.ID)); !os.IsNotExist(err) {
+		t.Fatalf("expected job3 legacy journal removed, err=%v", err)
+	}
+}
+
+func TestPauseDuringInFlightCompleteReportsFinalizingAndSettles(t *testing.T) {
+	srv, err := New(Config{
+		DataDir:             filepath.Join(t.TempDir(), "coord"),
+		MTLSListen:          "127.0.0.1:0",
+		AdminListen:         "127.0.0.1:0",
+		RetentionDays:       14,
+		SweepInterval:       200 * time.Millisecond,
+		HealthCheckInterval: time.Second,
+		StaleWorkerAfter:    15 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inComplete := make(chan struct{}, 1)
+	releaseComplete := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseComplete) })
+	}
+	defer release()
+
+	baseHandler := srv.mtlsSrv.Handler
+	srv.mtlsSrv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/complete") {
+			select {
+			case inComplete <- struct{}{}:
+			default:
+			}
+			<-releaseComplete
+		}
+		baseHandler.ServeHTTP(w, r)
+	})
+
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		release()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	tokResp, err := http.Post("http://"+srv.AdminAddr()+"/api/v1/pairing/tokens", "application/json", strings.NewReader(`{"label":"fin-pause","ttl_minutes":5}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info types.PairingTokenInfo
+	_ = json.NewDecoder(tokResp.Body).Decode(&info)
+	tokResp.Body.Close()
+
+	wDir := filepath.Join(t.TempDir(), "w")
+	cfg := worker.DefaultConfig()
+	cfg.WorkerName = "fin-pause"
+	cfg.AssumeIdle = true
+	cfg.HeartbeatIntervalSec = 1
+	cfg.PollIntervalMS = 100
+	cfg.Consent.OptedIn = true
+	cfg.Consent.MaxHostCPUPercent = 100
+	paired, err := worker.Pair(context.Background(), "https://"+srv.MTLSAddr(), info.Token, srv.CAFingerprint(), wDir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := worker.NewAgent(wDir, paired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wCtx, wCancel := context.WithCancel(context.Background())
+	wDone := make(chan error, 1)
+	go func() { wDone <- ag.Run(wCtx) }()
+	defer func() {
+		release()
+		wCancel()
+		select {
+		case <-wDone:
+		case <-time.After(3 * time.Second):
+		}
+	}()
+
+	job1 := &types.Job{
+		ID:          "job_inflight_comp_1",
+		Family:      types.FamilyAI,
+		Adapter:     string(types.FamilyAI),
+		Name:        "inflight-1",
+		Spec:        json.RawMessage(`{"batch_items":["a"],"chunk_size":1}`),
+		RetryPolicy: types.RetryPolicy{RetrySafe: true, SupportsCheckpoints: true, MaxRetries: 0, LeaseDurationSec: 10},
+	}
+	if err := srv.Store().CreateJob(job1, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-inComplete:
+	case <-time.After(8 * time.Second):
+		t.Fatal("timed out waiting for in-flight /complete")
+	}
+
+	job2 := &types.Job{
+		ID:          "job_inflight_comp_2",
+		Family:      types.FamilyAI,
+		Adapter:     string(types.FamilyAI),
+		Name:        "inflight-2",
+		Spec:        json.RawMessage(`{"batch_items":["b"],"chunk_size":1}`),
+		RetryPolicy: types.RetryPolicy{RetrySafe: true, SupportsCheckpoints: true, MaxRetries: 0, LeaseDurationSec: 10},
+	}
+	if err := srv.Store().CreateJob(job2, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+
+	pauseResp, err := localipc.Send(context.Background(), ag.IPCAddr(), types.LocalIPCRequest{
+		Action: "pause",
+		Reason: "pause_during_inflight_complete",
+	})
+	if err != nil || !pauseResp.OK {
+		t.Fatalf("pause IPC failed: resp=%+v err=%v", pauseResp, err)
+	}
+	if !pauseResp.Paused || !pauseResp.Finalizing || !strings.Contains(pauseResp.Message, "finalizing") {
+		t.Fatalf("expected paused=true finalizing=true message mentioning finalizing, got %+v", pauseResp)
+	}
+
+	// Release the in-flight commit: Job 1 settles as completed, while Job 2 remains queued.
+	release()
+	detail1 := waitForJobTerminal(t, srv, job1.ID, 8*time.Second)
+	if detail1.Job.Status != types.JobCompleted {
+		t.Fatalf("expected job1 completed after settling in-flight /complete, got %s err=%s", detail1.Job.Status, detail1.Job.ErrorMessage)
+	}
+	time.Sleep(400 * time.Millisecond)
+	j2, _ := srv.Store().GetJob(job2.ID)
+	if j2.Status != types.JobQueued {
+		t.Fatalf("expected paused worker to leave job2 queued, got %s", j2.Status)
+	}
 }

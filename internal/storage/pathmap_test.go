@@ -712,6 +712,156 @@ func TestRestoreAbortedPromotionPreservesJournalOnFailureAndRetries(t *testing.T
 	}
 }
 
+func TestLegacyV1JournalForwardRecoverCleanupAndAbort(t *testing.T) {
+	// Subtest A: forward recovery of a legacy v1 journal (v0.9.3/v0.9.4 format without run_token).
+	t.Run("forward_recover", func(t *testing.T) {
+		base := t.TempDir()
+		staging := StagingDir(base, "job_leg_fwd", 71)
+		_ = os.MkdirAll(staging, 0o755)
+		_ = os.WriteFile(filepath.Join(staging, "a.txt"), []byte("new-a"), 0o644)
+		_ = os.WriteFile(filepath.Join(staging, "b.txt"), []byte("new-b"), 0o644)
+
+		dest := filepath.Join(base, "dest_fwd")
+		_ = os.MkdirAll(dest, 0o755)
+		_ = os.WriteFile(filepath.Join(dest, "a.txt"), []byte("new-a"), 0o644)
+		_ = os.WriteFile(filepath.Join(dest, "a.txt.columbina_bak_71"), []byte("orig-a"), 0o644)
+		legacyJSON := `{"job_id":"job_leg_fwd","lease_id":71,"entries":[{"rel_path":"a.txt","existed":true},{"rel_path":"b.txt","existed":false}]}`
+		_ = os.WriteFile(PromotionJournalPath(dest, 71), []byte(legacyJSON), 0o644)
+
+		m, err := BuildManifest("job_leg_fwd", 71, staging, "small_http", "", dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := PromoteRecoverable(staging, dest, m); err != nil {
+			t.Fatalf("PromoteRecoverable legacy v1 failed: %v", err)
+		}
+		if got, _ := os.ReadFile(filepath.Join(dest, "a.txt")); string(got) != "new-a" {
+			t.Fatalf("expected new-a, got %q", string(got))
+		}
+		if got, _ := os.ReadFile(filepath.Join(dest, "b.txt")); string(got) != "new-b" {
+			t.Fatalf("expected new-b, got %q", string(got))
+		}
+		if _, err := os.Stat(filepath.Join(dest, "a.txt.columbina_bak_71")); !os.IsNotExist(err) {
+			t.Fatalf("expected legacy backup cleaned, err=%v", err)
+		}
+		if _, err := os.Stat(PromotionJournalPath(dest, 71)); !os.IsNotExist(err) {
+			t.Fatalf("expected legacy journal cleaned, err=%v", err)
+		}
+	})
+
+	// Subtest B: post-commit cleanup of a legacy v1 journal with marker already present.
+	t.Run("post_commit_cleanup", func(t *testing.T) {
+		base := t.TempDir()
+		dest := filepath.Join(base, "dest_clean")
+		_ = os.MkdirAll(dest, 0o755)
+		_ = os.WriteFile(filepath.Join(dest, "a.txt"), []byte("final-a"), 0o644)
+		_ = os.WriteFile(filepath.Join(dest, "a.txt.columbina_bak_72"), []byte("old-a"), 0o644)
+		_ = os.WriteFile(filepath.Join(dest, PromotedMarker), []byte("job_id=job_leg_clean\nlease_id=72\n"), 0o644)
+		legacyJSON := `{"job_id":"job_leg_clean","lease_id":72,"entries":[{"rel_path":"a.txt","existed":true}]}`
+		_ = os.WriteFile(PromotionJournalPath(dest, 72), []byte(legacyJSON), 0o644)
+
+		CleanupCommittedPromotion(dest, 72, nil)
+		if got, _ := os.ReadFile(filepath.Join(dest, "a.txt")); string(got) != "final-a" {
+			t.Fatalf("expected final-a preserved, got %q", string(got))
+		}
+		if _, err := os.Stat(filepath.Join(dest, "a.txt.columbina_bak_72")); !os.IsNotExist(err) {
+			t.Fatalf("expected legacy backup deleted, err=%v", err)
+		}
+		if _, err := os.Stat(PromotionJournalPath(dest, 72)); !os.IsNotExist(err) {
+			t.Fatalf("expected legacy journal deleted, err=%v", err)
+		}
+	})
+
+	// Subtest C: abort rollback of a legacy v1 journal restores old files and removes stranded new files.
+	t.Run("abort_rollback", func(t *testing.T) {
+		base := t.TempDir()
+		dest := filepath.Join(base, "dest_abort")
+		_ = os.MkdirAll(dest, 0o755)
+		_ = os.WriteFile(filepath.Join(dest, "a.txt"), []byte("partial-new-a"), 0o644)
+		_ = os.WriteFile(filepath.Join(dest, "a.txt.columbina_bak_73"), []byte("orig-a"), 0o644)
+		_ = os.WriteFile(filepath.Join(dest, "aa_new.txt"), []byte("stranded-new"), 0o644)
+		legacyJSON := `{"job_id":"job_leg_abort","lease_id":73,"entries":[{"rel_path":"a.txt","existed":true},{"rel_path":"aa_new.txt","existed":false}]}`
+		_ = os.WriteFile(PromotionJournalPath(dest, 73), []byte(legacyJSON), 0o644)
+
+		m := &types.OutputManifest{JobID: "job_leg_abort", LeaseID: 73, Kind: "small_http"}
+		if err := RestoreAbortedPromotion(dest, 73, m); err != nil {
+			t.Fatalf("RestoreAbortedPromotion legacy v1 failed: %v", err)
+		}
+		if got, _ := os.ReadFile(filepath.Join(dest, "a.txt")); string(got) != "orig-a" {
+			t.Fatalf("expected orig-a restored, got %q", string(got))
+		}
+		if _, err := os.Stat(filepath.Join(dest, "aa_new.txt")); !os.IsNotExist(err) {
+			t.Fatalf("expected stranded aa_new.txt removed, err=%v", err)
+		}
+		if _, err := os.Stat(PromotionJournalPath(dest, 73)); !os.IsNotExist(err) {
+			t.Fatalf("expected legacy journal removed, err=%v", err)
+		}
+	})
+}
+
+func TestLegacyEmptyJournalAndPreJournalStageCleanup(t *testing.T) {
+	t.Run("empty_legacy_forward_and_abort", func(t *testing.T) {
+		base := t.TempDir()
+		staging := StagingDir(base, "job_leg_empty", 74)
+		_ = os.MkdirAll(staging, 0o755)
+		dest := filepath.Join(base, "dest_empty_fwd")
+		_ = os.MkdirAll(dest, 0o755)
+		_ = os.WriteFile(filepath.Join(dest, "existing.txt"), []byte("keep"), 0o644)
+		emptyJSON := `{"job_id":"job_leg_empty","lease_id":74,"entries":[]}`
+		_ = os.WriteFile(PromotionJournalPath(dest, 74), []byte(emptyJSON), 0o644)
+
+		m := &types.OutputManifest{JobID: "job_leg_empty", LeaseID: 74, Kind: "small_http"}
+		if err := PromoteRecoverable(staging, dest, m); err != nil {
+			t.Fatalf("PromoteRecoverable empty legacy v1 journal failed: %v", err)
+		}
+		if _, err := os.Stat(PromotionJournalPath(dest, 74)); !os.IsNotExist(err) {
+			t.Fatalf("expected empty legacy journal cleaned after commit, err=%v", err)
+		}
+
+		destAbort := filepath.Join(base, "dest_empty_abort")
+		_ = os.MkdirAll(destAbort, 0o755)
+		_ = os.WriteFile(PromotionJournalPath(destAbort, 74), []byte(emptyJSON), 0o644)
+		if err := RestoreAbortedPromotion(destAbort, 74, m); err != nil {
+			t.Fatalf("RestoreAbortedPromotion empty legacy v1 journal failed: %v", err)
+		}
+		if _, err := os.Stat(PromotionJournalPath(destAbort, 74)); !os.IsNotExist(err) {
+			t.Fatalf("expected empty legacy journal cleaned after abort, err=%v", err)
+		}
+	})
+
+	t.Run("pre_journal_legacy_stage_cleanup", func(t *testing.T) {
+		base := t.TempDir()
+		staging := StagingDir(base, "job_leg_prej", 75)
+		_ = os.MkdirAll(staging, 0o755)
+		payloadA := []byte("verified-stage-payload-a")
+		payloadB := []byte("verified-stage-payload-b")
+		_ = os.WriteFile(filepath.Join(staging, "a.txt"), payloadA, 0o644)
+		_ = os.WriteFile(filepath.Join(staging, "b.txt"), payloadB, 0o644)
+
+		dest := filepath.Join(base, "dest_prej")
+		_ = os.MkdirAll(dest, 0o755)
+		m, err := BuildManifest("job_leg_prej", 75, staging, "small_http", "", dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Matching legacy stage file should be removed; non-matching unrelated file must stay intact.
+		matchStage := filepath.Join(dest, "a.txt.columbina_stage_75")
+		unrelatedStage := filepath.Join(dest, "b.txt.columbina_stage_75")
+		_ = os.WriteFile(matchStage, payloadA, 0o644)
+		_ = os.WriteFile(unrelatedStage, []byte("unrelated-user-file"), 0o644)
+
+		if err := RestoreAbortedPromotion(dest, 75, m); err != nil {
+			t.Fatalf("RestoreAbortedPromotion pre-journal failed: %v", err)
+		}
+		if _, err := os.Stat(matchStage); !os.IsNotExist(err) {
+			t.Fatalf("expected verified legacy stage file removed, err=%v", err)
+		}
+		if got, err := os.ReadFile(unrelatedStage); err != nil || string(got) != "unrelated-user-file" {
+			t.Fatalf("expected unrelated stage-named file preserved, got %q err=%v", string(got), err)
+		}
+	})
+}
+
 func TestBuildAndVerifyManifestRejectsReservedPromotionNames(t *testing.T) {
 	cases := []string{
 		".columbina_journal_2.json",

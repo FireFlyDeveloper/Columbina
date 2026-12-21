@@ -432,6 +432,50 @@ func newPromotionToken() (string, error) {
 	return hex.EncodeToString(b[:]), nil
 }
 
+// normalizeLoadedJournal validates an existing journal and upgrades legacy v1 journals (written by
+// v0.9.3/v0.9.4 without run_token/stage_rel/backup_rel) in memory so interrupted pre-upgrade
+// promotions can finish recovering or rolling back. V2 journals (run_token != "") require explicit
+// stage_rel and backup_rel paths with zero fallback to legacy filenames.
+func normalizeLoadedJournal(journal *promotionJournal, expectedJobID string, leaseID int64) error {
+	if journal == nil {
+		return errors.New("nil promotion journal")
+	}
+	if journal.LeaseID != leaseID || journal.JobID == "" || (expectedJobID != "" && journal.JobID != expectedJobID) {
+		return fmt.Errorf("promotion journal does not match job=%s lease=%d", expectedJobID, leaseID)
+	}
+	if journal.RunToken == "" {
+		if journal.Entries == nil {
+			return fmt.Errorf("legacy promotion journal for lease=%d missing entries array", leaseID)
+		}
+		for i := range journal.Entries {
+			je := &journal.Entries[i]
+			if je.RelPath == "" {
+				return fmt.Errorf("legacy promotion journal entry %d missing rel_path", i)
+			}
+			if je.StageRel == "" {
+				je.StageRel = je.RelPath + fmt.Sprintf(".columbina_stage_%d", leaseID)
+			}
+			if je.Existed && je.BackupRel == "" {
+				je.BackupRel = je.RelPath + fmt.Sprintf(".columbina_bak_%d", leaseID)
+			}
+		}
+		return nil
+	}
+	for i := range journal.Entries {
+		je := &journal.Entries[i]
+		if je.RelPath == "" {
+			return fmt.Errorf("promotion journal entry %d missing rel_path", i)
+		}
+		if je.StageRel == "" {
+			return fmt.Errorf("promotion journal entry %q missing stage_rel", je.RelPath)
+		}
+		if je.Existed && je.BackupRel == "" {
+			return fmt.Errorf("promotion journal entry %q marked existed without backup_rel", je.RelPath)
+		}
+	}
+	return nil
+}
+
 func validateDestinationNoSymlinks(absDest, relPath string) error {
 	if fi, err := os.Lstat(absDest); err == nil {
 		if fi.Mode()&os.ModeSymlink != 0 {
@@ -631,15 +675,12 @@ func stageAndPublish(stagingDir, destDir string, manifest *types.OutputManifest)
 		if uErr := json.Unmarshal(raw, &journal); uErr != nil {
 			return fmt.Errorf("parse existing promotion journal: %w", uErr)
 		}
-		if journal.JobID != manifest.JobID || journal.LeaseID != manifest.LeaseID || journal.RunToken == "" {
-			return fmt.Errorf("existing promotion journal %q does not match job=%s lease=%d", journalPath, manifest.JobID, manifest.LeaseID)
+		if err := normalizeLoadedJournal(&journal, manifest.JobID, manifest.LeaseID); err != nil {
+			return fmt.Errorf("existing promotion journal %q: %w", journalPath, err)
 		}
 		for _, je := range journal.Entries {
 			if err := validateDestinationNoSymlinks(absDest, je.RelPath); err != nil {
 				return err
-			}
-			if je.StageRel == "" {
-				return fmt.Errorf("existing promotion journal entry %q missing stage_rel", je.RelPath)
 			}
 			if err := validateDestinationNoSymlinks(absDest, je.StageRel); err != nil {
 				return err
@@ -860,7 +901,8 @@ func stageAndPublish(stagingDir, destDir string, manifest *types.OutputManifest)
 // CleanupCommittedPromotion removes temp dirs, journal-owned backups, and the pre-write journal
 // once the promotion marker matches leaseID. It never deletes files not recorded in the verified journal.
 func CleanupCommittedPromotion(destDir string, leaseID int64, manifest *types.OutputManifest) {
-	if _, mLease, ok := ReadPromotionMarker(destDir); !ok || mLease != leaseID {
+	mJob, mLease, ok := ReadPromotionMarker(destDir)
+	if !ok || mLease != leaseID {
 		return
 	}
 	absDest, err := filepath.Abs(destDir)
@@ -885,7 +927,11 @@ func CleanupCommittedPromotion(destDir string, leaseID int64, manifest *types.Ou
 	if err := json.Unmarshal(raw, &journal); err != nil {
 		return
 	}
-	if journal.LeaseID != leaseID || journal.RunToken == "" || (manifest != nil && journal.JobID != manifest.JobID) {
+	expectedJobID := mJob
+	if manifest != nil && manifest.JobID != "" {
+		expectedJobID = manifest.JobID
+	}
+	if err := normalizeLoadedJournal(&journal, expectedJobID, leaseID); err != nil {
 		return
 	}
 	allCleaned := true
@@ -936,10 +982,33 @@ func RestoreAbortedPromotion(destDir string, leaseID int64, manifest *types.Outp
 
 	jfi, jErr := os.Lstat(journalPath)
 	if os.IsNotExist(jErr) {
+		var errs []error
 		if rErr := doRestoreRemove(journalTmp); rErr != nil && !os.IsNotExist(rErr) {
-			return rErr
+			errs = append(errs, rErr)
 		}
-		return nil
+		// Clean pre-journal legacy .columbina_stage_<leaseID> files left by v0.9.3/v0.9.4 crashes,
+		// strictly only when size and SHA-256 exactly match the manifest entry.
+		if manifest != nil {
+			for _, entry := range manifest.Entries {
+				legacyStageRel := entry.RelPath + fmt.Sprintf(".columbina_stage_%d", leaseID)
+				if err := validateDestinationNoSymlinks(absDest, legacyStageRel); err != nil {
+					continue
+				}
+				legacyStagePath := filepath.Join(absDest, filepath.FromSlash(legacyStageRel))
+				fi, sErr := os.Lstat(legacyStagePath)
+				if sErr != nil || !fi.Mode().IsRegular() || fi.Size() != entry.SizeBytes {
+					continue
+				}
+				digest, size, hErr := FileSHA256(legacyStagePath)
+				if hErr == nil && size == entry.SizeBytes && strings.EqualFold(digest, entry.SHA256) {
+					if rErr := doRestoreRemove(legacyStagePath); rErr != nil && !os.IsNotExist(rErr) {
+						errs = append(errs, fmt.Errorf("remove legacy stage %q: %w", legacyStagePath, rErr))
+					}
+				}
+			}
+			syncDir(absDest)
+		}
+		return errors.Join(errs...)
 	}
 	if jErr != nil {
 		return fmt.Errorf("stat promotion journal: %w", jErr)
@@ -955,8 +1024,12 @@ func RestoreAbortedPromotion(destDir string, leaseID int64, manifest *types.Outp
 	if uErr := json.Unmarshal(raw, &journal); uErr != nil {
 		return fmt.Errorf("parse promotion journal: %w", uErr)
 	}
-	if journal.LeaseID != leaseID || journal.RunToken == "" || (manifest != nil && journal.JobID != manifest.JobID) {
-		return fmt.Errorf("promotion journal %q does not match lease=%d", journalPath, leaseID)
+	expectedJobID := ""
+	if manifest != nil {
+		expectedJobID = manifest.JobID
+	}
+	if err := normalizeLoadedJournal(&journal, expectedJobID, leaseID); err != nil {
+		return fmt.Errorf("promotion journal %q: %w", journalPath, err)
 	}
 
 	var errs []error

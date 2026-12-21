@@ -188,15 +188,17 @@ type Agent struct {
 	procRunner  procgroup.Runner
 	ipcSrv      localipc.Server
 	svcHosts    map[string]*services.WorkerServiceHost
-	activeMu    sync.Mutex
-	activeJobID string
-	activeYield chan struct{}
-	yieldReason          string
-	revoked              bool
-	cancelFn             context.CancelFunc
-	completeRetryDelays  []time.Duration
-	completeRetryTimeout time.Duration
-	beforeCompleteHook   func()
+	activeMu               sync.Mutex
+	activeJobID            string
+	activeYield            chan struct{}
+	activeFinalizing       bool
+	yieldReason            string
+	revoked                bool
+	cancelFn               context.CancelFunc
+	completeRetryDelays    []time.Duration
+	completeRetryTimeout   time.Duration
+	completeAttemptTimeout time.Duration
+	beforeCompleteHook     func()
 }
 
 // SetCompleteRetryPolicy overrides the transient /complete retry backoff delays and overall
@@ -374,7 +376,14 @@ func (a *Agent) handleIPC(req types.LocalIPCRequest) types.LocalIPCResponse {
 			defer cancel()
 			_ = a.sendHeartbeat(ctx)
 		}()
-		return a.buildIPCStatus("paused by owner")
+		a.activeMu.Lock()
+		finalizing := a.activeFinalizing
+		a.activeMu.Unlock()
+		msg := "paused by owner"
+		if finalizing {
+			msg = "paused by owner (finalizing already-completed job result; no new jobs will start)"
+		}
+		return a.buildIPCStatus(msg)
 	case "resume":
 		a.cfgMu.Lock()
 		a.cfg.Consent.Paused = false
@@ -437,6 +446,7 @@ func (a *Agent) buildIPCStatus(msg string) types.LocalIPCResponse {
 	a.cfgMu.RUnlock()
 	a.activeMu.Lock()
 	activeJob := a.activeJobID
+	finalizing := a.activeFinalizing
 	revoked := a.revoked
 	a.activeMu.Unlock()
 	return types.LocalIPCResponse{
@@ -447,6 +457,7 @@ func (a *Agent) buildIPCStatus(msg string) types.LocalIPCResponse {
 		Paused:      cfg.Consent.Paused,
 		OptedIn:     cfg.Consent.OptedIn,
 		ActiveJobID: activeJob,
+		Finalizing:  finalizing,
 		Idle:        &snap,
 	}
 }
@@ -693,6 +704,7 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 		a.activeMu.Lock()
 		a.activeJobID = ""
 		a.activeYield = nil
+		a.activeFinalizing = false
 		a.yieldReason = ""
 		a.activeMu.Unlock()
 	}()
@@ -748,6 +760,8 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 	}
 
 	// Background lease heartbeat keeps lease alive and aborts immediately on revoke/cancel/stale lease.
+	hbCtx, hbCancel := context.WithCancel(ctx)
+	defer hbCancel()
 	hbStop := make(chan struct{})
 	hbDone := make(chan struct{})
 	leaseDur := time.Duration(job.RetryPolicy.LeaseDurationSec) * time.Second
@@ -773,6 +787,7 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 		if !hbStopped {
 			hbStopped = true
 			close(hbStop)
+			hbCancel()
 			<-hbDone
 		}
 	}
@@ -811,7 +826,10 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 				cpMu.Unlock()
 				body, _ := json.Marshal(types.LeaseHeartbeatRequest{Checkpoint: cpSnap, Logs: batch})
 				var hbResp types.LeaseHeartbeatResponse
-				err := a.postMTLS(ctx, fmt.Sprintf("/api/v1/worker/leases/%d/heartbeat", lease.ID), body, &hbResp)
+				err := a.postMTLS(hbCtx, fmt.Sprintf("/api/v1/worker/leases/%d/heartbeat", lease.ID), body, &hbResp)
+				if hbCtx.Err() != nil {
+					return
+				}
 				if err == nil {
 					lastHBSucceededNano.Store(time.Now().UnixNano())
 				}
@@ -960,13 +978,14 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 	if a.beforeCompleteHook != nil {
 		a.beforeCompleteHook()
 	}
-	// Check for pause / preemption between final upload (or shared_storage run) and /complete.
+	// Atomically check for pause/preemption and transition into activeFinalizing under a.activeMu
+	// so triggerPreemption and the start of /complete are strictly mutually exclusive.
+	a.activeMu.Lock()
 	select {
 	case <-yieldCh:
-		stopHB()
-		a.activeMu.Lock()
 		reason := a.yieldReason
 		a.activeMu.Unlock()
+		stopHB()
 		if reason == "" {
 			reason = "owner_activity"
 		}
@@ -976,18 +995,20 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 		_ = os.RemoveAll(stagingDir)
 		return
 	default:
+		a.activeFinalizing = true
+		a.activeMu.Unlock()
 	}
-
-	// Keep heartbeats running across transient /complete retries until accepted, authoritatively
-	// rejected (4xx/revoked), context canceled, paused, or both the retry deadline elapses and
-	// heartbeats are no longer succeeding.
 	completing.Store(true)
 	compBody, _ := json.Marshal(types.CompleteRequest{Manifest: res.Manifest, Logs: remainingLogs})
 	compPath := fmt.Sprintf("/api/v1/worker/leases/%d/complete", lease.ID)
 	a.cfgMu.RLock()
 	delays := append([]time.Duration(nil), a.completeRetryDelays...)
 	retryTimeout := a.completeRetryTimeout
+	attemptTimeout := a.completeAttemptTimeout
 	a.cfgMu.RUnlock()
+	if attemptTimeout <= 0 {
+		attemptTimeout = 10 * time.Second
+	}
 	if len(delays) == 0 {
 		delays = []time.Duration{
 			250 * time.Millisecond,
@@ -1016,7 +1037,9 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 			default:
 			}
 		}
-		compErr = a.postMTLS(ctx, compPath, compBody, nil)
+		attemptCtx, attemptCancel := context.WithTimeout(ctx, attemptTimeout)
+		compErr = a.postMTLS(attemptCtx, compPath, compBody, nil)
+		attemptCancel()
 		if compErr == nil || errors.Is(compErr, ErrRevoked) || strings.HasPrefix(compErr.Error(), "HTTP 4") {
 			break
 		}

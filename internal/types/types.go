@@ -430,6 +430,7 @@ type LocalIPCResponse struct {
 	Paused             bool          `json:"paused"`
 	OptedIn            bool          `json:"opted_in"`
 	ActiveJobID        string        `json:"active_job_id,omitempty"`
+	Finalizing         bool          `json:"finalizing,omitempty"`
 	Idle               *IdleSnapshot `json:"idle,omitempty"`
 	CoordinatorRevoked bool          `json:"coordinator_revoked,omitempty"`
 	Error              string        `json:"error,omitempty"`
