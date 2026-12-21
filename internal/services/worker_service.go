@@ -101,6 +101,38 @@ func (h *WorkerServiceHost) Start() error {
 	return nil
 }
 
+// MarkDraining immediately marks a running service as draining so new requests and health checks
+// return 503 right away before blocking shutdown waits run.
+func (h *WorkerServiceHost) MarkDraining() {
+	h.mu.Lock()
+	if h.running {
+		h.draining.Store(true)
+	}
+	h.mu.Unlock()
+}
+
+// DrainHostsConcurrently marks every running host draining synchronously, then waits for all
+// blocking drains/shutdowns in parallel so total latency is max rather than sum.
+func DrainHostsConcurrently(hosts ...*WorkerServiceHost) {
+	active := make([]*WorkerServiceHost, 0, len(hosts))
+	for _, h := range hosts {
+		if h == nil {
+			continue
+		}
+		h.MarkDraining()
+		active = append(active, h)
+	}
+	var wg sync.WaitGroup
+	wg.Add(len(active))
+	for _, h := range active {
+		go func(host *WorkerServiceHost) {
+			defer wg.Done()
+			host.BeginDrain()
+		}(h)
+	}
+	wg.Wait()
+}
+
 // BeginDrain marks the service draining immediately, waits up to drainWindow for in-flight requests,
 // and shuts down the listener cleanly.
 func (h *WorkerServiceHost) BeginDrain() {

@@ -147,3 +147,77 @@ func TestWorkerServiceHostRapidStartDrainNoRace(t *testing.T) {
 	close(done)
 	wg.Wait()
 }
+
+func TestDrainHostsConcurrentlyMarksAllDrainingImmediatelyAndRunsInParallel(t *testing.T) {
+	hostA := NewWorkerServiceHost("wrk_conc", "svcA", 0, 1*time.Second, true)
+	hostB := NewWorkerServiceHost("wrk_conc", "svcB", 0, 1*time.Second, true)
+	if err := hostA.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := hostB.Start(); err != nil {
+		t.Fatal(err)
+	}
+	endpointB := hostB.Registration().EndpointURL
+
+	// Block hostA with an in-flight request; hostB must still be marked draining immediately and shut down.
+	hostA.inFlight.Add(1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		DrainHostsConcurrently(hostA, hostB)
+	}()
+
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if hostA.Registration().HealthStatus == "draining" && hostB.Registration().HealthStatus == "stopped" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := hostA.Registration().HealthStatus; got != "draining" {
+		hostA.inFlight.Add(-1)
+		<-done
+		t.Fatalf("expected hostA draining while blocked, got %q", got)
+	}
+	if got := hostB.Registration().HealthStatus; got != "stopped" && got != "draining" {
+		hostA.inFlight.Add(-1)
+		<-done
+		t.Fatalf("expected hostB already draining/stopped while hostA blocked, got %q", got)
+	}
+	if resp, err := http.Get(endpointB + "/healthz"); err == nil {
+		code := resp.StatusCode
+		resp.Body.Close()
+		if code == http.StatusOK {
+			hostA.inFlight.Add(-1)
+			<-done
+			t.Fatal("expected hostB /healthz to stop returning 200 OK while hostA is still draining")
+		}
+	}
+	hostA.inFlight.Add(-1)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for DrainHostsConcurrently to finish")
+	}
+
+	// Parallel timing check: both blocked for 150ms must finish together well under 2x (plus headroom).
+	if err := hostA.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := hostB.Start(); err != nil {
+		t.Fatal(err)
+	}
+	hostA.inFlight.Add(1)
+	hostB.inFlight.Add(1)
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		hostA.inFlight.Add(-1)
+		hostB.inFlight.Add(-1)
+	}()
+	start := time.Now()
+	DrainHostsConcurrently(hostA, hostB)
+	elapsed := time.Since(start)
+	if elapsed > 600*time.Millisecond {
+		t.Fatalf("expected concurrent drain well below serial drainWindow, took %v", elapsed)
+	}
+}

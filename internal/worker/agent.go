@@ -188,7 +188,6 @@ type Agent struct {
 	procRunner  procgroup.Runner
 	ipcSrv      localipc.Server
 	svcMu                  sync.Mutex
-	svcEpoch               atomic.Uint64
 	svcHosts               map[string]*services.WorkerServiceHost
 	activeMu               sync.Mutex
 	activeJobID            string
@@ -361,51 +360,52 @@ func (a *Agent) servicesEligible(ctx context.Context) bool {
 	return true
 }
 
-func (a *Agent) startEnabledServicesIfIdle(ctx context.Context) {
+func (a *Agent) drainHostsLocked() {
+	hosts := make([]*services.WorkerServiceHost, 0, len(a.svcHosts))
+	for _, h := range a.svcHosts {
+		hosts = append(hosts, h)
+	}
+	services.DrainHostsConcurrently(hosts...)
+}
+
+func (a *Agent) reconcileServices(ctx context.Context) {
 	if len(a.svcHosts) == 0 {
 		return
 	}
-	epoch := a.svcEpoch.Add(1)
 	a.svcMu.Lock()
 	defer a.svcMu.Unlock()
-	if a.svcEpoch.Load() != epoch {
-		return
-	}
-	if !a.servicesEligible(ctx) {
-		return
-	}
-	for _, h := range a.svcHosts {
-		if err := h.Start(); err != nil {
-			log.Printf("failed to start opted-in service: %v", err)
+	if a.servicesEligible(ctx) {
+		for _, h := range a.svcHosts {
+			if err := h.Start(); err != nil {
+				log.Printf("failed to start opted-in service: %v", err)
+			}
 		}
+		return
 	}
+	a.drainHostsLocked()
 }
 
-func (a *Agent) drainAllServicesForEpoch(epoch uint64) {
+func (a *Agent) startEnabledServicesIfIdle(ctx context.Context) {
+	a.reconcileServices(ctx)
+}
+
+func (a *Agent) drainAllServicesAsync() {
+	if len(a.svcHosts) == 0 {
+		return
+	}
 	if a.beforeDrainHook != nil {
 		a.beforeDrainHook()
 	}
-	a.svcMu.Lock()
-	defer a.svcMu.Unlock()
-	if a.svcEpoch.Load() != epoch {
-		return
-	}
-	// Re-check live state under svcMu so a stale pre-resume observation never drains an eligible worker.
-	if a.servicesEligible(context.Background()) {
-		return
-	}
-	for _, h := range a.svcHosts {
-		h.BeginDrain()
-	}
+	a.reconcileServices(context.Background())
 }
 
 func (a *Agent) drainAllServices() {
-	a.svcEpoch.Add(1)
+	if len(a.svcHosts) == 0 {
+		return
+	}
 	a.svcMu.Lock()
 	defer a.svcMu.Unlock()
-	for _, h := range a.svcHosts {
-		h.BeginDrain()
-	}
+	a.drainHostsLocked()
 }
 
 func (a *Agent) handleIPC(req types.LocalIPCRequest) types.LocalIPCResponse {
@@ -422,8 +422,7 @@ func (a *Agent) handleIPC(req types.LocalIPCRequest) types.LocalIPCResponse {
 			reason = "owner_pause_now"
 		}
 		_, finalizing := a.triggerPreemption(reason)
-		drainEpoch := a.svcEpoch.Add(1)
-		go a.drainAllServicesForEpoch(drainEpoch)
+		go a.drainAllServicesAsync()
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
@@ -469,8 +468,7 @@ func (a *Agent) handleIPC(req types.LocalIPCRequest) types.LocalIPCResponse {
 		a.detector.ReportIdle(req.IdleSeconds, req.UserActive, req.Source)
 		if req.UserActive {
 			a.triggerPreemption("owner_activity_detected")
-			drainEpoch := a.svcEpoch.Add(1)
-			go a.drainAllServicesForEpoch(drainEpoch)
+			go a.drainAllServicesAsync()
 		}
 		return a.buildIPCStatus("idle updated")
 	case "simulate_activity":
@@ -480,8 +478,7 @@ func (a *Agent) handleIPC(req types.LocalIPCRequest) types.LocalIPCResponse {
 		}
 		a.detector.ReportActivity(src)
 		a.triggerPreemption(src)
-		drainEpoch := a.svcEpoch.Add(1)
-		go a.drainAllServicesForEpoch(drainEpoch)
+		go a.drainAllServicesAsync()
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
@@ -672,8 +669,7 @@ func (a *Agent) idleWatcherTick(ctx context.Context) {
 		if a.beforeWatcherDrainHook != nil {
 			a.beforeWatcherDrainHook()
 		}
-		drainEpoch := a.svcEpoch.Add(1)
-		a.drainAllServicesForEpoch(drainEpoch)
+		a.reconcileServices(ctx)
 		return
 	}
 	a.startEnabledServicesIfIdle(ctx)

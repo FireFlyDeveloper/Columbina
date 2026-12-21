@@ -71,6 +71,7 @@ type Server struct {
 	bgCtx                    context.Context
 	bgCancel                 context.CancelFunc
 	bgDone                   chan struct{}
+	startupCleanupDone       chan struct{}
 	localMu                  sync.Mutex
 	localCancel              context.CancelFunc
 	localDone                chan struct{}
@@ -186,7 +187,9 @@ func (s *Server) Store() *store.Store { return s.store }
 // Start binds both listeners, reconciles any interrupted two-phase promotions, and starts
 // background lease sweeper, log pruner, and health checker.
 func (s *Server) Start() error {
-	s.reconcilePendingPromotions()
+	// Settle only interrupted JobPromoting rows synchronously before binding listeners.
+	// Historical cleanup_pending work runs right away in backgroundLoops so large upgrades never block startup.
+	s.reconcilePendingPromotionsOnly()
 
 	mtlsLn, err := net.Listen("tcp", s.cfg.MTLSListen)
 	if err != nil {
@@ -212,6 +215,7 @@ func (s *Server) Start() error {
 		}
 	}()
 
+	s.startupCleanupDone = make(chan struct{})
 	s.bgDone = make(chan struct{})
 	go func() {
 		defer close(s.bgDone)
@@ -251,6 +255,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 }
 
 func (s *Server) backgroundLoops() {
+	s.reconcileCompletedCleanup(s.bgCtx)
+	if s.startupCleanupDone != nil {
+		close(s.startupCleanupDone)
+	}
+
 	sweepTicker := time.NewTicker(s.cfg.SweepInterval)
 	healthTicker := time.NewTicker(s.cfg.HealthCheckInterval)
 	pruneTicker := time.NewTicker(6 * time.Hour)
@@ -710,13 +719,19 @@ func (s *Server) cleanupCompletedJobAndMark(jobID string, leaseID int64, destDir
 	return nil
 }
 
-func (s *Server) reconcileCompletedCleanup() {
+func (s *Server) reconcileCompletedCleanup(ctx context.Context) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
 	pending, err := s.store.ListJobsPendingCleanup()
 	if err != nil {
 		log.Printf("list jobs pending cleanup error: %v", err)
 		return
 	}
 	for i := range pending {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
 		j := &pending[i]
 		var leaseID int64
 		if j.ActiveLeaseID != nil && *j.ActiveLeaseID > 0 {
@@ -905,7 +920,16 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted_path": destDir})
 }
 
-func (s *Server) reconcilePendingPromotions() {
+type finalizedCleanupItem struct {
+	jobID    string
+	leaseID  int64
+	destDir  string
+	manifest *types.OutputManifest
+}
+
+func (s *Server) reconcilePendingPromotionsOnly() {
+	var justFinalized []finalizedCleanupItem
+
 	s.promoteMu.Lock()
 	pending, err := s.store.ListPendingPromotions()
 	if err != nil {
@@ -926,6 +950,9 @@ func (s *Server) reconcilePendingPromotions() {
 				log.Printf("recovery finalize promotion failed for job=%s lease=%d: %v", p.JobID, p.LeaseID, err)
 				continue
 			}
+			justFinalized = append(justFinalized, finalizedCleanupItem{
+				jobID: p.JobID, leaseID: p.LeaseID, destDir: p.PromotedPath, manifest: p.Manifest,
+			})
 			log.Printf("recovery finalized promoted job=%s lease=%d", p.JobID, p.LeaseID)
 			continue
 		}
@@ -936,6 +963,9 @@ func (s *Server) reconcilePendingPromotions() {
 					log.Printf("recovery finalize after promotion failed for job=%s lease=%d: %v", p.JobID, p.LeaseID, fErr)
 					continue
 				}
+				justFinalized = append(justFinalized, finalizedCleanupItem{
+					jobID: p.JobID, leaseID: p.LeaseID, destDir: p.PromotedPath, manifest: p.Manifest,
+				})
 				log.Printf("recovery promoted and finalized job=%s lease=%d", p.JobID, p.LeaseID)
 				continue
 			}
@@ -954,8 +984,15 @@ func (s *Server) reconcilePendingPromotions() {
 	}
 	s.promoteMu.Unlock()
 
+	for _, item := range justFinalized {
+		_ = s.cleanupCompletedJobAndMark(item.jobID, item.leaseID, item.destDir, item.manifest)
+	}
+}
+
+func (s *Server) reconcilePendingPromotions() {
+	s.reconcilePendingPromotionsOnly()
 	// Run completed-job cleanup outside promoteMu using O(dirty) cleanup_pending rows.
-	s.reconcileCompletedCleanup()
+	s.reconcileCompletedCleanup(s.bgCtx)
 }
 
 func (s *Server) handleAdminStatus(w http.ResponseWriter, _ *http.Request) {

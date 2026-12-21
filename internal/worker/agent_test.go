@@ -592,6 +592,75 @@ func TestResumeWhileOwnerActiveDoesNotStartServiceUntilIdle(t *testing.T) {
 	}
 }
 
+func TestIneligibleStartDoesNotCancelPendingDrain(t *testing.T) {
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer coordSrv.Close()
+
+	hostA := services.NewWorkerServiceHost("wrk_inelig", "echoA", 0, 2*time.Second, true)
+	hostB := services.NewWorkerServiceHost("wrk_inelig", "echoB", 0, 2*time.Second, true)
+	if err := hostA.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := hostB.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer services.DrainHostsConcurrently(hostA, hostB)
+
+	endA := hostA.Registration().EndpointURL
+	endB := hostB.Registration().EndpointURL
+
+	drainEntered := make(chan struct{}, 1)
+	releaseDrain := make(chan struct{})
+	cfg := DefaultConfig()
+	cfg.WorkerID = "wrk_inelig"
+	cfg.CoordinatorURL = coordSrv.URL
+	ag := &Agent{
+		dataDir:  t.TempDir(),
+		cfg:      cfg,
+		client:   coordSrv.Client(),
+		detector: idle.NewDetector(idle.Options{ThresholdSec: 60, AssumeIdle: true}),
+		svcHosts: map[string]*services.WorkerServiceHost{"echoA": hostA, "echoB": hostB},
+		beforeDrainHook: func() {
+			select {
+			case drainEntered <- struct{}{}:
+			default:
+			}
+			<-releaseDrain
+		},
+	}
+
+	pauseResp := ag.handleIPC(types.LocalIPCRequest{Action: "pause", Reason: "inelig_start_test"})
+	if !pauseResp.OK || !pauseResp.Paused {
+		t.Fatalf("unexpected pause resp: %+v", pauseResp)
+	}
+	select {
+	case <-drainEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async drain to enter beforeDrainHook")
+	}
+
+	// An ineligible start attempt while paused MUST NOT cancel the pending drain — it drains immediately.
+	ag.startEnabledServicesIfIdle(context.Background())
+	close(releaseDrain)
+
+	for name, ep := range map[string]string{"echoA": endA, "echoB": endB} {
+		h := ag.svcHosts[name]
+		if got := h.Registration().HealthStatus; got == "healthy" {
+			t.Fatalf("expected %s drained after ineligible start attempt, got %q", name, got)
+		}
+		if resp, err := http.Get(ep + "/healthz"); err == nil {
+			code := resp.StatusCode
+			resp.Body.Close()
+			if code == http.StatusOK {
+				t.Fatalf("expected %s /healthz not to return 200 OK after pause", name)
+			}
+		}
+	}
+}
+
 func TestPauseInterruptsInFlightCompleteRetryAttempt(t *testing.T) {
 	retryStarted := make(chan struct{}, 1)
 	var retryCanceled atomic.Bool
