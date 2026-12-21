@@ -1,11 +1,13 @@
 package adapters
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"columbina/internal/cache"
@@ -151,5 +153,157 @@ func TestAllFiveAdapters(t *testing.T) {
 	// 5. CI adapter registered check.
 	if _, ok := reg.Get("ci_dev"); !ok {
 		t.Fatal("expected ci_dev adapter registered")
+	}
+}
+
+func TestMediaAdapterCheckpointResume(t *testing.T) {
+	base := t.TempDir()
+	shareMedia := filepath.Join(base, "media")
+	if err := os.MkdirAll(shareMedia, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 16) // 256 bytes = 4 chunks of 64 bytes
+	inPath := filepath.Join(shareMedia, "big.bin")
+	if err := os.WriteFile(inPath, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mapper := storage.NewPathMapper(map[string]string{"media": shareMedia})
+	ad := &MediaAdapter{}
+	spec, _ := json.Marshal(MediaSpec{
+		InputSharePath:  "share://media/big.bin",
+		OutputSharePath: "share://media/out",
+		OutputName:      "big-out.bin",
+		Mode:            "chunked_copy_verify",
+		ChunkBytes:      64,
+	})
+
+	// Lease 1: yield after 2 chunks.
+	yieldCh := make(chan struct{})
+	chunks := 0
+	var savedCP json.RawMessage
+	res1, err := ad.Run(context.Background(), &ExecutionContext{
+		Job:        types.Job{ID: "job_m_resume", Family: types.FamilyMedia, Spec: spec},
+		Lease:      types.Lease{ID: 1},
+		WorkDir:    filepath.Join(base, "w1"),
+		StagingDir: filepath.Join(base, "s1"),
+		YieldCh:    yieldCh,
+		PathMapper: mapper,
+		CheckpointFunc: func(cp json.RawMessage) error {
+			savedCP = cp
+			chunks++
+			if chunks == 2 {
+				close(yieldCh)
+			}
+			return nil
+		},
+	})
+	if !errors.Is(err, ErrYielded) || res1 == nil || !res1.Yielded || len(res1.Checkpoint) == 0 {
+		t.Fatalf("expected yield with checkpoint, res=%+v err=%v", res1, err)
+	}
+	var cp mediaCheckpoint
+	if err := json.Unmarshal(res1.Checkpoint, &cp); err != nil {
+		t.Fatal(err)
+	}
+	if cp.BytesWritten != 128 || cp.PartialSHA256 == "" {
+		t.Fatalf("unexpected checkpoint after yield: %+v", cp)
+	}
+
+	// Lease 2: simulate worker deleting lease 1 stagingDir, then resume from checkpoint.
+	_ = os.RemoveAll(res1.StagingDir)
+	var logs []string
+	res2, err := ad.Run(context.Background(), &ExecutionContext{
+		Job:        types.Job{ID: "job_m_resume", Family: types.FamilyMedia, Spec: spec, Checkpoint: res1.Checkpoint},
+		Lease:      types.Lease{ID: 2},
+		WorkDir:    filepath.Join(base, "w2"),
+		StagingDir: filepath.Join(base, "s2"),
+		YieldCh:    make(chan struct{}),
+		PathMapper: mapper,
+		LogFunc:    func(_, line string) { logs = append(logs, line) },
+	})
+	if err != nil {
+		t.Fatalf("resume run failed: %v", err)
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "resuming media copy at 128/256 bytes") {
+		t.Fatalf("expected resume log message, got %v", logs)
+	}
+	got, err := os.ReadFile(filepath.Join(res2.StagingDir, "big-out.bin"))
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("resumed output mismatch: len=%d err=%v", len(got), err)
+	}
+	if _, err := os.Stat(filepath.Join(shareMedia, ".checkpoints", "job_m_resume")); !os.IsNotExist(err) {
+		t.Fatalf("expected checkpoint dir removed after completion, err=%v", err)
+	}
+	_ = savedCP
+}
+
+func TestDataBatchAdapterCheckpointResume(t *testing.T) {
+	base := t.TempDir()
+	shareData := filepath.Join(base, "data")
+	inDir := filepath.Join(shareData, "docs")
+	if err := os.MkdirAll(inDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(inDir, "a.txt"), []byte("alpha beta"), 0o644)
+	_ = os.WriteFile(filepath.Join(inDir, "b.txt"), []byte("beta gamma"), 0o644)
+	_ = os.WriteFile(filepath.Join(inDir, "c.txt"), []byte("alpha delta"), 0o644)
+
+	mapper := storage.NewPathMapper(map[string]string{"data": shareData})
+	ad := &DataBatchAdapter{}
+	spec, _ := json.Marshal(DataBatchSpec{
+		InputSharePath:  "share://data/docs",
+		OutputSharePath: "share://data/out",
+		Operation:       "word_index",
+	})
+
+	yieldCh := make(chan struct{})
+	count := 0
+	res1, err := ad.Run(context.Background(), &ExecutionContext{
+		Job:        types.Job{ID: "job_db_resume", Family: types.FamilyDataBatch, Spec: spec},
+		Lease:      types.Lease{ID: 1},
+		WorkDir:    filepath.Join(base, "w1"),
+		StagingDir: filepath.Join(base, "s1"),
+		YieldCh:    yieldCh,
+		PathMapper: mapper,
+		CheckpointFunc: func(_ json.RawMessage) error {
+			count++
+			if count == 2 {
+				close(yieldCh)
+			}
+			return nil
+		},
+	})
+	if !errors.Is(err, ErrYielded) || len(res1.Checkpoint) == 0 {
+		t.Fatalf("expected yield with checkpoint, res=%+v err=%v", res1, err)
+	}
+
+	var logs []string
+	res2, err := ad.Run(context.Background(), &ExecutionContext{
+		Job:        types.Job{ID: "job_db_resume", Family: types.FamilyDataBatch, Spec: spec, Checkpoint: res1.Checkpoint},
+		Lease:      types.Lease{ID: 2},
+		WorkDir:    filepath.Join(base, "w2"),
+		StagingDir: filepath.Join(base, "s2"),
+		YieldCh:    make(chan struct{}),
+		PathMapper: mapper,
+		LogFunc:    func(_, line string) { logs = append(logs, line) },
+	})
+	if err != nil {
+		t.Fatalf("resume run failed: %v", err)
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "resuming data_batch word_index from file 2/3") {
+		t.Fatalf("expected resume log, got %v", logs)
+	}
+	raw, err := os.ReadFile(filepath.Join(res2.StagingDir, "index.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		FilesCount int            `json:"files_count"`
+		Counts     map[string]int `json:"counts"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.FilesCount != 3 || out.Counts["alpha"] != 2 || out.Counts["beta"] != 2 || out.Counts["gamma"] != 1 || out.Counts["delta"] != 1 {
+		t.Fatalf("unexpected resumed word counts: %+v", out)
 	}
 }

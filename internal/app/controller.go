@@ -61,6 +61,7 @@ type UpdateState struct {
 // Windows/Linux run-on-boot registration, optional system tray icon, and self-updater.
 type Controller struct {
 	opts        Options
+	workerOpMu  sync.Mutex
 	mu          sync.Mutex
 	appCfg      AppConfig
 	coordSrv    *coordinator.Server
@@ -349,6 +350,12 @@ func (c *Controller) isWorkerPaired() bool {
 
 // StartWorker starts the embedded opt-in worker agent if paired and not already running.
 func (c *Controller) StartWorker() error {
+	c.workerOpMu.Lock()
+	defer c.workerOpMu.Unlock()
+	return c.startWorkerLocked()
+}
+
+func (c *Controller) startWorkerLocked() error {
 	c.mu.Lock()
 	if c.workerAg != nil {
 		c.mu.Unlock()
@@ -380,7 +387,7 @@ func (c *Controller) StartWorker() error {
 
 	go func() {
 		err := ag.Run(wCtx)
-		done <- err
+		// Clear running state BEFORE signaling done so immediate restarts never see stale workerAg.
 		c.mu.Lock()
 		if c.workerAg == ag {
 			c.workerAg = nil
@@ -388,12 +395,20 @@ func (c *Controller) StartWorker() error {
 			c.workerDn = nil
 		}
 		c.mu.Unlock()
+		done <- err
+		close(done)
 	}()
 	return nil
 }
 
 // StopWorker cleanly stops the embedded worker agent.
 func (c *Controller) StopWorker() error {
+	c.workerOpMu.Lock()
+	defer c.workerOpMu.Unlock()
+	return c.stopWorkerLocked()
+}
+
+func (c *Controller) stopWorkerLocked() error {
 	c.mu.Lock()
 	cancel := c.workerCan
 	done := c.workerDn
@@ -620,20 +635,85 @@ func (c *Controller) workerIPCAction(w http.ResponseWriter, r *http.Request, act
 }
 
 func (c *Controller) handleWorkerRevoke(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ForceLocal bool   `json:"force_local"`
+		Reason     string `json:"reason"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body)
+	if strings.TrimSpace(body.Reason) == "" {
+		body.Reason = "desktop_app_revoke"
+	}
+
+	c.workerOpMu.Lock()
+	defer c.workerOpMu.Unlock()
+
 	c.mu.Lock()
 	ipcAddr := c.workerIPC
 	running := c.workerAg != nil
 	c.mu.Unlock()
-	if running {
-		_, _ = localipc.Send(r.Context(), ipcAddr, types.LocalIPCRequest{Action: "revoke", Reason: "desktop_app_revoke"})
-		_ = c.StopWorker()
-	}
-	// Remove local pairing config & certs cleanly.
+
+	coordRevoked := false
 	wDir := c.workerDir()
+	if running {
+		resp, err := localipc.Send(r.Context(), ipcAddr, types.LocalIPCRequest{
+			Action:     "revoke",
+			Reason:     body.Reason,
+			ForceLocal: body.ForceLocal,
+		})
+		if err != nil {
+			if !body.ForceLocal {
+				writeJSON(w, http.StatusBadGateway, map[string]any{
+					"ok":                  false,
+					"coordinator_revoked": false,
+					"error":               "failed to revoke via worker IPC: " + err.Error(),
+				})
+				return
+			}
+		} else if !resp.OK && !body.ForceLocal {
+			writeJSON(w, http.StatusBadGateway, map[string]any{
+				"ok":                  false,
+				"coordinator_revoked": false,
+				"error":               resp.Error,
+			})
+			return
+		} else {
+			coordRevoked = resp.CoordinatorRevoked
+		}
+		_ = c.stopWorkerLocked()
+	} else if c.isWorkerPaired() {
+		cfg, err := worker.LoadConfig(wDir)
+		if err != nil {
+			if !body.ForceLocal {
+				writeJSON(w, http.StatusBadGateway, map[string]any{
+					"ok":                  false,
+					"coordinator_revoked": false,
+					"error":               "load worker config for revocation: " + err.Error(),
+				})
+				return
+			}
+		} else if rErr := worker.RevokeWithCoordinator(r.Context(), cfg, body.Reason); rErr != nil {
+			if !body.ForceLocal {
+				writeJSON(w, http.StatusBadGateway, map[string]any{
+					"ok":                  false,
+					"coordinator_revoked": false,
+					"error":               rErr.Error(),
+				})
+				return
+			}
+		} else {
+			coordRevoked = true
+		}
+	}
+
+	// Remove local pairing config & certs only after confirmed revocation or explicit force_local.
 	_ = os.Remove(filepath.Join(wDir, "worker.json"))
 	_ = os.Remove(filepath.Join(wDir, "worker.crt"))
 	_ = os.Remove(filepath.Join(wDir, "worker.key"))
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                  true,
+		"coordinator_revoked": coordRevoked,
+		"local_removed":       true,
+	})
 }
 
 func (c *Controller) handleWorkerConfig(w http.ResponseWriter, r *http.Request) {
@@ -729,16 +809,19 @@ func (c *Controller) handleWorkerConfig(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	c.workerOpMu.Lock()
 	c.mu.Lock()
 	wasRunning := c.workerAg != nil
 	c.mu.Unlock()
 	if wasRunning && c.isWorkerPaired() {
-		_ = c.StopWorker()
-		if err := c.StartWorker(); err != nil {
+		_ = c.stopWorkerLocked()
+		if err := c.startWorkerLocked(); err != nil {
+			c.workerOpMu.Unlock()
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "saved, restart failed: " + err.Error()})
 			return
 		}
 	}
+	c.workerOpMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

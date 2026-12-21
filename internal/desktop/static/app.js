@@ -654,8 +654,27 @@
 
   document.getElementById('w-btn-revoke').addEventListener('click', () => {
     askConfirm('Revoke this worker?', 'This immediately revokes the device certificate on the coordinator and deletes local keys.', async () => {
-      await api('/api/app/worker/revoke', { method: 'POST' });
-      showToast('Worker pairing revoked.');
+      try {
+        const res = await api('/api/app/worker/revoke', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ force_local: false })
+        });
+        showToast(res.coordinator_revoked ? 'Worker pairing revoked on coordinator.' : 'Local credentials removed.');
+      } catch (err) {
+        askConfirm(
+          'Coordinator unreachable',
+          `Could not confirm revocation on the coordinator (${err.message}). Remove local credentials anyway? You must still revoke this certificate on the coordinator.`,
+          async () => {
+            await api('/api/app/worker/revoke', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ force_local: true })
+            });
+            showToast('Local keys removed. Revoke on coordinator when online.');
+          }
+        );
+      }
     });
   });
 

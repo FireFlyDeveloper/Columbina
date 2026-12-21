@@ -25,7 +25,8 @@ type DataBatchSpec struct {
 }
 
 type dataBatchCheckpoint struct {
-	LastFileIndex int `json:"last_file_index"`
+	LastFileIndex int            `json:"last_file_index"`
+	Counts        map[string]int `json:"counts,omitempty"`
 }
 
 // DataBatchAdapter executes deterministic repeat-safe batch jobs with lease-fenced output promotion.
@@ -85,8 +86,20 @@ func (a *DataBatchAdapter) Run(ctx context.Context, ec *ExecutionContext) (*RunR
 		}
 		counts := make(map[string]int)
 		var cp dataBatchCheckpoint
-		for i, f := range files {
+		startIdx := 0
+		if len(ec.Job.Checkpoint) > 0 {
+			if err := json.Unmarshal(ec.Job.Checkpoint, &cp); err == nil && cp.LastFileIndex > 0 && cp.LastFileIndex <= len(files) && cp.Counts != nil {
+				counts = cp.Counts
+				startIdx = cp.LastFileIndex
+				ec.logf("stdout", "resuming data_batch word_index from file %d/%d", startIdx, len(files))
+			} else {
+				cp = dataBatchCheckpoint{}
+			}
+		}
+		for i := startIdx; i < len(files); i++ {
+			f := files[i]
 			if ec.yielded() {
+				cp.Counts = counts
 				cpBytes, _ := json.Marshal(cp)
 				_ = ec.saveCheckpoint(cp)
 				return &RunResult{Yielded: true, StagingDir: stagingDir, Checkpoint: json.RawMessage(cpBytes)}, ErrYielded
@@ -99,6 +112,7 @@ func (a *DataBatchAdapter) Run(ctx context.Context, ec *ExecutionContext) (*RunR
 				counts[w]++
 			}
 			cp.LastFileIndex = i + 1
+			cp.Counts = counts
 			_ = ec.saveCheckpoint(cp)
 			if ec.ProgressFunc != nil && len(files) > 0 {
 				ec.ProgressFunc(((i + 1) * 100) / len(files))

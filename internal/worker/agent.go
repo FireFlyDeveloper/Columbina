@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"columbina/internal/adapters"
@@ -396,13 +397,18 @@ func (a *Agent) handleIPC(req types.LocalIPCRequest) types.LocalIPCResponse {
 		if reason == "" {
 			reason = "worker_owner_ipc_revoke"
 		}
-		if err := a.SelfRevoke(context.Background(), reason); err != nil {
-			return types.LocalIPCResponse{OK: false, Error: err.Error()}
-		}
+		coordRevoked, err := a.SelfRevokeWithOptions(context.Background(), reason, req.ForceLocal)
 		a.cfgMu.RLock()
 		wid := a.cfg.WorkerID
 		a.cfgMu.RUnlock()
-		return types.LocalIPCResponse{OK: true, WorkerID: wid, Status: types.WorkerRevoked, Message: "worker pairing revoked"}
+		if err != nil && !req.ForceLocal {
+			return types.LocalIPCResponse{OK: false, WorkerID: wid, CoordinatorRevoked: false, Error: err.Error()}
+		}
+		msg := "worker pairing revoked on coordinator"
+		if !coordRevoked {
+			msg = "local credentials removed without coordinator confirmation"
+		}
+		return types.LocalIPCResponse{OK: true, WorkerID: wid, Status: types.WorkerRevoked, CoordinatorRevoked: coordRevoked, Message: msg}
 	default:
 		return types.LocalIPCResponse{OK: false, Error: "unknown IPC action: " + req.Action}
 	}
@@ -459,12 +465,67 @@ func (a *Agent) triggerPreemption(reason string) {
 	}
 }
 
+// RevokeWithCoordinator sends a self-revoke request using stored mTLS credentials (used when the
+// worker agent is not currently running). HTTP 200 or 401/403 (already revoked) counts as confirmed.
+func RevokeWithCoordinator(ctx context.Context, cfg Config, reason string) error {
+	caPEM, err := os.ReadFile(cfg.CACertPath)
+	if err != nil {
+		return fmt.Errorf("read CA cert: %w", err)
+	}
+	certPEM, err := os.ReadFile(cfg.ClientCertPath)
+	if err != nil {
+		return fmt.Errorf("read worker cert: %w", err)
+	}
+	keyPEM, err := os.ReadFile(cfg.ClientKeyPath)
+	if err != nil {
+		return fmt.Errorf("read worker key: %w", err)
+	}
+	tlsCfg, err := pki.WorkerMTLSConfig(caPEM, certPEM, keyPEM)
+	if err != nil {
+		return err
+	}
+	cli := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{TLSClientConfig: tlsCfg}}
+	body, _ := json.Marshal(map[string]string{"reason": reason})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(cfg.CoordinatorURL, "/")+"/api/v1/worker/self-revoke", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := cli.Do(req)
+	if err != nil {
+		return fmt.Errorf("contact coordinator for revocation: %w", err)
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return nil
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("coordinator rejected revocation (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(data)))
+	}
+	return nil
+}
+
 // SelfRevoke revokes this worker's pairing on the coordinator, removes local certs, and stops the agent.
+// Local credentials are kept if the coordinator cannot confirm revocation.
 func (a *Agent) SelfRevoke(ctx context.Context, reason string) error {
+	_, err := a.SelfRevokeWithOptions(ctx, reason, false)
+	return err
+}
+
+// SelfRevokeWithOptions revokes on the coordinator before removing local credentials. When forceLocal
+// is true, local credentials are removed even if the coordinator is unreachable, returning
+// coordinatorRevoked=false so callers report the state honestly.
+func (a *Agent) SelfRevokeWithOptions(ctx context.Context, reason string, forceLocal bool) (coordinatorRevoked bool, err error) {
+	body, _ := json.Marshal(map[string]string{"reason": reason})
+	postErr := a.postMTLS(ctx, "/api/v1/worker/self-revoke", body, nil)
+	confirmed := postErr == nil || errors.Is(postErr, ErrRevoked)
+	if !confirmed && !forceLocal {
+		return false, fmt.Errorf("coordinator revocation failed: %w", postErr)
+	}
+
 	a.triggerPreemption(reason)
 	a.drainAllServices()
-	body, _ := json.Marshal(map[string]string{"reason": reason})
-	_ = a.postMTLS(ctx, "/api/v1/worker/self-revoke", body, nil)
 	a.activeMu.Lock()
 	a.revoked = true
 	a.activeMu.Unlock()
@@ -475,7 +536,10 @@ func (a *Agent) SelfRevoke(ctx context.Context, reason string) error {
 	_ = os.Remove(certPath)
 	_ = os.Remove(keyPath)
 	a.cancelAgent()
-	return nil
+	if confirmed {
+		return true, nil
+	}
+	return false, postErr
 }
 
 func (a *Agent) idleWatcherLoop(ctx context.Context) {
@@ -681,6 +745,20 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 	if hbInterval > 2*time.Second {
 		hbInterval = 2 * time.Second
 	}
+	var finalizing atomic.Bool
+	uploadCtx, uploadCancel := context.WithCancel(ctx)
+	defer uploadCancel()
+
+	var hbStopped bool
+	stopHB := func() {
+		if !hbStopped {
+			hbStopped = true
+			close(hbStop)
+			<-hbDone
+		}
+	}
+	defer stopHB()
+
 	go func() {
 		defer close(hbDone)
 		t := time.NewTicker(hbInterval)
@@ -691,19 +769,24 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 			case <-hbStop:
 				return
 			case <-t.C:
-				if reason := criticalPressureReason(ProbeCapabilities(a.dataDir, a.mapper, a.modelCache)); reason != "" {
-					pressureStrikes++
-					if pressureStrikes >= 2 {
-						a.triggerPreemption("resource_pressure: " + reason)
-						return
+				if !finalizing.Load() {
+					if reason := criticalPressureReason(ProbeCapabilities(a.dataDir, a.mapper, a.modelCache)); reason != "" {
+						pressureStrikes++
+						if pressureStrikes >= 2 {
+							a.triggerPreemption("resource_pressure: " + reason)
+							return
+						}
+					} else {
+						pressureStrikes = 0
 					}
-				} else {
-					pressureStrikes = 0
 				}
-				logMu.Lock()
-				batch := logs
-				logs = nil
-				logMu.Unlock()
+				var batch []types.LogChunk
+				if !finalizing.Load() {
+					logMu.Lock()
+					batch = logs
+					logs = nil
+					logMu.Unlock()
+				}
 				cpMu.Lock()
 				cpSnap := latestCP
 				cpMu.Unlock()
@@ -712,6 +795,7 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 				err := a.postMTLS(ctx, fmt.Sprintf("/api/v1/worker/leases/%d/heartbeat", lease.ID), body, &hbResp)
 				if err != nil || hbResp.Cancel {
 					a.triggerPreemption("lease_lost_or_canceled")
+					uploadCancel()
 					return
 				}
 			}
@@ -743,9 +827,6 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 		CheckpointFunc:        cpFn,
 	})
 
-	close(hbStop)
-	<-hbDone
-
 	logMu.Lock()
 	remainingLogs := logs
 	logs = nil
@@ -755,6 +836,7 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 	cpMu.Unlock()
 
 	if errors.Is(err, adapters.ErrYielded) || (res != nil && res.Yielded) {
+		stopHB()
 		a.activeMu.Lock()
 		reason := a.yieldReason
 		a.activeMu.Unlock()
@@ -769,31 +851,44 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 		return
 	}
 	if err != nil {
+		stopHB()
 		a.reportFail(ctx, lease.ID, err.Error(), true, remainingLogs)
 		_ = os.RemoveAll(stagingDir)
 		return
 	}
 
-	// Upload small HTTP artifacts before committing completion.
+	// Keep renewing the lease throughout artifact upload so slow transfers do not expire it.
+	finalizing.Store(true)
 	if res.Manifest != nil && res.Manifest.Kind == "small_http" {
 		for _, ent := range res.Manifest.Entries {
 			full := filepath.Join(res.StagingDir, filepath.FromSlash(ent.RelPath))
 			data, rErr := os.ReadFile(full)
 			if rErr != nil {
+				stopHB()
 				a.reportFail(ctx, lease.ID, "read artifact: "+rErr.Error(), true, remainingLogs)
+				_ = os.RemoveAll(stagingDir)
 				return
 			}
 			u := fmt.Sprintf("/api/v1/worker/leases/%d/artifacts?name=%s", lease.ID, url.QueryEscape(ent.RelPath))
-			if err := a.postRawMTLS(ctx, u, data); err != nil {
+			if err := a.postRawMTLS(uploadCtx, u, data); err != nil {
+				stopHB()
 				a.reportFail(ctx, lease.ID, "upload artifact: "+err.Error(), true, remainingLogs)
+				_ = os.RemoveAll(stagingDir)
 				return
 			}
 		}
 	}
 
+	stopHB()
 	compBody, _ := json.Marshal(types.CompleteRequest{Manifest: res.Manifest, Logs: remainingLogs})
-	if err := a.postMTLS(ctx, fmt.Sprintf("/api/v1/worker/leases/%d/complete", lease.ID), compBody, nil); err != nil {
-		log.Printf("complete lease %d rejected: %v", lease.ID, err)
+	compPath := fmt.Sprintf("/api/v1/worker/leases/%d/complete", lease.ID)
+	compErr := a.postMTLS(ctx, compPath, compBody, nil)
+	if compErr != nil && !errors.Is(compErr, ErrRevoked) && !strings.HasPrefix(compErr.Error(), "HTTP 4") {
+		time.Sleep(250 * time.Millisecond)
+		compErr = a.postMTLS(ctx, compPath, compBody, nil)
+	}
+	if compErr != nil {
+		log.Printf("complete lease %d rejected: %v", lease.ID, compErr)
 	}
 	_ = os.RemoveAll(stagingDir)
 }

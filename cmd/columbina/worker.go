@@ -165,14 +165,22 @@ func cmdWorkerRevoke(args []string) {
 	fs := flag.NewFlagSet("worker revoke", flag.ExitOnError)
 	dataDir := fs.String("data-dir", "./data/worker", "worker local data dir")
 	ipcAddr := fs.String("ipc-addr", "", "local IPC address")
+	forceLocal := fs.Bool("force-local", false, "remove local credentials even if coordinator is unreachable")
 	_ = fs.Parse(args)
 	addr := *ipcAddr
 	if addr == "" {
 		addr = localipc.DefaultAddress(*dataDir)
 	}
-	resp, err := localipc.Send(context.Background(), addr, types.LocalIPCRequest{Action: "revoke", Reason: "cli_worker_revoke"})
+	resp, err := localipc.Send(context.Background(), addr, types.LocalIPCRequest{
+		Action:     "revoke",
+		Reason:     "cli_worker_revoke",
+		ForceLocal: *forceLocal,
+	})
 	if err != nil {
 		log.Fatalf("revoke via IPC failed: %v", err)
 	}
-	fmt.Printf("ok=%v message=%s\n", resp.OK, resp.Message)
+	if !resp.OK {
+		log.Fatalf("revoke rejected: %s (re-run with --force-local to remove local keys without coordinator confirmation)", resp.Error)
+	}
+	fmt.Printf("ok=%v coordinator_revoked=%v message=%s\n", resp.OK, resp.CoordinatorRevoked, resp.Message)
 }

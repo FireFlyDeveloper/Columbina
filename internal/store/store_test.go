@@ -128,3 +128,84 @@ func TestStorePairingLeaseFencingAndBackup(t *testing.T) {
 		t.Fatalf("expected ErrWorkerRevoked, got %v", err)
 	}
 }
+
+func TestStoreTwoPhasePromotionAndAbort(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "columbina.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	now := time.Date(2026, 12, 21, 1, 0, 0, 0, time.UTC)
+	tok, _ := st.CreatePairingToken("w", 5*time.Minute, now)
+	_ = st.ConsumePairingTokenAndCreateWorker(tok.Token, &types.Worker{ID: "wrk_p", Name: "p", OS: "linux", Arch: "amd64", CertSerial: "ser1", CertPEM: "pem"}, now)
+
+	job := &types.Job{
+		ID:          "job_p",
+		Family:      types.FamilyCIDev,
+		Name:        "two-phase",
+		Spec:        json.RawMessage(`{"command":["echo","ok"]}`),
+		RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 2, LeaseDurationSec: 30},
+	}
+	if err := st.CreateJob(job, now); err != nil {
+		t.Fatal(err)
+	}
+	lease, _, err := st.ClaimNextLease("wrk_p", func(*types.Job) bool { return true }, now)
+	if err != nil || lease == nil {
+		t.Fatalf("ClaimNextLease: %v", err)
+	}
+
+	manifest := &types.OutputManifest{
+		JobID:   "job_p",
+		LeaseID: lease.ID,
+		Kind:    "small_http",
+		Entries: []types.ArtifactEntry{{Name: "out.txt", Kind: "small_http", RelPath: "out.txt", SizeBytes: 4, SHA256: "abcd"}},
+	}
+	if _, err := st.BeginPromotion(lease.ID, "wrk_p", manifest, "/tmp/dest", nil, now.Add(time.Second)); err != nil {
+		t.Fatalf("BeginPromotion: %v", err)
+	}
+	// Idempotent BeginPromotion retry succeeds while in LeasePromoting.
+	if _, err := st.BeginPromotion(lease.ID, "wrk_p", manifest, "/tmp/dest", nil, now.Add(2*time.Second)); err != nil {
+		t.Fatalf("BeginPromotion idempotent retry: %v", err)
+	}
+	// CancelJob must reject jobs already in JobPromoting.
+	if err := st.CancelJob("job_p", "admin", now.Add(2*time.Second)); !errors.Is(err, ErrInvalidOperation) {
+		t.Fatalf("expected ErrInvalidOperation canceling promoting job, got %v", err)
+	}
+	// ExpireStaleLeases must not overwrite promoting lease.
+	if _, n, err := st.ExpireStaleLeases(now.Add(60 * time.Second)); err != nil || n != 0 {
+		t.Fatalf("expected 0 expired promoting leases, got n=%d err=%v", n, err)
+	}
+	pending, err := st.ListPendingPromotions()
+	if err != nil || len(pending) != 1 || pending[0].JobID != "job_p" {
+		t.Fatalf("expected 1 pending promotion, got %+v err=%v", pending, err)
+	}
+	// AbortPromotion requeues retry-safe job.
+	if err := st.AbortPromotion(lease.ID, "coordinator", "disk full", true, now.Add(3*time.Second)); err != nil {
+		t.Fatalf("AbortPromotion: %v", err)
+	}
+	j, _ := st.GetJob("job_p")
+	if j.Status != types.JobQueued {
+		t.Fatalf("expected job requeued after abort, got %s", j.Status)
+	}
+
+	// Claim again, begin promotion, and finalize.
+	lease2, _, err := st.ClaimNextLease("wrk_p", func(*types.Job) bool { return true }, now.Add(4*time.Second))
+	if err != nil || lease2 == nil {
+		t.Fatalf("ClaimNextLease 2: %v", err)
+	}
+	manifest.LeaseID = lease2.ID
+	if _, err := st.BeginPromotion(lease2.ID, "wrk_p", manifest, "/tmp/dest", nil, now.Add(5*time.Second)); err != nil {
+		t.Fatalf("BeginPromotion 2: %v", err)
+	}
+	if err := st.FinalizePromotion(lease2.ID, "wrk_p", manifest, "/tmp/dest", now.Add(6*time.Second)); err != nil {
+		t.Fatalf("FinalizePromotion: %v", err)
+	}
+	// Duplicate FinalizePromotion is idempotent; BeginPromotion returns ErrAlreadyCompleted.
+	if err := st.FinalizePromotion(lease2.ID, "wrk_p", manifest, "/tmp/dest", now.Add(7*time.Second)); err != nil {
+		t.Fatalf("FinalizePromotion duplicate: %v", err)
+	}
+	if _, err := st.BeginPromotion(lease2.ID, "wrk_p", manifest, "/tmp/dest", nil, now.Add(7*time.Second)); !errors.Is(err, ErrAlreadyCompleted) {
+		t.Fatalf("expected ErrAlreadyCompleted, got %v", err)
+	}
+}

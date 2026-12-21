@@ -24,8 +24,19 @@ var (
 	ErrInvalidToken     = errors.New("pairing token invalid, expired, or already used")
 	ErrWorkerRevoked    = errors.New("worker certificate has been revoked")
 	ErrStaleLease       = errors.New("lease is expired, inactive, or superseded by a newer fencing token")
+	ErrAlreadyCompleted = errors.New("lease already completed")
 	ErrInvalidOperation = errors.New("invalid state transition")
 )
+
+// PendingPromotion describes a job whose lease entered two-phase promotion before finalizing.
+type PendingPromotion struct {
+	JobID          string
+	LeaseID        int64
+	WorkerID       string
+	StagingRelPath string
+	PromotedPath   string
+	Manifest       *types.OutputManifest
+}
 
 // Store wraps a strictly local SQLite database for durable Columbina coordinator state.
 type Store struct {
@@ -715,7 +726,7 @@ func (s *Store) CancelJob(jobID, actor string, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	if types.JobStatus(status) == types.JobCompleted || types.JobStatus(status) == types.JobCanceled {
+	if types.JobStatus(status) == types.JobCompleted || types.JobStatus(status) == types.JobCanceled || types.JobStatus(status) == types.JobPromoting {
 		return ErrInvalidOperation
 	}
 	if activeLease.Valid {
@@ -975,6 +986,232 @@ func (s *Store) HeartbeatLease(leaseID int64, workerID string, checkpoint json.R
 		return time.Time{}, false, err
 	}
 	return newExp, false, tx.Commit()
+}
+
+// BeginPromotion transitions an active lease into two-phase promotion before outputs are published
+// to their destination path, preventing concurrent cancellation or lease expiry races.
+func (s *Store) BeginPromotion(leaseID int64, workerID string, manifest *types.OutputManifest, promotedPath string, logs []types.LogChunk, now time.Time) (string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+
+	var jobID, lWorker, state, expStr string
+	err = tx.QueryRow(`SELECT job_id, worker_id, state, expires_at FROM leases WHERE id = ?`, leaseID).
+		Scan(&jobID, &lWorker, &state, &expStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrStaleLease
+	}
+	if err != nil {
+		return "", err
+	}
+	if lWorker != workerID {
+		return "", ErrStaleLease
+	}
+	if types.LeaseState(state) == types.LeaseCompleted {
+		return jobID, ErrAlreadyCompleted
+	}
+	if types.LeaseState(state) == types.LeasePromoting {
+		return jobID, nil
+	}
+	if types.LeaseState(state) != types.LeaseActive || !parseTime(expStr).After(now.UTC()) {
+		return "", ErrStaleLease
+	}
+
+	var jobStatus string
+	var activeLease sql.NullInt64
+	if err := tx.QueryRow(`SELECT status, active_lease_id FROM jobs WHERE id = ?`, jobID).Scan(&jobStatus, &activeLease); err != nil {
+		return "", err
+	}
+	if !activeLease.Valid || activeLease.Int64 != leaseID {
+		return "", ErrStaleLease
+	}
+	if types.JobStatus(jobStatus) != types.JobLeased && types.JobStatus(jobStatus) != types.JobRunning {
+		return "", ErrStaleLease
+	}
+
+	var manifestJSON string
+	if manifest != nil {
+		b, _ := json.Marshal(manifest)
+		manifestJSON = string(b)
+	}
+	if _, err := tx.Exec(`UPDATE leases SET state = ?, last_heartbeat_at = ? WHERE id = ?`,
+		string(types.LeasePromoting), fmtTime(now), leaseID); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(`UPDATE jobs SET status = ?, output_manifest_json = ?, promoted_path = ?, updated_at = ? WHERE id = ?`,
+		string(types.JobPromoting), manifestJSON, promotedPath, fmtTime(now), jobID); err != nil {
+		return "", err
+	}
+	if err := insertLogsTx(tx, jobID, leaseID, logs, now); err != nil {
+		return "", err
+	}
+	if err := appendAuditTx(tx, now, workerID, "promotion.started", "job", jobID, map[string]any{
+		"lease_id":      leaseID,
+		"promoted_path": promotedPath,
+	}); err != nil {
+		return "", err
+	}
+	return jobID, tx.Commit()
+}
+
+// FinalizePromotion commits a LeasePromoting/JobPromoting record to completed after outputs are on disk.
+func (s *Store) FinalizePromotion(leaseID int64, workerID string, manifest *types.OutputManifest, promotedPath string, now time.Time) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var jobID, lWorker, state string
+	err = tx.QueryRow(`SELECT job_id, worker_id, state FROM leases WHERE id = ?`, leaseID).
+		Scan(&jobID, &lWorker, &state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrStaleLease
+	}
+	if err != nil {
+		return err
+	}
+	if lWorker != workerID {
+		return ErrStaleLease
+	}
+	if types.LeaseState(state) == types.LeaseCompleted {
+		return nil
+	}
+	if types.LeaseState(state) != types.LeasePromoting {
+		return ErrStaleLease
+	}
+
+	var jobStatus string
+	var activeLease sql.NullInt64
+	if err := tx.QueryRow(`SELECT status, active_lease_id FROM jobs WHERE id = ?`, jobID).Scan(&jobStatus, &activeLease); err != nil {
+		return err
+	}
+	if !activeLease.Valid || activeLease.Int64 != leaseID || types.JobStatus(jobStatus) != types.JobPromoting {
+		return ErrStaleLease
+	}
+
+	var existingArtifacts int
+	if err := tx.QueryRow(`SELECT COUNT(1) FROM artifacts WHERE job_id = ? AND lease_id = ?`, jobID, leaseID).Scan(&existingArtifacts); err != nil {
+		return err
+	}
+	var manifestJSON string
+	if manifest != nil {
+		b, _ := json.Marshal(manifest)
+		manifestJSON = string(b)
+		if existingArtifacts == 0 {
+			for _, ent := range manifest.Entries {
+				artPath := ent.LogicalPath
+				if artPath == "" && promotedPath != "" {
+					artPath = filepath.Join(promotedPath, filepath.FromSlash(ent.RelPath))
+				}
+				_, err = tx.Exec(`INSERT INTO artifacts (id, job_id, lease_id, name, kind, storage_path, logical_path, sha256, size_bytes, promoted, created_at)
+					VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+					randomID("art"), jobID, leaseID, ent.Name, ent.Kind, artPath, ent.LogicalPath, ent.SHA256, ent.SizeBytes, fmtTime(now))
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+
+	if _, err := tx.Exec(`UPDATE leases SET state = ?, ended_at = ? WHERE id = ?`,
+		string(types.LeaseCompleted), fmtTime(now), leaseID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE jobs SET status = ?, output_manifest_json = ?, promoted_path = ?, error_message = '', updated_at = ?, completed_at = ? WHERE id = ?`,
+		string(types.JobCompleted), manifestJSON, promotedPath, fmtTime(now), fmtTime(now), jobID); err != nil {
+		return err
+	}
+	if err := appendAuditTx(tx, now, workerID, "job.completed", "job", jobID, map[string]any{
+		"lease_id":      leaseID,
+		"promoted_path": promotedPath,
+	}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// AbortPromotion rolls a LeasePromoting/JobPromoting record back to queued (if retryable) or failed.
+func (s *Store) AbortPromotion(leaseID int64, actor, errMsg string, retryable bool, now time.Time) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var jobID, state string
+	err = tx.QueryRow(`SELECT job_id, state FROM leases WHERE id = ?`, leaseID).Scan(&jobID, &state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrStaleLease
+	}
+	if err != nil {
+		return err
+	}
+	if types.LeaseState(state) != types.LeasePromoting {
+		return ErrStaleLease
+	}
+
+	var rpJSON string
+	var attemptCount, maxRetries int
+	if err := tx.QueryRow(`SELECT retry_policy_json, attempt_count, max_retries FROM jobs WHERE id = ?`, jobID).
+		Scan(&rpJSON, &attemptCount, &maxRetries); err != nil {
+		return err
+	}
+	var rp types.RetryPolicy
+	_ = json.Unmarshal([]byte(rpJSON), &rp)
+
+	if _, err := tx.Exec(`UPDATE leases SET state = ?, ended_at = ? WHERE id = ?`,
+		string(types.LeaseFailed), fmtTime(now), leaseID); err != nil {
+		return err
+	}
+	nextStatus := types.JobFailed
+	if retryable && rp.RetrySafe && attemptCount <= maxRetries {
+		nextStatus = types.JobQueued
+	}
+	if _, err := tx.Exec(`UPDATE jobs SET status = ?, active_lease_id = NULL, output_manifest_json = '', promoted_path = '', error_message = ?, updated_at = ? WHERE id = ?`,
+		string(nextStatus), errMsg, fmtTime(now), jobID); err != nil {
+		return err
+	}
+	if err := appendAuditTx(tx, now, actor, "promotion.aborted", "job", jobID, map[string]any{
+		"lease_id": leaseID,
+		"error":    errMsg,
+		"requeued": nextStatus == types.JobQueued,
+	}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ListPendingPromotions returns all jobs left in JobPromoting so startup recovery can reconcile them.
+func (s *Store) ListPendingPromotions() ([]PendingPromotion, error) {
+	rows, err := s.db.Query(`SELECT j.id, l.id, l.worker_id, l.staging_rel_path, j.promoted_path, j.output_manifest_json
+		FROM jobs j
+		JOIN leases l ON j.active_lease_id = l.id
+		WHERE j.status = ? AND l.state = ?`,
+		string(types.JobPromoting), string(types.LeasePromoting))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []PendingPromotion
+	for rows.Next() {
+		var p PendingPromotion
+		var manifestJSON sql.NullString
+		if err := rows.Scan(&p.JobID, &p.LeaseID, &p.WorkerID, &p.StagingRelPath, &p.PromotedPath, &manifestJSON); err != nil {
+			return nil, err
+		}
+		if manifestJSON.Valid && manifestJSON.String != "" {
+			var m types.OutputManifest
+			if err := json.Unmarshal([]byte(manifestJSON.String), &m); err == nil {
+				p.Manifest = &m
+			}
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
 }
 
 // CompleteLease atomically verifies the active lease fencing token, records promoted artifacts,
@@ -1247,7 +1484,7 @@ func requeueOrFailJobTx(tx *sql.Tx, jobID, reason string, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	if types.JobStatus(status) == types.JobCompleted || types.JobStatus(status) == types.JobCanceled {
+	if types.JobStatus(status) == types.JobCompleted || types.JobStatus(status) == types.JobCanceled || types.JobStatus(status) == types.JobPromoting {
 		return nil
 	}
 	var rp types.RetryPolicy

@@ -27,8 +27,9 @@ type MediaSpec struct {
 }
 
 type mediaCheckpoint struct {
-	ChunksCompleted int   `json:"chunks_completed"`
-	BytesWritten    int64 `json:"bytes_written"`
+	ChunksCompleted int    `json:"chunks_completed"`
+	BytesWritten    int64  `json:"bytes_written"`
+	PartialSHA256   string `json:"partial_sha256,omitempty"`
 }
 
 // MediaAdapter processes media jobs directly over mounted shared storage (SMB/NAS) with integrity checks.
@@ -122,7 +123,18 @@ func (a *MediaAdapter) Run(ctx context.Context, ec *ExecutionContext) (*RunResul
 			return nil, fmt.Errorf("ffmpeg failed: %w", err)
 		}
 	} else {
-		// Chunked shared-storage processing with integrity verification and checkpointing.
+		// Chunked shared-storage processing with integrity verification and real checkpoint resume.
+		mountName, _, _, err := ec.PathMapper.Resolve(spec.OutputSharePath)
+		if err != nil {
+			return nil, fmt.Errorf("media output mount resolution failed: %w", err)
+		}
+		mountRoot, _ := ec.PathMapper.MountRoot(mountName)
+		ckptDir := filepath.Join(mountRoot, ".checkpoints", ec.Job.ID)
+		if err := os.MkdirAll(ckptDir, 0o755); err != nil {
+			return nil, err
+		}
+		partPath := filepath.Join(ckptDir, outName+".part")
+
 		inF, err := os.Open(inLocal)
 		if err != nil {
 			return nil, err
@@ -132,19 +144,56 @@ func (a *MediaAdapter) Run(ctx context.Context, ec *ExecutionContext) (*RunResul
 		if err != nil {
 			return nil, err
 		}
-		outF, err := os.OpenFile(outPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-		if err != nil {
-			return nil, err
+
+		var cp mediaCheckpoint
+		resumed := false
+		if len(ec.Job.Checkpoint) > 0 {
+			var prev mediaCheckpoint
+			if err := json.Unmarshal(ec.Job.Checkpoint, &prev); err == nil && prev.BytesWritten > 0 && prev.BytesWritten <= inInfo.Size() && prev.PartialSHA256 != "" {
+				if pInfo, sErr := os.Stat(partPath); sErr == nil && pInfo.Size() >= prev.BytesWritten {
+					_ = os.Truncate(partPath, prev.BytesWritten)
+					if digest, _, hErr := storage.FileSHA256(partPath); hErr == nil && digest == prev.PartialSHA256 {
+						cp = prev
+						resumed = true
+					}
+				}
+			}
 		}
+
+		var outF *os.File
+		if resumed {
+			if _, err := inF.Seek(cp.BytesWritten, io.SeekStart); err != nil {
+				return nil, err
+			}
+			outF, err = os.OpenFile(partPath, os.O_WRONLY, 0o644)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := outF.Seek(cp.BytesWritten, io.SeekStart); err != nil {
+				outF.Close()
+				return nil, err
+			}
+			ec.logf("stdout", "resuming media copy at %d/%d bytes (chunk %d)", cp.BytesWritten, inInfo.Size(), cp.ChunksCompleted)
+		} else {
+			outF, err = os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+			if err != nil {
+				return nil, err
+			}
+		}
+
 		chunkSize := spec.ChunkBytes
 		if chunkSize <= 0 {
 			chunkSize = 64 * 1024
 		}
 		buf := make([]byte, chunkSize)
-		var cp mediaCheckpoint
 		for {
 			if ec.yielded() {
-				outF.Close()
+				_ = outF.Sync()
+				_ = outF.Close()
+				if digest, size, hErr := storage.FileSHA256(partPath); hErr == nil {
+					cp.BytesWritten = size
+					cp.PartialSHA256 = digest
+				}
 				cpBytes, _ := json.Marshal(cp)
 				_ = ec.saveCheckpoint(cp)
 				return &RunResult{Yielded: true, StagingDir: stagingDir, Checkpoint: json.RawMessage(cpBytes)}, ErrYielded
@@ -182,13 +231,17 @@ func (a *MediaAdapter) Run(ctx context.Context, ec *ExecutionContext) (*RunResul
 		if err != nil {
 			return nil, err
 		}
-		dstHash, dstSize, err := storage.FileSHA256(outPath)
+		dstHash, dstSize, err := storage.FileSHA256(partPath)
 		if err != nil {
 			return nil, err
 		}
 		if srcHash != dstHash {
 			return nil, fmt.Errorf("media output integrity check failed: src=%s dst=%s", srcHash, dstHash)
 		}
+		if err := os.Rename(partPath, outPath); err != nil {
+			return nil, fmt.Errorf("move completed media output into staging: %w", err)
+		}
+		_ = os.RemoveAll(ckptDir)
 		meta, _ := json.MarshalIndent(map[string]any{
 			"source":        spec.InputSharePath,
 			"output_name":   outName,

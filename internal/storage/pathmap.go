@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -314,50 +315,176 @@ func VerifyManifest(stagingDir string, manifest *types.OutputManifest) error {
 	return nil
 }
 
-// AtomicPromote verifies the manifest inside stagingDir, ensures destDir has not already
-// been promoted, atomically moves each artifact into destDir, writes a promotion marker,
-// and cleans up the staging directory.
-func AtomicPromote(stagingDir, destDir string, manifest *types.OutputManifest) error {
+// ReadPromotionMarker parses job_id and lease_id from destDir/.columbina_promoted when present.
+func ReadPromotionMarker(destDir string) (jobID string, leaseID int64, ok bool) {
+	raw, err := os.ReadFile(filepath.Join(destDir, PromotedMarker))
+	if err != nil {
+		return "", 0, false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "job_id=") {
+			jobID = strings.TrimPrefix(line, "job_id=")
+		} else if strings.HasPrefix(line, "lease_id=") {
+			leaseID, _ = strconv.ParseInt(strings.TrimPrefix(line, "lease_id="), 10, 64)
+		}
+	}
+	return jobID, leaseID, jobID != "" && leaseID > 0
+}
+
+// CheckDestinationPromotable verifies destDir has not already been promoted for a different job or lease.
+func CheckDestinationPromotable(destDir, jobID string, leaseID int64) error {
+	markerPath := filepath.Join(destDir, PromotedMarker)
+	if _, err := os.Stat(markerPath); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	mJob, mLease, ok := ReadPromotionMarker(destDir)
+	if ok && mJob == jobID && mLease == leaseID {
+		return nil
+	}
+	return fmt.Errorf("%w: %s", ErrAlreadyPromoted, destDir)
+}
+
+// PromotingTempDir returns the sibling temporary directory used for two-phase promotion of leaseID.
+func PromotingTempDir(destDir string, leaseID int64) string {
+	absDest, _ := filepath.Abs(destDir)
+	return fmt.Sprintf("%s.columbina_promoting_%d", absDest, leaseID)
+}
+
+// PromoteRecoverable performs crash-safe, idempotent staging-to-destination promotion without deleting
+// stagingDir. Callers remove stagingDir only after the database commit completes.
+func PromoteRecoverable(stagingDir, destDir string, manifest *types.OutputManifest) error {
+	if manifest == nil {
+		return fmt.Errorf("%w: nil manifest", ErrManifestMismatch)
+	}
+	markerPath := filepath.Join(destDir, PromotedMarker)
+	if _, err := os.Stat(markerPath); err == nil {
+		mJob, mLease, ok := ReadPromotionMarker(destDir)
+		if ok && mJob == manifest.JobID && mLease == manifest.LeaseID {
+			return nil
+		}
+		return fmt.Errorf("%w: %s", ErrAlreadyPromoted, destDir)
+	}
 	if err := VerifyManifest(stagingDir, manifest); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		return fmt.Errorf("create dest dir: %w", err)
+	return stageAndPublish(stagingDir, destDir, manifest)
+}
+
+// AtomicPromote verifies the manifest inside stagingDir, ensures destDir has not already
+// been promoted, atomically publishes outputs via a sibling temp directory, writes a promotion
+// marker, and cleans up the staging directory.
+func AtomicPromote(stagingDir, destDir string, manifest *types.OutputManifest) error {
+	if err := VerifyManifest(stagingDir, manifest); err != nil {
+		return err
 	}
 	markerPath := filepath.Join(destDir, PromotedMarker)
 	if _, err := os.Stat(markerPath); err == nil {
 		return fmt.Errorf("%w: %s", ErrAlreadyPromoted, destDir)
 	}
-
+	if err := stageAndPublish(stagingDir, destDir, manifest); err != nil {
+		return err
+	}
 	absStaging, _ := filepath.Abs(stagingDir)
-	absDest, _ := filepath.Abs(destDir)
+	_ = os.RemoveAll(absStaging)
+	return nil
+}
+
+func stageAndPublish(stagingDir, destDir string, manifest *types.OutputManifest) error {
+	absStaging, err := filepath.Abs(stagingDir)
+	if err != nil {
+		return err
+	}
+	absDest, err := filepath.Abs(destDir)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(absDest), 0o755); err != nil {
+		return fmt.Errorf("create dest parent dir: %w", err)
+	}
+
+	publishTmp := PromotingTempDir(absDest, manifest.LeaseID)
+	_ = os.RemoveAll(publishTmp)
+	if err := os.MkdirAll(publishTmp, 0o755); err != nil {
+		return fmt.Errorf("create promoting temp dir: %w", err)
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.RemoveAll(publishTmp)
+		}
+	}()
 
 	for _, entry := range manifest.Entries {
 		src := filepath.Join(absStaging, filepath.FromSlash(entry.RelPath))
-		dst := filepath.Join(absDest, filepath.FromSlash(entry.RelPath))
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			return fmt.Errorf("create artifact parent dir: %w", err)
+		tmpDst := filepath.Join(publishTmp, filepath.FromSlash(entry.RelPath))
+		if err := os.MkdirAll(filepath.Dir(tmpDst), 0o755); err != nil {
+			return fmt.Errorf("create temp artifact parent dir: %w", err)
 		}
-		if err := os.Rename(src, dst); err != nil {
-			// Cross-device fallback only if Rename fails with EXDEV-style error: copy to temp + atomic rename.
-			if cpErr := copyAndAtomicRename(src, dst); cpErr != nil {
-				return fmt.Errorf("promote %q: rename=%v fallback=%v", entry.RelPath, err, cpErr)
-			}
-			_ = os.Remove(src)
+		if err := copyAndAtomicRename(src, tmpDst); err != nil {
+			return fmt.Errorf("stage %q for promotion: %w", entry.RelPath, err)
 		}
 	}
 
 	markerContent := fmt.Sprintf("job_id=%s\nlease_id=%d\npromoted_at=%s\n",
 		manifest.JobID, manifest.LeaseID, time.Now().UTC().Format(time.RFC3339Nano))
-	tmpMarker := markerPath + ".tmp"
+	tmpMarker := filepath.Join(publishTmp, PromotedMarker)
 	if err := os.WriteFile(tmpMarker, []byte(markerContent), 0o644); err != nil {
-		return fmt.Errorf("write promoted marker tmp: %w", err)
+		return fmt.Errorf("write promoted marker: %w", err)
 	}
-	if err := os.Rename(tmpMarker, markerPath); err != nil {
-		_ = os.Remove(tmpMarker)
-		return fmt.Errorf("commit promoted marker: %w", err)
+
+	// Fast atomic swap when destination does not yet exist or is an empty directory.
+	info, statErr := os.Stat(absDest)
+	if os.IsNotExist(statErr) {
+		if err := os.Rename(publishTmp, absDest); err != nil {
+			return fmt.Errorf("publish destination dir: %w", err)
+		}
+		cleanupTmp = false
+		return nil
 	}
-	_ = os.RemoveAll(absStaging)
+	if statErr != nil {
+		return fmt.Errorf("stat destination dir: %w", statErr)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("destination %s is not a directory", absDest)
+	}
+
+	entries, err := os.ReadDir(absDest)
+	if err != nil {
+		return fmt.Errorf("read destination dir: %w", err)
+	}
+	if len(entries) == 0 {
+		if remErr := os.Remove(absDest); remErr == nil {
+			if err := os.Rename(publishTmp, absDest); err != nil {
+				return fmt.Errorf("publish destination dir: %w", err)
+			}
+			cleanupTmp = false
+			return nil
+		}
+	}
+
+	// Non-empty destination (or unremovable mountpoint): move entries into place, then marker last.
+	for _, entry := range manifest.Entries {
+		src := filepath.Join(publishTmp, filepath.FromSlash(entry.RelPath))
+		dst := filepath.Join(absDest, filepath.FromSlash(entry.RelPath))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return fmt.Errorf("create artifact parent dir: %w", err)
+		}
+		if err := os.Rename(src, dst); err != nil {
+			if cpErr := copyAndAtomicRename(src, dst); cpErr != nil {
+				return fmt.Errorf("promote %q: rename=%v fallback=%v", entry.RelPath, err, cpErr)
+			}
+		}
+	}
+	dstMarker := filepath.Join(absDest, PromotedMarker)
+	if err := os.Rename(tmpMarker, dstMarker); err != nil {
+		if cpErr := copyAndAtomicRename(tmpMarker, dstMarker); cpErr != nil {
+			return fmt.Errorf("commit promoted marker: rename=%v fallback=%v", err, cpErr)
+		}
+	}
 	return nil
 }
 

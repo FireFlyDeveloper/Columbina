@@ -29,9 +29,10 @@ func startRoutingCoordinator(t *testing.T, policy types.ExecutionPolicy, fallbac
 		ExecutionPolicy:     policy,
 		RemoteFallbackWait:  fallback,
 		RemoteFallbackSet:   true,
-		LocalWorkerEnabled:  localEnabled,
-		LocalWorkerCPUCap:   50,
-		LocalWorkerMemoryMB: 1024,
+		LocalWorkerEnabled:       localEnabled,
+		LocalWorkerCPUCap:        50,
+		LocalWorkerMemoryMB:      1024,
+		LocalWorkerMaxCPUPercent: 100,
 	})
 	if err != nil {
 		t.Fatalf("coordinator.New: %v", err)
@@ -67,6 +68,7 @@ func pairTestRemoteWorker(t *testing.T, srv *Server, name string, paused bool) (
 	cfg.Consent.OptedIn = true
 	cfg.Consent.Paused = paused
 	cfg.Consent.IdleThresholdSec = 10
+	cfg.Consent.MaxHostCPUPercent = 100
 	paired, err := worker.Pair(context.Background(), "https://"+srv.MTLSAddr(), info.Token, srv.CAFingerprint(), wDir, cfg)
 	if err != nil {
 		t.Fatalf("worker.Pair: %v", err)

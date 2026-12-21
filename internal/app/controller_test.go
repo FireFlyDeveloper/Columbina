@@ -10,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -207,6 +209,143 @@ func TestUnpairedOptInDoesNotMarkWorkerPaired(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(raw), "not paired") {
 		t.Fatalf("expected 400 not paired, got status=%d body=%s", resp.StatusCode, string(raw))
+	}
+
+	postJSON(t, base+"/api/app/quit", nil)
+	<-done
+}
+
+func startTestController(t *testing.T, ver string) (*Controller, string, chan error) {
+	t.Helper()
+	ctrl := NewController(Options{
+		DataDir:    t.TempDir(),
+		ListenAddr: "127.0.0.1:0",
+		Version:    ver,
+		NoBrowser:  true,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- ctrl.Run(ctx) }()
+	t.Cleanup(cancel)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if a := ctrl.Addr(); a != "" {
+			base := "http://" + a
+			if resp, err := http.Get(base + "/api/app/ping"); err == nil && resp.StatusCode == http.StatusOK {
+				resp.Body.Close()
+				return ctrl, base, done
+			}
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	t.Fatal("desktop app failed to start")
+	return nil, "", done
+}
+
+func TestRevokeStoppedAndUnreachableCoordinator(t *testing.T) {
+	ctrl, base, done := startTestController(t, "v0.8.2-test")
+	putJSON(t, base+"/api/app/coordinator/config", map[string]any{
+		"mtls_listen":          "127.0.0.1:0",
+		"admin_listen":         "127.0.0.1:0",
+		"retention_days":       14,
+		"local_worker_enabled": false,
+	})
+	postJSON(t, base+"/api/app/coordinator/start", nil)
+	state := getJSON(t, base+"/api/app/state")
+	coordMap := state["coordinator"].(map[string]any)
+	mtlsURL := "https://" + coordMap["mtls_addr"].(string)
+	caFP := coordMap["ca_fingerprint"].(string)
+
+	// Pair worker 1, keep it STOPPED, revoke -> must revoke on Coordinator DB.
+	tok1 := postJSON(t, base+"/api/app/coord/pairing/tokens", map[string]any{"label": "stopped-w", "ttl_minutes": 5})["token"].(string)
+	paired1 := postJSON(t, base+"/api/app/worker/pair", map[string]any{
+		"coordinator_url": mtlsURL,
+		"token":           tok1,
+		"worker_name":     "stopped-w",
+		"ca_fingerprint":  caFP,
+	})
+	w1ID := paired1["worker_id"].(string)
+	revResp := postJSON(t, base+"/api/app/worker/revoke", map[string]any{"force_local": false})
+	if revResp["coordinator_revoked"] != true {
+		t.Fatalf("expected coordinator_revoked=true for stopped worker, got %+v", revResp)
+	}
+	ws := getJSON(t, base+"/api/app/coord/workers")["workers"].([]any)
+	foundRevoked := false
+	for _, item := range ws {
+		wm := item.(map[string]any)
+		if wm["id"] == w1ID && wm["status"] == "revoked" {
+			foundRevoked = true
+		}
+	}
+	if !foundRevoked {
+		t.Fatalf("expected worker %s marked revoked on coordinator, got %+v", w1ID, ws)
+	}
+
+	// Pair worker 2, stop coordinator, attempt revoke without force_local -> 502 and creds kept.
+	tok2 := postJSON(t, base+"/api/app/coord/pairing/tokens", map[string]any{"label": "offline-w", "ttl_minutes": 5})["token"].(string)
+	postJSON(t, base+"/api/app/worker/pair", map[string]any{
+		"coordinator_url": mtlsURL,
+		"token":           tok2,
+		"worker_name":     "offline-w",
+		"ca_fingerprint":  caFP,
+	})
+	postJSON(t, base+"/api/app/coordinator/stop", nil)
+
+	resp, err := http.Post(base+"/api/app/worker/revoke", "application/json", strings.NewReader(`{"force_local":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 when coordinator unreachable and force_local=false, got %d", resp.StatusCode)
+	}
+	if _, err := os.Stat(filepath.Join(ctrl.workerDir(), "worker.json")); err != nil {
+		t.Fatalf("expected local worker.json preserved when revoke unconfirmed, err=%v", err)
+	}
+
+	// Now explicit force_local=true removes local files and reports coordinator_revoked=false.
+	forced := postJSON(t, base+"/api/app/worker/revoke", map[string]any{"force_local": true})
+	if forced["coordinator_revoked"] != false || forced["local_removed"] != true {
+		t.Fatalf("unexpected force_local revoke response: %+v", forced)
+	}
+	if _, err := os.Stat(filepath.Join(ctrl.workerDir(), "worker.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected worker.json removed after force_local, err=%v", err)
+	}
+
+	postJSON(t, base+"/api/app/quit", nil)
+	<-done
+}
+
+func TestWorkerConfigSaveRestartNoRace(t *testing.T) {
+	_, base, done := startTestController(t, "v0.8.2-test")
+	putJSON(t, base+"/api/app/coordinator/config", map[string]any{
+		"mtls_listen":          "127.0.0.1:0",
+		"admin_listen":         "127.0.0.1:0",
+		"retention_days":       14,
+		"local_worker_enabled": false,
+	})
+	postJSON(t, base+"/api/app/coordinator/start", nil)
+	coordMap := getJSON(t, base+"/api/app/state")["coordinator"].(map[string]any)
+	tok := postJSON(t, base+"/api/app/coord/pairing/tokens", map[string]any{"label": "race-w", "ttl_minutes": 5})["token"].(string)
+	postJSON(t, base+"/api/app/worker/pair", map[string]any{
+		"coordinator_url": "https://" + coordMap["mtls_addr"].(string),
+		"token":           tok,
+		"worker_name":     "race-w",
+		"ca_fingerprint":  coordMap["ca_fingerprint"].(string),
+	})
+	postJSON(t, base+"/api/app/worker/start", nil)
+
+	for i := 0; i < 8; i++ {
+		putJSON(t, base+"/api/app/worker/config", map[string]any{
+			"opted_in":           true,
+			"assume_idle":        true,
+			"idle_threshold_sec": 10 + i,
+		})
+		st := getJSON(t, base+"/api/app/state")
+		if !st["worker"].(map[string]any)["running"].(bool) {
+			t.Fatalf("worker stopped unexpectedly after config save iteration %d", i)
+		}
 	}
 
 	postJSON(t, base+"/api/app/quit", nil)

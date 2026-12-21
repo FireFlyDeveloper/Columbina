@@ -51,6 +51,7 @@ type Config struct {
 	LocalWorkerEnabled       bool
 	LocalWorkerCPUCap        int
 	LocalWorkerMemoryMB      int
+	LocalWorkerMaxCPUPercent int
 }
 
 // Server hosts both the mTLS worker control-plane server and the local admin/dashboard server.
@@ -108,6 +109,9 @@ func New(cfg Config) (*Server, error) {
 	}
 	if cfg.LocalWorkerMemoryMB <= 0 {
 		cfg.LocalWorkerMemoryMB = 2048
+	}
+	if cfg.LocalWorkerMaxCPUPercent <= 0 || cfg.LocalWorkerMaxCPUPercent > 100 {
+		cfg.LocalWorkerMaxCPUPercent = 90
 	}
 
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
@@ -167,8 +171,11 @@ func (s *Server) CAFingerprint() string { return s.ca.Fingerprint }
 // Store exposes the underlying SQLite store (for integration tests/maintenance).
 func (s *Server) Store() *store.Store { return s.store }
 
-// Start binds both listeners and starts background lease sweeper, log pruner, and health checker.
+// Start binds both listeners, reconciles any interrupted two-phase promotions, and starts
+// background lease sweeper, log pruner, and health checker.
 func (s *Server) Start() error {
+	s.reconcilePendingPromotions()
+
 	mtlsLn, err := net.Listen("tcp", s.cfg.MTLSListen)
 	if err != nil {
 		return fmt.Errorf("listen mTLS %s: %w", s.cfg.MTLSListen, err)
@@ -584,45 +591,64 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 		return
 	}
 
-	var promotedPath string
-	if req.Manifest != nil {
-		if req.Manifest.Kind == "shared_storage" && req.Manifest.StagingLogical != "" && req.Manifest.DestinationDir != "" {
-			_, stagingLocal, _, err := s.mapper.Resolve(req.Manifest.StagingLogical)
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "resolve staging logical path: " + err.Error()})
+	if req.Manifest == nil {
+		if err := s.store.CompleteLease(leaseID, worker.ID, nil, "", req.Logs, now); err != nil {
+			if errors.Is(err, store.ErrStaleLease) {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 				return
 			}
-			// Guard against stale/mismatched fencing dir name.
-			wantSuffix := filepath.Join(".staging", fmt.Sprintf("%s_%d", job.ID, lease.ID))
-			if !strings.HasSuffix(filepath.Clean(stagingLocal), wantSuffix) {
-				writeJSON(w, http.StatusConflict, map[string]string{"error": "staging path does not match active lease fencing token"})
-				return
-			}
-			if err := storage.AtomicPromote(stagingLocal, req.Manifest.DestinationDir, req.Manifest); err != nil {
-				code := http.StatusBadRequest
-				if errors.Is(err, storage.ErrAlreadyPromoted) {
-					code = http.StatusConflict
-				}
-				writeJSON(w, code, map[string]string{"error": "atomic promotion failed: " + err.Error()})
-				return
-			}
-			promotedPath = req.Manifest.DestinationDir
-		} else {
-			stagingLocal := storage.StagingDir(s.cfg.DataDir, job.ID, lease.ID)
-			destDir := filepath.Join(s.cfg.DataDir, "artifacts", job.ID)
-			if err := storage.AtomicPromote(stagingLocal, destDir, req.Manifest); err != nil {
-				code := http.StatusBadRequest
-				if errors.Is(err, storage.ErrAlreadyPromoted) {
-					code = http.StatusConflict
-				}
-				writeJSON(w, code, map[string]string{"error": "atomic promotion failed: " + err.Error()})
-				return
-			}
-			promotedPath = destDir
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted_path": ""})
+		return
+	}
+
+	var stagingLocal string
+	var destDir string
+	if req.Manifest.Kind == "shared_storage" && req.Manifest.StagingLogical != "" && req.Manifest.DestinationDir != "" {
+		_, resolved, _, err := s.mapper.Resolve(req.Manifest.StagingLogical)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "resolve staging logical path: " + err.Error()})
+			return
+		}
+		// Guard against stale/mismatched fencing dir name.
+		wantSuffix := filepath.Join(".staging", fmt.Sprintf("%s_%d", job.ID, lease.ID))
+		if !strings.HasSuffix(filepath.Clean(resolved), wantSuffix) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "staging path does not match active lease fencing token"})
+			return
+		}
+		stagingLocal = resolved
+		destDir = req.Manifest.DestinationDir
+	} else {
+		stagingLocal = storage.StagingDir(s.cfg.DataDir, job.ID, lease.ID)
+		destDir = filepath.Join(s.cfg.DataDir, "artifacts", job.ID)
+	}
+
+	// Pre-flight checks before entering DB promoting state.
+	if err := storage.CheckDestinationPromotable(destDir, job.ID, lease.ID); err != nil {
+		code := http.StatusBadRequest
+		if errors.Is(err, storage.ErrAlreadyPromoted) {
+			code = http.StatusConflict
+		}
+		writeJSON(w, code, map[string]string{"error": "atomic promotion failed: " + err.Error()})
+		return
+	}
+	mJob, mLease, hasMarker := storage.ReadPromotionMarker(destDir)
+	alreadyPromotedThisLease := hasMarker && mJob == job.ID && mLease == lease.ID
+	if !alreadyPromotedThisLease {
+		if err := storage.VerifyManifest(stagingLocal, req.Manifest); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "atomic promotion failed: " + err.Error()})
+			return
 		}
 	}
 
-	if err := s.store.CompleteLease(leaseID, worker.ID, req.Manifest, promotedPath, req.Logs, now); err != nil {
+	// Phase 1: commit JobPromoting/LeasePromoting BEFORE touching destDir.
+	if _, err := s.store.BeginPromotion(leaseID, worker.ID, req.Manifest, destDir, req.Logs, now); err != nil {
+		if errors.Is(err, store.ErrAlreadyCompleted) {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted_path": destDir})
+			return
+		}
 		if errors.Is(err, store.ErrStaleLease) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 			return
@@ -630,7 +656,69 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted_path": promotedPath})
+
+	// Phase 2: crash-safe, idempotent promotion (keeps stagingDir until DB finalizes).
+	if err := storage.PromoteRecoverable(stagingLocal, destDir, req.Manifest); err != nil {
+		_ = os.RemoveAll(storage.PromotingTempDir(destDir, lease.ID))
+		_ = s.store.AbortPromotion(leaseID, "coordinator", "atomic promotion failed: "+err.Error(), true, time.Now().UTC())
+		code := http.StatusBadRequest
+		if errors.Is(err, storage.ErrAlreadyPromoted) {
+			code = http.StatusConflict
+		}
+		writeJSON(w, code, map[string]string{"error": "atomic promotion failed: " + err.Error()})
+		return
+	}
+
+	// Phase 3: finalize DB completion and only then delete stagingDir.
+	if err := s.store.FinalizePromotion(leaseID, worker.ID, req.Manifest, destDir, time.Now().UTC()); err != nil {
+		if errors.Is(err, store.ErrStaleLease) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	_ = os.RemoveAll(stagingLocal)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted_path": destDir})
+}
+
+func (s *Server) reconcilePendingPromotions() {
+	pending, err := s.store.ListPendingPromotions()
+	if err != nil {
+		log.Printf("list pending promotions error: %v", err)
+		return
+	}
+	for _, p := range pending {
+		stagingLocal := storage.StagingDir(s.cfg.DataDir, p.JobID, p.LeaseID)
+		if p.Manifest != nil && p.Manifest.Kind == "shared_storage" && p.Manifest.StagingLogical != "" {
+			if _, resolved, _, rErr := s.mapper.Resolve(p.Manifest.StagingLogical); rErr == nil {
+				stagingLocal = resolved
+			}
+		}
+		now := time.Now().UTC()
+		if mJob, mLease, ok := storage.ReadPromotionMarker(p.PromotedPath); ok && mJob == p.JobID && mLease == p.LeaseID {
+			if err := s.store.FinalizePromotion(p.LeaseID, p.WorkerID, p.Manifest, p.PromotedPath, now); err != nil {
+				log.Printf("recovery finalize promotion failed for job=%s lease=%d: %v", p.JobID, p.LeaseID, err)
+				continue
+			}
+			_ = os.RemoveAll(stagingLocal)
+			log.Printf("recovery finalized promoted job=%s lease=%d", p.JobID, p.LeaseID)
+			continue
+		}
+		if p.Manifest != nil && storage.VerifyManifest(stagingLocal, p.Manifest) == nil {
+			if err := storage.PromoteRecoverable(stagingLocal, p.PromotedPath, p.Manifest); err == nil {
+				if fErr := s.store.FinalizePromotion(p.LeaseID, p.WorkerID, p.Manifest, p.PromotedPath, now); fErr == nil {
+					_ = os.RemoveAll(stagingLocal)
+					log.Printf("recovery promoted and finalized job=%s lease=%d", p.JobID, p.LeaseID)
+					continue
+				}
+			}
+		}
+		_ = os.RemoveAll(storage.PromotingTempDir(p.PromotedPath, p.LeaseID))
+		if err := s.store.AbortPromotion(p.LeaseID, "coordinator_recovery", "incomplete promotion aborted during startup recovery", true, now); err != nil {
+			log.Printf("recovery abort promotion failed for job=%s lease=%d: %v", p.JobID, p.LeaseID, err)
+		}
+	}
 }
 
 func (s *Server) handleAdminStatus(w http.ResponseWriter, _ *http.Request) {
@@ -663,7 +751,7 @@ func (s *Server) handleAdminStatus(w http.ResponseWriter, _ *http.Request) {
 		switch j.Status {
 		case types.JobQueued:
 			st.JobsQueued++
-		case types.JobLeased, types.JobRunning:
+		case types.JobLeased, types.JobRunning, types.JobPromoting:
 			st.JobsRunning++
 		case types.JobCompleted:
 			st.JobsCompleted++

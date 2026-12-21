@@ -105,3 +105,52 @@ func TestIsNetworkFilesystemLocalTemp(t *testing.T) {
 		t.Fatalf("expected temp dir to be local, got net=%v type=%s", isNet, fsType)
 	}
 }
+
+func TestPromoteRecoverableIdempotentAndCrashSafe(t *testing.T) {
+	base := t.TempDir()
+	staging := StagingDir(base, "job_rec", 7)
+	if err := os.MkdirAll(filepath.Join(staging, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staging, "sub", "data.bin"), []byte("payload-123"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(base, "artifacts", "job_rec")
+	manifest, err := BuildManifest("job_rec", 7, staging, "small_http", "", dest)
+	if err != nil {
+		t.Fatalf("BuildManifest: %v", err)
+	}
+
+	// Simulate leftover sibling temp dir from an interrupted attempt.
+	staleTmp := PromotingTempDir(dest, 7)
+	if err := os.MkdirAll(staleTmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(staleTmp, "junk"), []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := PromoteRecoverable(staging, dest, manifest); err != nil {
+		t.Fatalf("PromoteRecoverable first: %v", err)
+	}
+	// Staging must remain intact until DB finalization deletes it.
+	if _, err := os.Stat(filepath.Join(staging, "sub", "data.bin")); err != nil {
+		t.Fatalf("expected staging preserved for DB recovery, err=%v", err)
+	}
+	// Marker matches (job_rec, 7).
+	mJob, mLease, ok := ReadPromotionMarker(dest)
+	if !ok || mJob != "job_rec" || mLease != 7 {
+		t.Fatalf("unexpected marker: job=%q lease=%d ok=%v", mJob, mLease, ok)
+	}
+	// Re-running PromoteRecoverable for the same (job, lease) is idempotent.
+	if err := PromoteRecoverable(staging, dest, manifest); err != nil {
+		t.Fatalf("expected idempotent retry success, got %v", err)
+	}
+	if err := CheckDestinationPromotable(dest, "job_rec", 7); err != nil {
+		t.Fatalf("expected same lease promotable, got %v", err)
+	}
+	// Different lease MUST be rejected with ErrAlreadyPromoted.
+	if err := CheckDestinationPromotable(dest, "job_rec", 8); !errors.Is(err, ErrAlreadyPromoted) {
+		t.Fatalf("expected ErrAlreadyPromoted for different lease, got %v", err)
+	}
+}

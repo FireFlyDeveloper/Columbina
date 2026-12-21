@@ -112,6 +112,7 @@ func (e *testEnv) pairWorker(name string, optedIn bool, extraShares map[string]s
 	cfg.Consent.OptedIn = optedIn
 	cfg.Consent.IdleThresholdSec = 10
 	cfg.Consent.GracePeriodSec = 1
+	cfg.Consent.MaxHostCPUPercent = 100
 	if extraShares != nil {
 		cfg.StorageMounts = extraShares
 	}

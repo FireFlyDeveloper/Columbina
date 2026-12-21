@@ -53,6 +53,7 @@ const (
 	JobQueued    JobStatus = "queued"
 	JobLeased    JobStatus = "leased"
 	JobRunning   JobStatus = "running"
+	JobPromoting JobStatus = "promoting"
 	JobYielded   JobStatus = "yielded"
 	JobRetryable JobStatus = "retryable"
 	JobFailed    JobStatus = "failed"
@@ -65,6 +66,7 @@ type LeaseState string
 
 const (
 	LeaseActive    LeaseState = "active"
+	LeasePromoting LeaseState = "promoting"
 	LeaseYielded   LeaseState = "yielded"
 	LeaseCompleted LeaseState = "completed"
 	LeaseExpired   LeaseState = "expired"
@@ -416,19 +418,21 @@ type LocalIPCRequest struct {
 	UserActive  bool   `json:"user_active,omitempty"`
 	Source      string `json:"source,omitempty"`
 	Reason      string `json:"reason,omitempty"`
+	ForceLocal  bool   `json:"force_local,omitempty"`
 }
 
 // LocalIPCResponse returns worker local control status to the tray helper / CLI.
 type LocalIPCResponse struct {
-	OK           bool          `json:"ok"`
-	Message      string        `json:"message,omitempty"`
-	WorkerID     string        `json:"worker_id,omitempty"`
-	Status       WorkerStatus  `json:"status,omitempty"`
-	Paused       bool          `json:"paused"`
-	OptedIn      bool          `json:"opted_in"`
-	ActiveJobID  string        `json:"active_job_id,omitempty"`
-	Idle         *IdleSnapshot `json:"idle,omitempty"`
-	Error        string        `json:"error,omitempty"`
+	OK                 bool          `json:"ok"`
+	Message            string        `json:"message,omitempty"`
+	WorkerID           string        `json:"worker_id,omitempty"`
+	Status             WorkerStatus  `json:"status,omitempty"`
+	Paused             bool          `json:"paused"`
+	OptedIn            bool          `json:"opted_in"`
+	ActiveJobID        string        `json:"active_job_id,omitempty"`
+	Idle               *IdleSnapshot `json:"idle,omitempty"`
+	CoordinatorRevoked bool          `json:"coordinator_revoked,omitempty"`
+	Error              string        `json:"error,omitempty"`
 }
 
 // ClusterStatus summarizes coordinator health for the dashboard and CLI.
