@@ -280,7 +280,6 @@ func (a *MediaAdapter) Run(ctx context.Context, ec *ExecutionContext) (*RunResul
 		if err := os.Rename(partPath, outPath); err != nil {
 			return nil, fmt.Errorf("move completed media output into staging: %w", err)
 		}
-		_ = os.RemoveAll(ckptDir)
 		meta, _ := json.MarshalIndent(map[string]any{
 			"source":        spec.InputSharePath,
 			"output_name":   outName,

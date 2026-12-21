@@ -191,9 +191,10 @@ type Agent struct {
 	activeMu    sync.Mutex
 	activeJobID string
 	activeYield chan struct{}
-	yieldReason string
-	revoked     bool
-	cancelFn    context.CancelFunc
+	yieldReason         string
+	revoked             bool
+	cancelFn            context.CancelFunc
+	completeRetryDelays []time.Duration
 }
 
 // NewAgent constructs a worker Agent from a paired dataDir and Config.
@@ -746,6 +747,7 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 		hbInterval = 2 * time.Second
 	}
 	var finalizing atomic.Bool
+	var completing atomic.Bool
 	uploadCtx, uploadCancel := context.WithCancel(ctx)
 	defer uploadCancel()
 
@@ -793,6 +795,21 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 				body, _ := json.Marshal(types.LeaseHeartbeatRequest{Checkpoint: cpSnap, Logs: batch})
 				var hbResp types.LeaseHeartbeatResponse
 				err := a.postMTLS(ctx, fmt.Sprintf("/api/v1/worker/leases/%d/heartbeat", lease.ID), body, &hbResp)
+				if completing.Load() {
+					if errors.Is(err, ErrRevoked) || (err != nil && strings.HasPrefix(err.Error(), "HTTP 4")) {
+						// Lease already transitioned (e.g., to promoting/completed) or was revoked; stop heartbeating quietly.
+						return
+					}
+					continue
+				}
+				if finalizing.Load() {
+					if hbResp.Cancel || errors.Is(err, ErrRevoked) || (err != nil && strings.HasPrefix(err.Error(), "HTTP 4")) {
+						a.triggerPreemption("lease_lost_or_canceled")
+						uploadCancel()
+						return
+					}
+					continue
+				}
 				if err != nil || hbResp.Cancel {
 					a.triggerPreemption("lease_lost_or_canceled")
 					uploadCancel()
@@ -879,14 +896,39 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 		}
 	}
 
-	stopHB()
+	// Keep heartbeats running across transient /complete retries with bounded backoff.
+	completing.Store(true)
 	compBody, _ := json.Marshal(types.CompleteRequest{Manifest: res.Manifest, Logs: remainingLogs})
 	compPath := fmt.Sprintf("/api/v1/worker/leases/%d/complete", lease.ID)
-	compErr := a.postMTLS(ctx, compPath, compBody, nil)
-	if compErr != nil && !errors.Is(compErr, ErrRevoked) && !strings.HasPrefix(compErr.Error(), "HTTP 4") {
-		time.Sleep(250 * time.Millisecond)
-		compErr = a.postMTLS(ctx, compPath, compBody, nil)
+	delays := a.completeRetryDelays
+	if len(delays) == 0 {
+		delays = []time.Duration{
+			250 * time.Millisecond,
+			500 * time.Millisecond,
+			1 * time.Second,
+			2 * time.Second,
+			4 * time.Second,
+		}
 	}
+	var compErr error
+	for attempt := 0; attempt <= len(delays); attempt++ {
+		compErr = a.postMTLS(ctx, compPath, compBody, nil)
+		if compErr == nil || errors.Is(compErr, ErrRevoked) || strings.HasPrefix(compErr.Error(), "HTTP 4") {
+			break
+		}
+		if attempt == len(delays) {
+			break
+		}
+		timer := time.NewTimer(delays[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			compErr = ctx.Err()
+			attempt = len(delays)
+		case <-timer.C:
+		}
+	}
+	stopHB()
 	if compErr != nil {
 		log.Printf("complete lease %d rejected: %v", lease.ID, compErr)
 	}

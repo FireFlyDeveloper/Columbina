@@ -6,6 +6,7 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -32,17 +33,19 @@ type dataBatchCheckpoint struct {
 	Counts           map[string]int `json:"counts,omitempty"`
 }
 
-func fingerprintInputFiles(baseDir string, files []string) (string, error) {
+func fingerprintInputFiles(baseDir string, files []string) (string, map[string]string, error) {
 	h := sha256.New()
+	perFile := make(map[string]string, len(files))
 	for _, f := range files {
-		info, err := os.Stat(f)
+		digest, size, err := storage.FileSHA256(f)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		rel, _ := filepath.Rel(baseDir, f)
-		_, _ = fmt.Fprintf(h, "%s|%d|%d\n", filepath.ToSlash(rel), info.Size(), info.ModTime().UTC().UnixNano())
+		_, _ = fmt.Fprintf(h, "%s|%d|%s\n", filepath.ToSlash(rel), size, digest)
+		perFile[f] = digest
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return hex.EncodeToString(h.Sum(nil)), perFile, nil
 }
 
 // DataBatchAdapter executes deterministic repeat-safe batch jobs with lease-fenced output promotion.
@@ -100,7 +103,7 @@ func (a *DataBatchAdapter) Run(ctx context.Context, ec *ExecutionContext) (*RunR
 		if err != nil {
 			return nil, err
 		}
-		inputFP, err := fingerprintInputFiles(inLocal, files)
+		inputFP, fileHashes, err := fingerprintInputFiles(inLocal, files)
 		if err != nil {
 			return nil, err
 		}
@@ -137,6 +140,10 @@ func (a *DataBatchAdapter) Run(ctx context.Context, ec *ExecutionContext) (*RunR
 			if err != nil {
 				return nil, err
 			}
+			sum := sha256.Sum256(data)
+			if !strings.EqualFold(hex.EncodeToString(sum[:]), fileHashes[f]) {
+				return nil, fmt.Errorf("data_batch input %q changed during execution", filepath.Base(f))
+			}
 			for _, w := range strings.Fields(strings.ToLower(string(data))) {
 				counts[w]++
 			}
@@ -147,6 +154,17 @@ func (a *DataBatchAdapter) Run(ctx context.Context, ec *ExecutionContext) (*RunR
 			if ec.ProgressFunc != nil && len(files) > 0 {
 				ec.ProgressFunc(((i + 1) * 100) / len(files))
 			}
+		}
+		filesAfter, err := collectInputFiles(inLocal)
+		if err != nil {
+			return nil, err
+		}
+		endFP, _, err := fingerprintInputFiles(inLocal, filesAfter)
+		if err != nil {
+			return nil, err
+		}
+		if endFP != inputFP {
+			return nil, errors.New("data_batch inputs changed during execution")
 		}
 		out, err := json.MarshalIndent(map[string]any{
 			"operation":   "word_index",

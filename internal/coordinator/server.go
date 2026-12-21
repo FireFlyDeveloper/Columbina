@@ -66,12 +66,17 @@ type Server struct {
 	adminSrv    *http.Server
 	mtlsAddr    string
 	adminAddr   string
-	stopCh                chan struct{}
-	localMu               sync.Mutex
-	localCancel           context.CancelFunc
-	localDone             chan struct{}
-	promoteMu             sync.Mutex
-	finalizePromotionHook func(leaseID int64) error
+	stopCh                   chan struct{}
+	stopOnce                 sync.Once
+	bgCtx                    context.Context
+	bgCancel                 context.CancelFunc
+	bgDone                   chan struct{}
+	localMu                  sync.Mutex
+	localCancel              context.CancelFunc
+	localDone                chan struct{}
+	promoteMu                sync.Mutex
+	beforeBeginPromotionHook func(leaseID int64)
+	finalizePromotionHook    func(leaseID int64) error
 }
 
 // New initializes the local CA, verifies SQLite locality, opens SQLite, and constructs the coordinator server.
@@ -140,6 +145,7 @@ func New(cfg Config) (*Server, error) {
 		return nil, err
 	}
 
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Server{
 		cfg:      cfg,
 		ca:       ca,
@@ -148,6 +154,8 @@ func New(cfg Config) (*Server, error) {
 		registry: adapters.NewDefaultRegistry(),
 		svcMgr:   services.NewManager(st),
 		stopCh:   make(chan struct{}),
+		bgCtx:    bgCtx,
+		bgCancel: bgCancel,
 	}
 	s.mtlsSrv = &http.Server{
 		Addr:      cfg.MTLSListen,
@@ -202,7 +210,11 @@ func (s *Server) Start() error {
 		}
 	}()
 
-	go s.backgroundLoops()
+	s.bgDone = make(chan struct{})
+	go func() {
+		defer close(s.bgDone)
+		s.backgroundLoops()
+	}()
 	if err := s.startLocalWorker(); err != nil {
 		log.Printf("local fallback worker start failed: %v", err)
 	}
@@ -212,9 +224,20 @@ func (s *Server) Start() error {
 // Shutdown gracefully stops the local fallback worker, HTTP servers, background loops, and closes SQLite.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.stopLocalWorker()
-	close(s.stopCh)
+	s.stopOnce.Do(func() {
+		close(s.stopCh)
+		if s.bgCancel != nil {
+			s.bgCancel()
+		}
+	})
 	err1 := s.mtlsSrv.Shutdown(ctx)
 	err2 := s.adminSrv.Shutdown(ctx)
+	if s.bgDone != nil {
+		select {
+		case <-s.bgDone:
+		case <-ctx.Done():
+		}
+	}
 	err3 := s.store.Close()
 	if err1 != nil {
 		return err1
@@ -240,7 +263,7 @@ func (s *Server) backgroundLoops() {
 		case <-sweepTicker.C:
 			s.SweepOnce(time.Now().UTC())
 		case <-healthTicker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			ctx, cancel := context.WithTimeout(s.bgCtx, 3*time.Second)
 			_ = s.svcMgr.CheckAll(ctx)
 			cancel()
 		case <-pruneTicker.C:
@@ -575,6 +598,41 @@ func (s *Server) handleLeaseFail(w http.ResponseWriter, r *http.Request, worker 
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func manifestsEqual(a, b *types.OutputManifest) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.JobID != b.JobID || a.LeaseID != b.LeaseID || a.Kind != b.Kind ||
+		a.StagingLogical != b.StagingLogical || a.DestinationDir != b.DestinationDir ||
+		len(a.Entries) != len(b.Entries) {
+		return false
+	}
+	for i := range a.Entries {
+		ea, eb := a.Entries[i], b.Entries[i]
+		if ea.Name != eb.Name || ea.Kind != eb.Kind || ea.RelPath != eb.RelPath ||
+			ea.LogicalPath != eb.LogicalPath || ea.SizeBytes != eb.SizeBytes ||
+			!strings.EqualFold(ea.SHA256, eb.SHA256) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) cleanupJobCheckpoints(jobID string, manifest *types.OutputManifest) {
+	if jobID == "" || manifest == nil || manifest.Kind != "shared_storage" || manifest.StagingLogical == "" {
+		return
+	}
+	mountName, _, _, err := s.mapper.Resolve(manifest.StagingLogical)
+	if err != nil {
+		return
+	}
+	mountRoot, ok := s.mapper.MountRoot(mountName)
+	if !ok || mountRoot == "" {
+		return
+	}
+	_ = os.RemoveAll(filepath.Join(mountRoot, ".checkpoints", jobID))
+}
+
 func (s *Server) finalizePromotion(leaseID int64, workerID string, manifest *types.OutputManifest, destDir string, now time.Time) error {
 	if s.finalizePromotionHook != nil {
 		if err := s.finalizePromotionHook(leaseID); err != nil {
@@ -595,9 +653,12 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
 	}
-	now := time.Now().UTC()
+
+	s.promoteMu.Lock()
+	defer s.promoteMu.Unlock()
+
 	// Allow completion retries for active, promoting, and already-completed leases owned by worker.
-	lease, job, err := s.store.ValidateLeaseForCompletion(leaseID, worker.ID, now)
+	lease, job, err := s.store.ValidateLeaseForCompletion(leaseID, worker.ID, time.Now().UTC())
 	if errors.Is(err, store.ErrAlreadyCompleted) {
 		promoted := ""
 		if job != nil {
@@ -612,11 +673,20 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 	}
 
 	manifest := req.Manifest
-	if manifest == nil && lease.State == types.LeasePromoting && job.OutputManifest != nil {
-		manifest = job.OutputManifest
+	if lease.State == types.LeasePromoting {
+		if job.OutputManifest != nil {
+			if req.Manifest != nil && !manifestsEqual(req.Manifest, job.OutputManifest) {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "manifest does not match in-progress promotion"})
+				return
+			}
+			manifest = job.OutputManifest
+		} else if req.Manifest != nil {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "manifest does not match in-progress promotion"})
+			return
+		}
 	}
 	if manifest == nil {
-		if err := s.store.CompleteLease(leaseID, worker.ID, nil, "", req.Logs, now); err != nil {
+		if err := s.store.CompleteLease(leaseID, worker.ID, nil, "", req.Logs, time.Now().UTC()); err != nil {
 			if errors.Is(err, store.ErrStaleLease) {
 				writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 				return
@@ -648,9 +718,9 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 		stagingLocal = storage.StagingDir(s.cfg.DataDir, job.ID, lease.ID)
 		destDir = filepath.Join(s.cfg.DataDir, "artifacts", job.ID)
 	}
-
-	s.promoteMu.Lock()
-	defer s.promoteMu.Unlock()
+	if lease.State == types.LeasePromoting && job.PromotedPath != "" {
+		destDir = job.PromotedPath
+	}
 
 	// Pre-flight checks before entering DB promoting state.
 	if err := storage.CheckDestinationPromotable(destDir, job.ID, lease.ID); err != nil {
@@ -670,13 +740,18 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 		}
 	}
 
-	// Phase 1: commit JobPromoting/LeasePromoting BEFORE touching destDir.
-	if _, err := s.store.BeginPromotion(leaseID, worker.ID, manifest, destDir, req.Logs, now); err != nil {
+	if s.beforeBeginPromotionHook != nil {
+		s.beforeBeginPromotionHook(leaseID)
+	}
+
+	// Phase 1: commit JobPromoting/LeasePromoting BEFORE touching destDir using a fresh expiry check.
+	beginNow := time.Now().UTC()
+	if _, err := s.store.BeginPromotion(leaseID, worker.ID, manifest, destDir, req.Logs, beginNow); err != nil {
 		if errors.Is(err, store.ErrAlreadyCompleted) {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted_path": destDir})
 			return
 		}
-		if errors.Is(err, store.ErrStaleLease) {
+		if errors.Is(err, store.ErrStaleLease) || errors.Is(err, store.ErrInvalidOperation) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 			return
 		}
@@ -687,7 +762,7 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 	// Phase 2: crash-safe, idempotent promotion (keeps stagingDir until DB finalizes).
 	if err := storage.PromoteRecoverable(stagingLocal, destDir, manifest); err != nil {
 		if mJob2, mLease2, ok2 := storage.ReadPromotionMarker(destDir); !ok2 || mJob2 != job.ID || mLease2 != lease.ID {
-			_ = os.RemoveAll(storage.PromotingTempDir(destDir, lease.ID))
+			storage.RestoreAbortedPromotion(destDir, lease.ID, manifest)
 			_ = s.store.AbortPromotion(leaseID, "coordinator", "atomic promotion failed: "+err.Error(), true, time.Now().UTC())
 		}
 		code := http.StatusBadRequest
@@ -698,7 +773,7 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 		return
 	}
 
-	// Phase 3: finalize DB completion and only then delete stagingDir.
+	// Phase 3: finalize DB completion and only then delete stagingDir and job checkpoints.
 	if err := s.finalizePromotion(leaseID, worker.ID, manifest, destDir, time.Now().UTC()); err != nil {
 		if errors.Is(err, store.ErrStaleLease) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
@@ -708,6 +783,7 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 		return
 	}
 	_ = os.RemoveAll(stagingLocal)
+	s.cleanupJobCheckpoints(job.ID, manifest)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted_path": destDir})
 }
 
@@ -734,6 +810,7 @@ func (s *Server) reconcilePendingPromotions() {
 				continue
 			}
 			_ = os.RemoveAll(stagingLocal)
+			s.cleanupJobCheckpoints(p.JobID, p.Manifest)
 			log.Printf("recovery finalized promoted job=%s lease=%d", p.JobID, p.LeaseID)
 			continue
 		}
@@ -745,6 +822,7 @@ func (s *Server) reconcilePendingPromotions() {
 					continue
 				}
 				_ = os.RemoveAll(stagingLocal)
+				s.cleanupJobCheckpoints(p.JobID, p.Manifest)
 				log.Printf("recovery promoted and finalized job=%s lease=%d", p.JobID, p.LeaseID)
 				continue
 			}
@@ -753,7 +831,7 @@ func (s *Server) reconcilePendingPromotions() {
 				continue
 			}
 		}
-		_ = os.RemoveAll(storage.PromotingTempDir(p.PromotedPath, p.LeaseID))
+		storage.RestoreAbortedPromotion(p.PromotedPath, p.LeaseID, p.Manifest)
 		if err := s.store.AbortPromotion(p.LeaseID, "coordinator_recovery", "incomplete promotion aborted during startup recovery", true, now); err != nil {
 			log.Printf("recovery abort promotion failed for job=%s lease=%d: %v", p.JobID, p.LeaseID, err)
 		}

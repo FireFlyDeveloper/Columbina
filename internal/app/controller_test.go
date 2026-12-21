@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -502,6 +503,119 @@ func TestStopWorkerReturnsTimeoutError(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("expected timeout error from StopWorker, got %v", err)
 	}
+}
+
+func TestPrePairingNonOptInSettingsPersisted(t *testing.T) {
+	ctrl, base, done := startTestController(t, "v0.9.2-test")
+	putJSON(t, base+"/api/app/coordinator/config", map[string]any{
+		"mtls_listen":          "127.0.0.1:0",
+		"admin_listen":         "127.0.0.1:0",
+		"retention_days":       14,
+		"local_worker_enabled": false,
+	})
+	postJSON(t, base+"/api/app/coordinator/start", nil)
+	coordMap := getJSON(t, base+"/api/app/state")["coordinator"].(map[string]any)
+
+	// Save ONLY non-opted_in / non-cpu_percent_cap settings before pairing.
+	putJSON(t, base+"/api/app/worker/config", map[string]any{
+		"memory_mb_cap":        3072,
+		"max_host_ram_percent": 77,
+		"storage_mounts":       map[string]string{"media": "/tmp/media"},
+		"quiet_hours": map[string]any{
+			"enabled": true,
+			"start":   "09:00",
+			"end":     "17:00",
+		},
+	})
+	if _, err := os.Stat(filepath.Join(ctrl.workerDir(), "worker.json")); err != nil {
+		t.Fatalf("expected worker.json created for pre-pairing settings, err=%v", err)
+	}
+	stBefore := getJSON(t, base+"/api/app/state")["worker"].(map[string]any)
+	if stBefore["paired"].(bool) {
+		t.Fatalf("expected worker still unpaired before token exchange, got %+v", stBefore)
+	}
+
+	tok := postJSON(t, base+"/api/app/coord/pairing/tokens", map[string]any{"label": "pre-nonopt", "ttl_minutes": 5})["token"].(string)
+	postJSON(t, base+"/api/app/worker/pair", map[string]any{
+		"coordinator_url": "https://" + coordMap["mtls_addr"].(string),
+		"token":           tok,
+		"worker_name":     "pre-nonopt",
+		"ca_fingerprint":  coordMap["ca_fingerprint"].(string),
+	})
+
+	wCfg := getJSON(t, base+"/api/app/state")["worker"].(map[string]any)["config"].(map[string]any)
+	con := wCfg["consent"].(map[string]any)
+	if int(con["memory_mb_cap"].(float64)) != 3072 || int(con["max_host_ram_percent"].(float64)) != 77 {
+		t.Fatalf("expected memory/ram caps preserved after pairing, got %+v", con)
+	}
+	mounts := wCfg["storage_mounts"].(map[string]any)
+	if mounts["media"] != "/tmp/media" {
+		t.Fatalf("expected storage_mounts preserved after pairing, got %+v", mounts)
+	}
+	qh := con["quiet_hours"].(map[string]any)
+	if !qh["enabled"].(bool) || qh["start"] != "09:00" || qh["end"] != "17:00" {
+		t.Fatalf("expected quiet_hours preserved after pairing, got %+v", qh)
+	}
+
+	postJSON(t, base+"/api/app/quit", nil)
+	<-done
+}
+
+func TestConcurrentPairAndConfigSaveSerialized(t *testing.T) {
+	ctrl, base, done := startTestController(t, "v0.9.2-test")
+	putJSON(t, base+"/api/app/coordinator/config", map[string]any{
+		"mtls_listen":          "127.0.0.1:0",
+		"admin_listen":         "127.0.0.1:0",
+		"retention_days":       14,
+		"local_worker_enabled": false,
+	})
+	postJSON(t, base+"/api/app/coordinator/start", nil)
+	coordMap := getJSON(t, base+"/api/app/state")["coordinator"].(map[string]any)
+	tok := postJSON(t, base+"/api/app/coord/pairing/tokens", map[string]any{"label": "conc-w", "ttl_minutes": 5})["token"].(string)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		postJSON(t, base+"/api/app/worker/pair", map[string]any{
+			"coordinator_url": "https://" + coordMap["mtls_addr"].(string),
+			"token":           tok,
+			"worker_name":     "conc-w",
+			"ca_fingerprint":  coordMap["ca_fingerprint"].(string),
+		})
+	}()
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			b, _ := json.Marshal(map[string]any{
+				"opted_in":        true,
+				"cpu_percent_cap": 30 + i,
+			})
+			req, _ := http.NewRequest(http.MethodPut, base+"/api/app/worker/config", bytes.NewReader(b))
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				resp.Body.Close()
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	raw, err := os.ReadFile(filepath.Join(ctrl.workerDir(), "worker.json"))
+	if err != nil {
+		t.Fatalf("read worker.json: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("worker.json corrupted: %v", err)
+	}
+	if parsed["worker_id"] == "" || parsed["client_cert_path"] == "" || parsed["client_key_path"] == "" {
+		t.Fatalf("expected valid pairing credentials preserved under concurrency, got %+v", parsed)
+	}
+
+	postJSON(t, base+"/api/app/quit", nil)
+	<-done
 }
 
 func getJSON(t *testing.T, url string) map[string]any {

@@ -467,10 +467,17 @@ func stageAndPublish(stagingDir, destDir string, manifest *types.OutputManifest)
 	}
 
 	// Non-empty destination (or unremovable mountpoint): stage all entries beside their final names
-	// first, then rename them into place with rollback on failure, committing the marker last.
+	// first, back up any pre-existing files before replacing them, restore backups in reverse order
+	// on failure, and delete backups only after committing the promotion marker.
 	type stagedMove struct {
 		staged string
 		dst    string
+		backup string
+	}
+	type publishedRecord struct {
+		dst       string
+		backup    string
+		hadBackup bool
 	}
 	moves := make([]stagedMove, 0, len(manifest.Entries))
 	cleanupStaged := func() {
@@ -490,22 +497,62 @@ func stageAndPublish(stagingDir, destDir string, manifest *types.OutputManifest)
 			cleanupStaged()
 			return fmt.Errorf("stage %q into destination: %w", entry.RelPath, err)
 		}
-		moves = append(moves, stagedMove{staged: staged, dst: dst})
+		backup := dst + fmt.Sprintf(".columbina_bak_%d", manifest.LeaseID)
+		moves = append(moves, stagedMove{staged: staged, dst: dst, backup: backup})
 	}
 
-	var published []string
+	var published []publishedRecord
+	restoreFile := func(backup, dst string) {
+		if err := os.Rename(backup, dst); err != nil {
+			_ = os.Remove(dst)
+			_ = os.Rename(backup, dst)
+		}
+	}
 	rollback := func() {
-		for _, p := range published {
-			_ = os.Remove(p)
+		for i := len(published) - 1; i >= 0; i-- {
+			rec := published[i]
+			if rec.hadBackup {
+				restoreFile(rec.backup, rec.dst)
+			} else {
+				_ = os.Remove(rec.dst)
+			}
 		}
 		cleanupStaged()
 	}
 	for _, mv := range moves {
-		if err := os.Rename(mv.staged, mv.dst); err != nil {
-			rollback()
-			return fmt.Errorf("promote %q: %w", mv.dst, err)
+		hadBackup := false
+		if _, bErr := os.Lstat(mv.backup); bErr == nil {
+			// Preserve an existing lease-scoped backup from an interrupted attempt of this same lease.
+			hadBackup = true
+			if err := os.Rename(mv.staged, mv.dst); err != nil {
+				_ = os.Remove(mv.dst)
+				if rErr := os.Rename(mv.staged, mv.dst); rErr != nil {
+					if _, dErr := os.Lstat(mv.dst); os.IsNotExist(dErr) {
+						restoreFile(mv.backup, mv.dst)
+					}
+					rollback()
+					return fmt.Errorf("promote %q: %w", mv.dst, err)
+				}
+			}
+		} else {
+			if fi, sErr := os.Lstat(mv.dst); sErr == nil && !fi.IsDir() {
+				if err := os.Rename(mv.dst, mv.backup); err != nil {
+					rollback()
+					return fmt.Errorf("backup existing %q: %w", mv.dst, err)
+				}
+				hadBackup = true
+			}
+			if err := os.Rename(mv.staged, mv.dst); err != nil {
+				if hadBackup {
+					if _, dErr := os.Lstat(mv.dst); os.IsNotExist(dErr) {
+						restoreFile(mv.backup, mv.dst)
+					}
+				}
+				rollback()
+				return fmt.Errorf("promote %q: %w", mv.dst, err)
+			}
 		}
-		published = append(published, mv.dst)
+		published = append(published, publishedRecord{dst: mv.dst, backup: mv.backup, hadBackup: hadBackup})
 	}
 	dstMarker := filepath.Join(absDest, PromotedMarker)
 	if err := os.Rename(tmpMarker, dstMarker); err != nil {
@@ -514,7 +561,39 @@ func stageAndPublish(stagingDir, destDir string, manifest *types.OutputManifest)
 			return fmt.Errorf("commit promoted marker: rename=%v fallback=%v", err, cpErr)
 		}
 	}
+	for _, rec := range published {
+		if rec.hadBackup {
+			_ = os.Remove(rec.backup)
+		}
+	}
 	return nil
+}
+
+// RestoreAbortedPromotion removes staging/temp files and restores any lease-scoped backups left
+// behind by an aborted promotion. It is a no-op if the promotion marker already matches leaseID.
+func RestoreAbortedPromotion(destDir string, leaseID int64, manifest *types.OutputManifest) {
+	if _, mLease, ok := ReadPromotionMarker(destDir); ok && mLease == leaseID {
+		return
+	}
+	_ = os.RemoveAll(PromotingTempDir(destDir, leaseID))
+	if manifest == nil {
+		return
+	}
+	absDest, err := filepath.Abs(destDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range manifest.Entries {
+		dst := filepath.Join(absDest, filepath.FromSlash(entry.RelPath))
+		_ = os.Remove(dst + fmt.Sprintf(".columbina_stage_%d", leaseID))
+		backup := dst + fmt.Sprintf(".columbina_bak_%d", leaseID)
+		if _, err := os.Lstat(backup); err == nil {
+			if rErr := os.Rename(backup, dst); rErr != nil {
+				_ = os.Remove(dst)
+				_ = os.Rename(backup, dst)
+			}
+		}
+	}
 }
 
 func copyAndAtomicRename(src, dst string) error {

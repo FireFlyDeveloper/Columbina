@@ -587,6 +587,9 @@ func (c *Controller) handleWorkerPair(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
 	}
+	c.workerOpMu.Lock()
+	defer c.workerOpMu.Unlock()
+
 	cfg, err := worker.LoadConfig(c.workerDir())
 	if err != nil {
 		cfg = worker.DefaultConfig()
@@ -761,11 +764,28 @@ func (c *Controller) handleWorkerConfig(w http.ResponseWriter, r *http.Request) 
 		c.mu.Unlock()
 	}
 
+	c.workerOpMu.Lock()
+	defer c.workerOpMu.Unlock()
+
 	wDir := c.workerDir()
 	cfg, err := worker.LoadConfig(wDir)
 	if err != nil {
-		// Allow saving auto_start even before pairing.
-		if body.OptedIn == nil && body.CPUPercentCap == nil {
+		// Allow saving auto_start alone before pairing without creating worker.json.
+		hasWorkerField := body.OptedIn != nil ||
+			body.AssumeIdle != nil ||
+			body.IdleThresholdSec != nil ||
+			body.CPUPercentCap != nil ||
+			body.MemoryMBCap != nil ||
+			body.GPUPolicy != nil ||
+			body.DiskCacheQuotaMB != nil ||
+			body.GracePeriodSec != nil ||
+			body.MaxHostCPUPercent != nil ||
+			body.MaxHostRAMPercent != nil ||
+			body.MinFreeDiskMB != nil ||
+			body.QuietHours != nil ||
+			body.StorageMounts != nil ||
+			body.ServicePorts != nil
+		if !hasWorkerField {
 			writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 			return
 		}
@@ -824,23 +844,19 @@ func (c *Controller) handleWorkerConfig(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	c.workerOpMu.Lock()
 	c.mu.Lock()
 	wasRunning := c.workerAg != nil
 	c.mu.Unlock()
 	if wasRunning && c.isWorkerPaired() {
 		if err := c.stopWorkerLocked(); err != nil {
-			c.workerOpMu.Unlock()
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "saved, restart failed: " + err.Error()})
 			return
 		}
 		if err := c.startWorkerLocked(); err != nil {
-			c.workerOpMu.Unlock()
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "saved, restart failed: " + err.Error()})
 			return
 		}
 	}
-	c.workerOpMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

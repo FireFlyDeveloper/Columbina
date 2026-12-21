@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"columbina/internal/cache"
 	"columbina/internal/procgroup"
@@ -230,8 +231,8 @@ func TestMediaAdapterCheckpointResume(t *testing.T) {
 	if err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("resumed output mismatch: len=%d err=%v", len(got), err)
 	}
-	if _, err := os.Stat(filepath.Join(shareMedia, ".checkpoints", "job_m_resume")); !os.IsNotExist(err) {
-		t.Fatalf("expected checkpoint dir removed after completion, err=%v", err)
+	if _, err := os.Stat(filepath.Join(shareMedia, ".checkpoints", "job_m_resume", "lease_2_big-out.bin.part")); !os.IsNotExist(err) {
+		t.Fatalf("expected lease 2 own part file moved out of checkpoints dir, err=%v", err)
 	}
 	_ = savedCP
 }
@@ -454,5 +455,170 @@ func TestDataBatchAdapterRestartsWhenInputsChange(t *testing.T) {
 	_ = json.Unmarshal(raw, &out)
 	if out.Counts["alpha"] != 2 || out.Counts["omega"] != 1 {
 		t.Fatalf("expected updated counts after restart, got %+v", out.Counts)
+	}
+}
+
+func TestMediaAdapterOldLeaseCompletionPreservesNewLeaseCheckpoint(t *testing.T) {
+	base := t.TempDir()
+	shareMedia := filepath.Join(base, "media")
+	if err := os.MkdirAll(shareMedia, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("wxyz0123"), 16)
+	if err := os.WriteFile(filepath.Join(shareMedia, "video.bin"), payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ckptDir := filepath.Join(shareMedia, ".checkpoints", "job_m_overlap_clean")
+	if err := os.MkdirAll(ckptDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lease2Part := filepath.Join(ckptDir, "lease_2_video.bin.part")
+	lease2Bytes := []byte("active-lease-2-partial-progress")
+	if err := os.WriteFile(lease2Part, lease2Bytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mapper := storage.NewPathMapper(map[string]string{"media": shareMedia})
+	ad := &MediaAdapter{}
+	spec, _ := json.Marshal(MediaSpec{
+		InputSharePath:  "share://media/video.bin",
+		OutputSharePath: "share://media/out",
+		OutputName:      "video.bin",
+		Mode:            "chunked_copy_verify",
+		ChunkBytes:      32,
+	})
+	if _, err := ad.Run(context.Background(), &ExecutionContext{
+		Job:        types.Job{ID: "job_m_overlap_clean", Family: types.FamilyMedia, Spec: spec},
+		Lease:      types.Lease{ID: 1},
+		WorkDir:    filepath.Join(base, "w1"),
+		StagingDir: filepath.Join(base, "s1"),
+		YieldCh:    make(chan struct{}),
+		PathMapper: mapper,
+	}); err != nil {
+		t.Fatalf("lease 1 run failed: %v", err)
+	}
+	got, err := os.ReadFile(lease2Part)
+	if err != nil || !bytes.Equal(got, lease2Bytes) {
+		t.Fatalf("expected lease 2 active partial file preserved, got %q err=%v", string(got), err)
+	}
+}
+
+func TestDataBatchAdapterDetectsSameSizeSameMtimeChange(t *testing.T) {
+	base := t.TempDir()
+	shareData := filepath.Join(base, "data")
+	inDir := filepath.Join(shareData, "docs")
+	if err := os.MkdirAll(inDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	aPath := filepath.Join(inDir, "a.txt")
+	_ = os.WriteFile(aPath, []byte("alpha"), 0o644)
+	_ = os.WriteFile(filepath.Join(inDir, "b.txt"), []byte("beta"), 0o644)
+	_ = os.WriteFile(filepath.Join(inDir, "c.txt"), []byte("gamma"), 0o644)
+	origStat, err := os.Stat(aPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origMod := origStat.ModTime()
+
+	mapper := storage.NewPathMapper(map[string]string{"data": shareData})
+	ad := &DataBatchAdapter{}
+	spec, _ := json.Marshal(DataBatchSpec{
+		InputSharePath:  "share://data/docs",
+		OutputSharePath: "share://data/out",
+		Operation:       "word_index",
+	})
+
+	yieldCh := make(chan struct{})
+	count := 0
+	res1, err := ad.Run(context.Background(), &ExecutionContext{
+		Job:        types.Job{ID: "job_db_same_meta", Family: types.FamilyDataBatch, Spec: spec},
+		Lease:      types.Lease{ID: 1},
+		WorkDir:    filepath.Join(base, "w1"),
+		StagingDir: filepath.Join(base, "s1"),
+		YieldCh:    yieldCh,
+		PathMapper: mapper,
+		CheckpointFunc: func(_ json.RawMessage) error {
+			count++
+			if count == 2 {
+				close(yieldCh)
+			}
+			return nil
+		},
+	})
+	if !errors.Is(err, ErrYielded) {
+		t.Fatalf("expected yield, got %v", err)
+	}
+
+	// Replace a.txt with same byte length (5 bytes) and identical modification timestamp.
+	if err := os.WriteFile(aPath, []byte("omega"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(aPath, time.Now(), origMod); err != nil {
+		t.Fatal(err)
+	}
+
+	var logs []string
+	res2, err := ad.Run(context.Background(), &ExecutionContext{
+		Job:        types.Job{ID: "job_db_same_meta", Family: types.FamilyDataBatch, Spec: spec, Checkpoint: res1.Checkpoint},
+		Lease:      types.Lease{ID: 2},
+		WorkDir:    filepath.Join(base, "w2"),
+		StagingDir: filepath.Join(base, "s2"),
+		YieldCh:    make(chan struct{}),
+		PathMapper: mapper,
+		LogFunc:    func(_, line string) { logs = append(logs, line) },
+	})
+	if err != nil {
+		t.Fatalf("lease 2 failed: %v", err)
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "inputs changed since checkpoint; restarting from file 0") {
+		t.Fatalf("expected content-hash restart log, got %v", logs)
+	}
+	raw, _ := os.ReadFile(filepath.Join(res2.StagingDir, "index.json"))
+	var out struct {
+		Counts map[string]int `json:"counts"`
+	}
+	_ = json.Unmarshal(raw, &out)
+	if out.Counts["omega"] != 1 || out.Counts["alpha"] != 0 {
+		t.Fatalf("expected omega=1 alpha=0 after same-size/same-mtime edit, got %+v", out.Counts)
+	}
+}
+
+func TestDataBatchAdapterRejectsMidRunInputMutation(t *testing.T) {
+	base := t.TempDir()
+	shareData := filepath.Join(base, "data")
+	inDir := filepath.Join(shareData, "docs")
+	if err := os.MkdirAll(inDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(inDir, "a.txt"), []byte("alpha"), 0o644)
+	_ = os.WriteFile(filepath.Join(inDir, "b.txt"), []byte("beta"), 0o644)
+	_ = os.WriteFile(filepath.Join(inDir, "c.txt"), []byte("gamma"), 0o644)
+
+	mapper := storage.NewPathMapper(map[string]string{"data": shareData})
+	ad := &DataBatchAdapter{}
+	spec, _ := json.Marshal(DataBatchSpec{
+		InputSharePath:  "share://data/docs",
+		OutputSharePath: "share://data/out",
+		Operation:       "word_index",
+	})
+
+	count := 0
+	_, err := ad.Run(context.Background(), &ExecutionContext{
+		Job:        types.Job{ID: "job_db_mid_mut", Family: types.FamilyDataBatch, Spec: spec},
+		Lease:      types.Lease{ID: 1},
+		WorkDir:    filepath.Join(base, "w1"),
+		StagingDir: filepath.Join(base, "s1"),
+		YieldCh:    make(chan struct{}),
+		PathMapper: mapper,
+		CheckpointFunc: func(_ json.RawMessage) error {
+			count++
+			if count == 1 {
+				_ = os.WriteFile(filepath.Join(inDir, "a.txt"), []byte("corrupted"), 0o644)
+			}
+			return nil
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "changed during execution") {
+		t.Fatalf("expected mid-run input mutation error, got %v", err)
 	}
 }

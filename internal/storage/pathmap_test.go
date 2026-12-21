@@ -188,3 +188,103 @@ func TestPromoteNonEmptyDestinationRollbackOnFailure(t *testing.T) {
 		t.Fatalf("expected existing unrelated file untouched, got %q err=%v", string(got), err)
 	}
 }
+
+func TestPromoteNonEmptyDestinationRollbackPreservesExistingFiles(t *testing.T) {
+	base := t.TempDir()
+	staging := StagingDir(base, "job_rb_preserve", 11)
+	if err := os.MkdirAll(staging, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(staging, "a.txt"), []byte("replacement-a"), 0o644)
+	_ = os.WriteFile(filepath.Join(staging, "aa_new.txt"), []byte("new-aa"), 0o644)
+	_ = os.WriteFile(filepath.Join(staging, "b.txt"), []byte("colliding-b"), 0o644)
+
+	dest := filepath.Join(base, "dest_preserve")
+	if err := os.MkdirAll(filepath.Join(dest, "b.txt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dest, "a.txt"), []byte("original-a-precious"), 0o644)
+	_ = os.WriteFile(filepath.Join(dest, "existing.txt"), []byte("keep-me"), 0o644)
+
+	manifest, err := BuildManifest("job_rb_preserve", 11, staging, "small_http", "", dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := PromoteRecoverable(staging, dest, manifest); err == nil {
+		t.Fatal("expected promotion failure when b.txt collides with directory")
+	}
+
+	gotA, err := os.ReadFile(filepath.Join(dest, "a.txt"))
+	if err != nil || string(gotA) != "original-a-precious" {
+		t.Fatalf("expected pre-existing a.txt restored verbatim, got %q err=%v", string(gotA), err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "aa_new.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected newly staged aa_new.txt removed on rollback, err=%v", err)
+	}
+	gotExisting, err := os.ReadFile(filepath.Join(dest, "existing.txt"))
+	if err != nil || string(gotExisting) != "keep-me" {
+		t.Fatalf("expected unrelated existing.txt untouched, got %q err=%v", string(gotExisting), err)
+	}
+	entries, err := os.ReadDir(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range entries {
+		name := ent.Name()
+		if name == PromotedMarker ||
+			filepath.Ext(name) == ".columbina_tmp" ||
+			len(name) > len(".columbina_stage_") && (containsSub(name, ".columbina_stage_") || containsSub(name, ".columbina_bak_")) {
+			t.Fatalf("unexpected leftover promotion artifact %q in dest", name)
+		}
+	}
+}
+
+func TestPromoteNonEmptyDestinationOverwriteSuccessCleansBackups(t *testing.T) {
+	base := t.TempDir()
+	staging := StagingDir(base, "job_ov_ok", 12)
+	if err := os.MkdirAll(staging, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(staging, "a.txt"), []byte("updated-a"), 0o644)
+
+	dest := filepath.Join(base, "dest_overwrite")
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dest, "a.txt"), []byte("old-a"), 0o644)
+	_ = os.WriteFile(filepath.Join(dest, "other.txt"), []byte("still-here"), 0o644)
+
+	manifest, err := BuildManifest("job_ov_ok", 12, staging, "small_http", "", dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := PromoteRecoverable(staging, dest, manifest); err != nil {
+		t.Fatalf("PromoteRecoverable overwrite: %v", err)
+	}
+	gotA, err := os.ReadFile(filepath.Join(dest, "a.txt"))
+	if err != nil || string(gotA) != "updated-a" {
+		t.Fatalf("expected updated a.txt, got %q err=%v", string(gotA), err)
+	}
+	if mJob, mLease, ok := ReadPromotionMarker(dest); !ok || mJob != "job_ov_ok" || mLease != 12 {
+		t.Fatalf("unexpected marker: job=%q lease=%d ok=%v", mJob, mLease, ok)
+	}
+	entries, err := os.ReadDir(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range entries {
+		name := ent.Name()
+		if containsSub(name, ".columbina_bak_") || containsSub(name, ".columbina_stage_") {
+			t.Fatalf("expected backup/stage files cleaned after commit, found %q", name)
+		}
+	}
+}
+
+func containsSub(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
+		}
+	}
+	return false
+}

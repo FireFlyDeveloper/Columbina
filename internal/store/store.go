@@ -59,9 +59,9 @@ func Open(dbPath string) (*Store, error) {
 	db.SetMaxIdleConns(1)
 
 	pragmas := []string{
+		"PRAGMA busy_timeout=5000;",
 		"PRAGMA journal_mode=WAL;",
 		"PRAGMA foreign_keys=ON;",
-		"PRAGMA busy_timeout=5000;",
 		"PRAGMA synchronous=FULL;",
 	}
 	for _, p := range pragmas {
@@ -1041,6 +1041,22 @@ func (s *Store) BeginPromotion(leaseID int64, workerID string, manifest *types.O
 		return jobID, ErrAlreadyCompleted
 	}
 	if types.LeaseState(state) == types.LeasePromoting {
+		var storedManifestJSON, storedPromotedPath string
+		if err := tx.QueryRow(`SELECT output_manifest_json, promoted_path FROM jobs WHERE id = ?`, jobID).
+			Scan(&storedManifestJSON, &storedPromotedPath); err != nil {
+			return "", err
+		}
+		if storedPromotedPath != "" && promotedPath != "" && storedPromotedPath != promotedPath {
+			return "", ErrInvalidOperation
+		}
+		if storedManifestJSON != "" && manifest != nil {
+			var stored types.OutputManifest
+			if err := json.Unmarshal([]byte(storedManifestJSON), &stored); err == nil {
+				if !outputManifestsEqual(&stored, manifest) {
+					return "", ErrInvalidOperation
+				}
+			}
+		}
 		return jobID, nil
 	}
 	if types.LeaseState(state) != types.LeaseActive || !parseTime(expStr).After(now.UTC()) {
@@ -1824,4 +1840,24 @@ func RestoreFrom(backupPath, liveDBPath string) error {
 		return fmt.Errorf("atomic replace db: %w", err)
 	}
 	return VerifySQLiteIntegrity(liveDBPath)
+}
+
+func outputManifestsEqual(a, b *types.OutputManifest) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.JobID != b.JobID || a.LeaseID != b.LeaseID || a.Kind != b.Kind ||
+		a.StagingLogical != b.StagingLogical || a.DestinationDir != b.DestinationDir ||
+		len(a.Entries) != len(b.Entries) {
+		return false
+	}
+	for i := range a.Entries {
+		ea, eb := a.Entries[i], b.Entries[i]
+		if ea.Name != eb.Name || ea.Kind != eb.Kind || ea.RelPath != eb.RelPath ||
+			ea.LogicalPath != eb.LogicalPath || ea.SizeBytes != eb.SizeBytes ||
+			!strings.EqualFold(ea.SHA256, eb.SHA256) {
+			return false
+		}
+	}
+	return true
 }
