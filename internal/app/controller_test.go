@@ -618,6 +618,128 @@ func TestConcurrentPairAndConfigSaveSerialized(t *testing.T) {
 	<-done
 }
 
+func TestRePairRunningWorkerSwitchesActiveIdentity(t *testing.T) {
+	_, base, done := startTestController(t, "v0.9.3-test")
+	putJSON(t, base+"/api/app/coordinator/config", map[string]any{
+		"mtls_listen":          "127.0.0.1:0",
+		"admin_listen":         "127.0.0.1:0",
+		"retention_days":       14,
+		"local_worker_enabled": false,
+	})
+	postJSON(t, base+"/api/app/coordinator/start", nil)
+	coordMap := getJSON(t, base+"/api/app/state")["coordinator"].(map[string]any)
+	mtlsURL := "https://" + coordMap["mtls_addr"].(string)
+	caFP := coordMap["ca_fingerprint"].(string)
+
+	// Pair worker 1, opt in, and start running.
+	tok1 := postJSON(t, base+"/api/app/coord/pairing/tokens", map[string]any{"label": "w1", "ttl_minutes": 5})["token"].(string)
+	p1 := postJSON(t, base+"/api/app/worker/pair", map[string]any{
+		"coordinator_url": mtlsURL,
+		"token":           tok1,
+		"worker_name":     "w1",
+		"ca_fingerprint":  caFP,
+	})
+	w1ID := p1["worker_id"].(string)
+	putJSON(t, base+"/api/app/worker/config", map[string]any{"opted_in": true, "assume_idle": true})
+	postJSON(t, base+"/api/app/worker/start", nil)
+
+	// Re-pair while worker 1 is actively running.
+	tok2 := postJSON(t, base+"/api/app/coord/pairing/tokens", map[string]any{"label": "w2", "ttl_minutes": 5})["token"].(string)
+	p2 := postJSON(t, base+"/api/app/worker/pair", map[string]any{
+		"coordinator_url": mtlsURL,
+		"token":           tok2,
+		"worker_name":     "w2",
+		"ca_fingerprint":  caFP,
+	})
+	w2ID := p2["worker_id"].(string)
+	if w2ID == "" || w2ID == w1ID {
+		t.Fatalf("expected distinct worker IDs after re-pair, w1=%q w2=%q", w1ID, w2ID)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	var liveID string
+	var seenHeartbeat bool
+	for time.Now().Before(deadline) {
+		st := getJSON(t, base+"/api/app/state")["worker"].(map[string]any)
+		if st["running"].(bool) {
+			cfg := st["config"].(map[string]any)
+			liveID, _ = cfg["worker_id"].(string)
+		}
+		ws := getJSON(t, base+"/api/app/coord/workers")["workers"].([]any)
+		for _, item := range ws {
+			wm := item.(map[string]any)
+			if wm["id"] == w2ID && wm["last_seen_at"] != nil && wm["last_seen_at"] != "" {
+				seenHeartbeat = true
+				break
+			}
+		}
+		if liveID == w2ID && seenHeartbeat {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if liveID != w2ID || !seenHeartbeat {
+		t.Fatalf("expected running worker restarted onto new identity w2=%s with heartbeat, liveID=%s seenHeartbeat=%v", w2ID, liveID, seenHeartbeat)
+	}
+
+	postJSON(t, base+"/api/app/quit", nil)
+	<-done
+}
+
+func TestConcurrentCoordinatorStartStopConfigSerialized(t *testing.T) {
+	_, base, done := startTestController(t, "v0.9.3-test")
+	putJSON(t, base+"/api/app/coordinator/config", map[string]any{
+		"mtls_listen":          "127.0.0.1:0",
+		"admin_listen":         "127.0.0.1:0",
+		"retention_days":       14,
+		"local_worker_enabled": false,
+	})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			resp, err := http.Post(base+"/api/app/coordinator/start", "application/json", strings.NewReader(`{}`))
+			if err == nil {
+				resp.Body.Close()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			resp, err := http.Post(base+"/api/app/coordinator/stop", "application/json", strings.NewReader(`{}`))
+			if err == nil {
+				resp.Body.Close()
+			}
+		}()
+		go func(i int) {
+			defer wg.Done()
+			b, _ := json.Marshal(map[string]any{
+				"mtls_listen":          "127.0.0.1:0",
+				"admin_listen":         "127.0.0.1:0",
+				"retention_days":       14 + (i % 5),
+				"local_worker_enabled": false,
+			})
+			req, _ := http.NewRequest(http.MethodPut, base+"/api/app/coordinator/config", bytes.NewReader(b))
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := http.DefaultClient.Do(req)
+			if err == nil {
+				resp.Body.Close()
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Ensure final clean start and shutdown.
+	postJSON(t, base+"/api/app/coordinator/start", nil)
+	st := getJSON(t, base+"/api/app/state")["coordinator"].(map[string]any)
+	if !st["running"].(bool) {
+		t.Fatalf("expected coordinator cleanly running after concurrent ops, got %+v", st)
+	}
+	postJSON(t, base+"/api/app/quit", nil)
+	<-done
+}
+
 func getJSON(t *testing.T, url string) map[string]any {
 	t.Helper()
 	resp, err := http.Get(url)

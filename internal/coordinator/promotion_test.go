@@ -159,7 +159,7 @@ func TestWorkerRenewsLeaseDuringSlowArtifactUpload(t *testing.T) {
 	srv.mtlsSrv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/artifacts") {
 			inUpload.Store(true)
-			time.Sleep(2600 * time.Millisecond)
+			time.Sleep(3600 * time.Millisecond)
 			inUpload.Store(false)
 		} else if inUpload.Load() && strings.HasSuffix(r.URL.Path, "/heartbeat") {
 			hbDuringUpload.Add(1)
@@ -211,14 +211,14 @@ func TestWorkerRenewsLeaseDuringSlowArtifactUpload(t *testing.T) {
 		}
 	}()
 
-	// Submit a job with a 2s lease while the artifact upload takes 2.6s.
+	// Submit a job with a 3s lease while the artifact upload takes 3.6s.
 	job := &types.Job{
 		ID:          "job_slow_upload",
 		Family:      types.FamilyAI,
 		Adapter:     string(types.FamilyAI),
 		Name:        "slow-upload",
 		Spec:        json.RawMessage(`{"batch_items":["x"],"chunk_size":1}`),
-		RetryPolicy: types.RetryPolicy{RetrySafe: true, SupportsCheckpoints: true, MaxRetries: 0, LeaseDurationSec: 2},
+		RetryPolicy: types.RetryPolicy{RetrySafe: true, SupportsCheckpoints: true, MaxRetries: 0, LeaseDurationSec: 3},
 	}
 	if err := srv.Store().CreateJob(job, time.Now().UTC()); err != nil {
 		t.Fatal(err)
@@ -704,5 +704,217 @@ func TestWorkerRetriesTransientCompleteErrors(t *testing.T) {
 	}
 	if compCalls.Load() != 3 {
 		t.Fatalf("expected 3 /complete attempts (2 transient 503s + 1 success), got %d", compCalls.Load())
+	}
+}
+
+func TestWorkerRetriesExtendedCompleteOutage(t *testing.T) {
+	srv, err := New(Config{
+		DataDir:             filepath.Join(t.TempDir(), "coord"),
+		MTLSListen:          "127.0.0.1:0",
+		AdminListen:         "127.0.0.1:0",
+		RetentionDays:       14,
+		SweepInterval:       200 * time.Millisecond,
+		HealthCheckInterval: time.Second,
+		StaleWorkerAfter:    15 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var compCalls atomic.Int32
+	baseHandler := srv.mtlsSrv.Handler
+	srv.mtlsSrv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/complete") {
+			n := compCalls.Add(1)
+			if n <= 8 {
+				http.Error(w, "temporary restart", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		baseHandler.ServeHTTP(w, r)
+	})
+
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	tokResp, err := http.Post("http://"+srv.AdminAddr()+"/api/v1/pairing/tokens", "application/json", strings.NewReader(`{"label":"ext-retry-w","ttl_minutes":5}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info types.PairingTokenInfo
+	_ = json.NewDecoder(tokResp.Body).Decode(&info)
+	tokResp.Body.Close()
+
+	wDir := filepath.Join(t.TempDir(), "w")
+	cfg := worker.DefaultConfig()
+	cfg.WorkerName = "ext-retry-w"
+	cfg.AssumeIdle = true
+	cfg.HeartbeatIntervalSec = 1
+	cfg.PollIntervalMS = 100
+	cfg.Consent.OptedIn = true
+	cfg.Consent.MaxHostCPUPercent = 100
+	paired, err := worker.Pair(context.Background(), "https://"+srv.MTLSAddr(), info.Token, srv.CAFingerprint(), wDir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := worker.NewAgent(wDir, paired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag.SetCompleteRetryPolicy([]time.Duration{50 * time.Millisecond, 100 * time.Millisecond}, 5*time.Second)
+	wCtx, wCancel := context.WithCancel(context.Background())
+	wDone := make(chan error, 1)
+	go func() { wDone <- ag.Run(wCtx) }()
+	defer func() {
+		wCancel()
+		select {
+		case <-wDone:
+		case <-time.After(3 * time.Second):
+		}
+	}()
+
+	job := &types.Job{
+		ID:          "job_ext_retry_complete",
+		Family:      types.FamilyAI,
+		Adapter:     string(types.FamilyAI),
+		Name:        "ext-retry",
+		Spec:        json.RawMessage(`{"batch_items":["a"],"chunk_size":1}`),
+		RetryPolicy: types.RetryPolicy{RetrySafe: true, SupportsCheckpoints: true, MaxRetries: 0, LeaseDurationSec: 3},
+	}
+	if err := srv.Store().CreateJob(job, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+
+	detail := waitForJobTerminal(t, srv, job.ID, 12*time.Second)
+	if detail.Job.Status != types.JobCompleted {
+		t.Fatalf("expected job completed after 8 transient 503s, got status=%s err=%s", detail.Job.Status, detail.Job.ErrorMessage)
+	}
+	if detail.Job.AttemptCount != 1 {
+		t.Fatalf("expected single attempt, got %d", detail.Job.AttemptCount)
+	}
+	if compCalls.Load() != 9 {
+		t.Fatalf("expected 9 /complete calls, got %d", compCalls.Load())
+	}
+}
+
+func TestStartupRecoveryCleansPostCommitBackupsAndAbortedNewFiles(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "coord")
+	cfg := Config{
+		DataDir:             dataDir,
+		MTLSListen:          "127.0.0.1:0",
+		AdminListen:         "127.0.0.1:0",
+		RetentionDays:       14,
+		SweepInterval:       time.Hour,
+		HealthCheckInterval: time.Hour,
+	}
+	srv, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	tok, _ := srv.Store().CreatePairingToken("rec-j", 5*time.Minute, now)
+	_ = srv.Store().ConsumePairingTokenAndCreateWorker(tok.Token, &types.Worker{ID: "wrk_rj", Name: "rj", OS: "linux", Arch: "amd64", CertSerial: "rj1", CertPEM: "pem"}, now)
+
+	// Case A: marker present + leftover backup and journal -> recovery finalizes and removes backups/journal.
+	jobA := &types.Job{ID: "job_rj_committed", Family: types.FamilyCIDev, Name: "rja", Spec: json.RawMessage(`{"command":["echo","a"]}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 2, LeaseDurationSec: 30}}
+	_ = srv.Store().CreateJob(jobA, now)
+	lA, _, _ := srv.Store().ClaimNextLease("wrk_rj", func(j *types.Job) bool { return j.ID == jobA.ID }, now)
+	stagingA := storage.StagingDir(dataDir, jobA.ID, lA.ID)
+	_ = os.MkdirAll(stagingA, 0o755)
+	_ = os.WriteFile(filepath.Join(stagingA, "a.txt"), []byte("new-a"), 0o644)
+	destA := filepath.Join(dataDir, "artifacts", jobA.ID)
+	_ = os.MkdirAll(destA, 0o755)
+	_ = os.WriteFile(filepath.Join(destA, "a.txt"), []byte("new-a"), 0o644)
+	_ = os.WriteFile(filepath.Join(destA, fmt.Sprintf("a.txt.columbina_bak_%d", lA.ID)), []byte("old-a"), 0o644)
+	_ = os.WriteFile(storage.PromotionJournalPath(destA, lA.ID), []byte(fmt.Sprintf(`{"job_id":"%s","lease_id":%d,"entries":[{"rel_path":"a.txt","existed":true}]}`, jobA.ID, lA.ID)), 0o644)
+	_ = os.WriteFile(filepath.Join(destA, storage.PromotedMarker), []byte(fmt.Sprintf("job_id=%s\nlease_id=%d\n", jobA.ID, lA.ID)), 0o644)
+	mA, err := storage.BuildManifest(jobA.ID, lA.ID, stagingA, "small_http", "", destA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.Store().BeginPromotion(lA.ID, "wrk_rj", mA, destA, nil, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case B: no marker, missing staging, pre-existing a.txt backed up, new aa_new.txt stranded -> abort restores a.txt and deletes aa_new.txt.
+	jobB := &types.Job{ID: "job_rj_aborted", Family: types.FamilyCIDev, Name: "rjb", Spec: json.RawMessage(`{"command":["echo","b"]}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 2, LeaseDurationSec: 30}}
+	_ = srv.Store().CreateJob(jobB, now)
+	lB, _, _ := srv.Store().ClaimNextLease("wrk_rj", func(j *types.Job) bool { return j.ID == jobB.ID }, now)
+	destB := filepath.Join(dataDir, "artifacts", jobB.ID)
+	_ = os.MkdirAll(destB, 0o755)
+	_ = os.WriteFile(filepath.Join(destB, "a.txt"), []byte("partial-new-a"), 0o644)
+	_ = os.WriteFile(filepath.Join(destB, fmt.Sprintf("a.txt.columbina_bak_%d", lB.ID)), []byte("orig-a"), 0o644)
+	_ = os.WriteFile(filepath.Join(destB, "aa_new.txt"), []byte("stranded-new"), 0o644)
+	_ = os.WriteFile(filepath.Join(destB, "keep.txt"), []byte("keep-me"), 0o644)
+	_ = os.WriteFile(storage.PromotionJournalPath(destB, lB.ID), []byte(fmt.Sprintf(`{"job_id":"%s","lease_id":%d,"entries":[{"rel_path":"a.txt","existed":true},{"rel_path":"aa_new.txt","existed":false}]}`, jobB.ID, lB.ID)), 0o644)
+	mB := &types.OutputManifest{
+		JobID:   jobB.ID,
+		LeaseID: lB.ID,
+		Kind:    "small_http",
+		Entries: []types.ArtifactEntry{
+			{Name: "a.txt", Kind: "small_http", RelPath: "a.txt", SizeBytes: 13, SHA256: "deadbeef"},
+			{Name: "aa_new.txt", Kind: "small_http", RelPath: "aa_new.txt", SizeBytes: 12, SHA256: "deadbeef"},
+		},
+	}
+	if _, err := srv.Store().BeginPromotion(lB.ID, "wrk_rj", mB, destB, nil, now); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = srv.Shutdown(ctx)
+	cancel()
+
+	srv2, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv2.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel2()
+		_ = srv2.Shutdown(ctx2)
+	}()
+
+	// Verify Case A.
+	jA, _ := srv2.Store().GetJob(jobA.ID)
+	if jA.Status != types.JobCompleted {
+		t.Fatalf("expected jobA completed, got %s", jA.Status)
+	}
+	if _, err := os.Stat(filepath.Join(destA, fmt.Sprintf("a.txt.columbina_bak_%d", lA.ID))); !os.IsNotExist(err) {
+		t.Fatalf("expected backup removed for committed jobA, err=%v", err)
+	}
+	if _, err := os.Stat(storage.PromotionJournalPath(destA, lA.ID)); !os.IsNotExist(err) {
+		t.Fatalf("expected journal removed for committed jobA, err=%v", err)
+	}
+
+	// Verify Case B.
+	jB, _ := srv2.Store().GetJob(jobB.ID)
+	if jB.Status != types.JobQueued {
+		t.Fatalf("expected jobB requeued after abort, got %s", jB.Status)
+	}
+	gotB, err := os.ReadFile(filepath.Join(destB, "a.txt"))
+	if err != nil || string(gotB) != "orig-a" {
+		t.Fatalf("expected orig-a restored for jobB, got %q err=%v", string(gotB), err)
+	}
+	if _, err := os.Stat(filepath.Join(destB, "aa_new.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected stranded aa_new.txt removed for jobB, err=%v", err)
+	}
+	if gotK, err := os.ReadFile(filepath.Join(destB, "keep.txt")); err != nil || string(gotK) != "keep-me" {
+		t.Fatalf("expected keep.txt untouched for jobB, got %q err=%v", string(gotK), err)
+	}
+	if _, err := os.Stat(storage.PromotionJournalPath(destB, lB.ID)); !os.IsNotExist(err) {
+		t.Fatalf("expected journal removed for aborted jobB, err=%v", err)
 	}
 }

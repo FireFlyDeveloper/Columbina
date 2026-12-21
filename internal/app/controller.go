@@ -61,6 +61,7 @@ type UpdateState struct {
 // Windows/Linux run-on-boot registration, optional system tray icon, and self-updater.
 type Controller struct {
 	opts        Options
+	coordOpMu   sync.Mutex
 	workerOpMu  sync.Mutex
 	mu          sync.Mutex
 	appCfg      AppConfig
@@ -290,6 +291,12 @@ func pingExisting(addr string) bool {
 
 // StartCoordinator starts the embedded coordinator server if not already running.
 func (c *Controller) StartCoordinator() error {
+	c.coordOpMu.Lock()
+	defer c.coordOpMu.Unlock()
+	return c.startCoordinatorLocked()
+}
+
+func (c *Controller) startCoordinatorLocked() error {
 	c.mu.Lock()
 	if c.coordSrv != nil {
 		c.mu.Unlock()
@@ -325,6 +332,12 @@ func (c *Controller) StartCoordinator() error {
 
 // StopCoordinator gracefully shuts down the embedded coordinator server.
 func (c *Controller) StopCoordinator() error {
+	c.coordOpMu.Lock()
+	defer c.coordOpMu.Unlock()
+	return c.stopCoordinatorLocked()
+}
+
+func (c *Controller) stopCoordinatorLocked() error {
 	c.mu.Lock()
 	srv := c.coordSrv
 	c.coordSrv = nil
@@ -557,6 +570,9 @@ func (c *Controller) handleCoordConfig(w http.ResponseWriter, r *http.Request) {
 	if body.SharedMounts == nil {
 		body.SharedMounts = map[string]string{}
 	}
+	c.coordOpMu.Lock()
+	defer c.coordOpMu.Unlock()
+
 	c.mu.Lock()
 	wasRunning := c.coordSrv != nil
 	c.appCfg.Coordinator = body
@@ -567,8 +583,8 @@ func (c *Controller) handleCoordConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if wasRunning {
-		_ = c.StopCoordinator()
-		if err := c.StartCoordinator(); err != nil {
+		_ = c.stopCoordinatorLocked()
+		if err := c.startCoordinatorLocked(); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "saved, restart failed: " + err.Error()})
 			return
 		}
@@ -603,10 +619,24 @@ func (c *Controller) handleWorkerPair(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(body.WorkerName) != "" {
 		cfg.WorkerName = strings.TrimSpace(body.WorkerName)
 	}
+	c.mu.Lock()
+	wasRunning := c.workerAg != nil
+	c.mu.Unlock()
+
 	paired, err := worker.Pair(r.Context(), body.CoordinatorURL, body.Token, body.CAFingerprint, c.workerDir(), cfg)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
+	}
+	if wasRunning {
+		if err := c.stopWorkerLocked(); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "paired, restart failed: " + err.Error()})
+			return
+		}
+		if err := c.startWorkerLocked(); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "paired, restart failed: " + err.Error()})
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, paired)
 }

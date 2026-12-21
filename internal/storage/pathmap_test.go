@@ -233,7 +233,8 @@ func TestPromoteNonEmptyDestinationRollbackPreservesExistingFiles(t *testing.T) 
 		name := ent.Name()
 		if name == PromotedMarker ||
 			filepath.Ext(name) == ".columbina_tmp" ||
-			len(name) > len(".columbina_stage_") && (containsSub(name, ".columbina_stage_") || containsSub(name, ".columbina_bak_")) {
+			len(name) > len(".columbina_stage_") && (containsSub(name, ".columbina_stage_") || containsSub(name, ".columbina_bak_")) ||
+			containsSub(name, ".columbina_journal_") {
 			t.Fatalf("unexpected leftover promotion artifact %q in dest", name)
 		}
 	}
@@ -274,9 +275,135 @@ func TestPromoteNonEmptyDestinationOverwriteSuccessCleansBackups(t *testing.T) {
 	}
 	for _, ent := range entries {
 		name := ent.Name()
-		if containsSub(name, ".columbina_bak_") || containsSub(name, ".columbina_stage_") {
-			t.Fatalf("expected backup/stage files cleaned after commit, found %q", name)
+		if containsSub(name, ".columbina_bak_") || containsSub(name, ".columbina_stage_") || containsSub(name, ".columbina_journal_") {
+			t.Fatalf("expected backup/stage/journal files cleaned after commit, found %q", name)
 		}
+	}
+}
+
+func TestPromoteCrashMidLoopAbortRemovesNewFilesAndRestoresExisting(t *testing.T) {
+	base := t.TempDir()
+	staging := StagingDir(base, "job_crash_mid", 21)
+	if err := os.MkdirAll(staging, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(staging, "a.txt"), []byte("new-a"), 0o644)
+	_ = os.WriteFile(filepath.Join(staging, "aa_new.txt"), []byte("brand-new"), 0o644)
+	_ = os.WriteFile(filepath.Join(staging, "z.txt"), []byte("last"), 0o644)
+
+	dest := filepath.Join(base, "dest_crash_mid")
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dest, "a.txt"), []byte("orig-a"), 0o644)
+	_ = os.WriteFile(filepath.Join(dest, "keep.txt"), []byte("keep"), 0o644)
+
+	manifest, err := BuildManifest("job_crash_mid", 21, staging, "small_http", "", dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origHook := stagePublishCrashHook
+	stagePublishCrashHook = func(stage, relPath string) bool {
+		return stage == "after_entry" && relPath == "aa_new.txt"
+	}
+	defer func() { stagePublishCrashHook = origHook }()
+
+	if err := PromoteRecoverable(staging, dest, manifest); err == nil {
+		t.Fatal("expected simulated crash error mid-loop")
+	}
+
+	// Confirm mid-crash state actually left both replacement a.txt and new aa_new.txt on disk.
+	if got, _ := os.ReadFile(filepath.Join(dest, "a.txt")); string(got) != "new-a" {
+		t.Fatalf("expected mid-crash replacement a.txt, got %q", string(got))
+	}
+	if _, err := os.Stat(filepath.Join(dest, "aa_new.txt")); err != nil {
+		t.Fatalf("expected mid-crash new aa_new.txt present before recovery, err=%v", err)
+	}
+
+	// Simulate staging lost before recovery, then run RestoreAbortedPromotion.
+	_ = os.RemoveAll(staging)
+	RestoreAbortedPromotion(dest, 21, manifest)
+
+	gotA, err := os.ReadFile(filepath.Join(dest, "a.txt"))
+	if err != nil || string(gotA) != "orig-a" {
+		t.Fatalf("expected orig-a restored after abort, got %q err=%v", string(gotA), err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "aa_new.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected stranded newly created aa_new.txt removed after abort, err=%v", err)
+	}
+	gotKeep, err := os.ReadFile(filepath.Join(dest, "keep.txt"))
+	if err != nil || string(gotKeep) != "keep" {
+		t.Fatalf("expected keep.txt untouched, got %q err=%v", string(gotKeep), err)
+	}
+	entries, err := os.ReadDir(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ent := range entries {
+		name := ent.Name()
+		if name == PromotedMarker ||
+			containsSub(name, ".columbina_bak_") ||
+			containsSub(name, ".columbina_stage_") ||
+			containsSub(name, ".columbina_journal_") {
+			t.Fatalf("unexpected leftover promotion artifact %q after abort", name)
+		}
+	}
+}
+
+func TestPromoteCrashAfterMarkerCleanupRemovesBackupsAndJournal(t *testing.T) {
+	base := t.TempDir()
+	staging := StagingDir(base, "job_crash_mark", 22)
+	if err := os.MkdirAll(staging, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(staging, "a.txt"), []byte("updated-a"), 0o644)
+
+	dest := filepath.Join(base, "dest_crash_mark")
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dest, "a.txt"), []byte("old-a"), 0o644)
+
+	manifest, err := BuildManifest("job_crash_mark", 22, staging, "small_http", "", dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origHook := stagePublishCrashHook
+	stagePublishCrashHook = func(stage, _ string) bool {
+		return stage == "after_marker"
+	}
+	defer func() { stagePublishCrashHook = origHook }()
+
+	if err := PromoteRecoverable(staging, dest, manifest); err == nil {
+		t.Fatal("expected simulated crash error after marker")
+	}
+
+	if _, _, ok := ReadPromotionMarker(dest); !ok {
+		t.Fatal("expected promotion marker committed on disk")
+	}
+	if _, err := os.Stat(PromotionJournalPath(dest, 22)); err != nil {
+		t.Fatalf("expected journal left on disk after simulated crash, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "a.txt.columbina_bak_22")); err != nil {
+		t.Fatalf("expected backup left on disk after simulated crash, err=%v", err)
+	}
+
+	CleanupCommittedPromotion(dest, 22, manifest)
+
+	gotA, err := os.ReadFile(filepath.Join(dest, "a.txt"))
+	if err != nil || string(gotA) != "updated-a" {
+		t.Fatalf("expected updated-a preserved after cleanup, got %q err=%v", string(gotA), err)
+	}
+	if _, _, ok := ReadPromotionMarker(dest); !ok {
+		t.Fatal("expected promotion marker preserved after cleanup")
+	}
+	if _, err := os.Stat(PromotionJournalPath(dest, 22)); !os.IsNotExist(err) {
+		t.Fatalf("expected journal removed after cleanup, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "a.txt.columbina_bak_22")); !os.IsNotExist(err) {
+		t.Fatalf("expected backup removed after cleanup, err=%v", err)
 	}
 }
 

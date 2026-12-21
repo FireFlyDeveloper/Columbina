@@ -19,13 +19,44 @@ import (
 )
 
 var (
-	staticProbeMu   sync.Mutex
-	staticProbeAt   time.Time
-	cachedGPUs      []types.GPUInfo
-	cachedRuntimes  []string
-	cachedCodecs    []string
-	cachedBackends  []string
+	staticProbeMu         sync.Mutex
+	staticProbeOnce       sync.Once
+	staticProbeRefreshing bool
+	staticProbeAt         time.Time
+	cachedGPUs            []types.GPUInfo
+	cachedRuntimes        []string
+	cachedCodecs          []string
+	cachedBackends        []string
 )
+
+func refreshStaticCapabilities() {
+	gpus := probeGPUs()
+	runtimes := probeRuntimes()
+	codecs := probeCodecs()
+	backends := sandbox.DetectBackends()
+
+	staticProbeMu.Lock()
+	cachedGPUs = gpus
+	cachedRuntimes = runtimes
+	cachedCodecs = codecs
+	cachedBackends = backends
+	staticProbeAt = time.Now()
+	staticProbeRefreshing = false
+	staticProbeMu.Unlock()
+}
+
+// probeLiveResourceCapabilities samples only fast host memory/disk/CPU counters with zero
+// subprocess calls or mutex waits, keeping lease heartbeats responsive under load.
+func probeLiveResourceCapabilities(dataDir string) types.CapabilityRecord {
+	ramMB, availRAMMB, freeDiskMB, cpuUsagePct, sampled := probeSystemResources(dataDir)
+	return types.CapabilityRecord{
+		RAMMB:                ramMB,
+		AvailableRAMMB:       availRAMMB,
+		CPUUsagePercent:      cpuUsagePct,
+		LiveResourcesSampled: sampled,
+		FreeDiskMB:           freeDiskMB,
+	}
+}
 
 // Config holds persisted per-worker configuration and owner consent settings.
 type Config struct {
@@ -120,19 +151,18 @@ func SaveConfig(dataDir string, cfg Config) error {
 }
 
 // ProbeCapabilities gathers live host OS, CPU, RAM, disk, GPU, runtimes, codecs, cached models,
-// mounted shared paths, and sandbox backends. Static subprocess probes are cached for 30s so
-// heartbeats and local IPC remain sub-millisecond.
+// mounted shared paths, and sandbox backends. Static subprocess probes are refreshed asynchronously
+// after the initial probe so callers never stall on subprocesses during lease execution or heartbeats.
 func ProbeCapabilities(dataDir string, mapper *storage.PathMapper, modelCache *cache.LRUCache) types.CapabilityRecord {
 	hn, _ := os.Hostname()
 	ramMB, availRAMMB, freeDiskMB, cpuUsagePct, sampled := probeSystemResources(dataDir)
 
+	staticProbeOnce.Do(refreshStaticCapabilities)
+
 	staticProbeMu.Lock()
-	if time.Since(staticProbeAt) >= 30*time.Second || len(cachedRuntimes) == 0 && len(cachedBackends) == 0 {
-		cachedGPUs = probeGPUs()
-		cachedRuntimes = probeRuntimes()
-		cachedCodecs = probeCodecs()
-		cachedBackends = sandbox.DetectBackends()
-		staticProbeAt = time.Now()
+	if time.Since(staticProbeAt) >= 30*time.Second && !staticProbeRefreshing {
+		staticProbeRefreshing = true
+		go refreshStaticCapabilities()
 	}
 	gpus := append([]types.GPUInfo(nil), cachedGPUs...)
 	runtimes := append([]string(nil), cachedRuntimes...)

@@ -209,3 +209,50 @@ func TestStoreTwoPhasePromotionAndAbort(t *testing.T) {
 		t.Fatalf("expected ErrAlreadyCompleted, got %v", err)
 	}
 }
+
+func TestBeginPromotionZeroTimeChecksExpiryInsideTx(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	now := time.Now().UTC()
+	tok, err := st.CreatePairingToken("tx-exp", 5*time.Minute, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := &types.Worker{ID: "wrk_txexp", Name: "txexp", OS: "linux", Arch: "amd64", CertSerial: "txexp1", CertPEM: "pem"}
+	if err := st.ConsumePairingTokenAndCreateWorker(tok.Token, w, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Lease 1: unexpired with 2s TTL -> BeginPromotion with zero time succeeds.
+	j1 := &types.Job{ID: "job_txexp_ok", Family: types.FamilyCIDev, Name: "ok", Spec: json.RawMessage(`{}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, LeaseDurationSec: 2}}
+	if err := st.CreateJob(j1, now); err != nil {
+		t.Fatal(err)
+	}
+	l1, _, err := st.ClaimNextLease("wrk_txexp", func(j *types.Job) bool { return j.ID == j1.ID }, now)
+	if err != nil || l1 == nil {
+		t.Fatalf("ClaimNextLease 1: %v", err)
+	}
+	m1 := &types.OutputManifest{JobID: j1.ID, LeaseID: l1.ID, Kind: "small_http"}
+	if _, err := st.BeginPromotion(l1.ID, "wrk_txexp", m1, "/tmp/d1", nil, time.Time{}); err != nil {
+		t.Fatalf("expected unexpired zero-time BeginPromotion success, got %v", err)
+	}
+
+	// Lease 2: 1s TTL, sleep past expiry -> BeginPromotion with zero time returns ErrStaleLease.
+	j2 := &types.Job{ID: "job_txexp_late", Family: types.FamilyCIDev, Name: "late", Spec: json.RawMessage(`{}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, LeaseDurationSec: 1}}
+	if err := st.CreateJob(j2, now); err != nil {
+		t.Fatal(err)
+	}
+	l2, _, err := st.ClaimNextLease("wrk_txexp", func(j *types.Job) bool { return j.ID == j2.ID }, now)
+	if err != nil || l2 == nil {
+		t.Fatalf("ClaimNextLease 2: %v", err)
+	}
+	time.Sleep(1100 * time.Millisecond)
+	m2 := &types.OutputManifest{JobID: j2.ID, LeaseID: l2.ID, Kind: "small_http"}
+	if _, err := st.BeginPromotion(l2.ID, "wrk_txexp", m2, "/tmp/d2", nil, time.Time{}); !errors.Is(err, ErrStaleLease) {
+		t.Fatalf("expected ErrStaleLease after expiry with zero time, got %v", err)
+	}
+}

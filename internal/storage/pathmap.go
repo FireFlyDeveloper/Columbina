@@ -3,6 +3,7 @@ package storage
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -348,6 +349,25 @@ func CheckDestinationPromotable(destDir, jobID string, leaseID int64) error {
 	return fmt.Errorf("%w: %s", ErrAlreadyPromoted, destDir)
 }
 
+// PromotionJournalPath returns the lease-scoped pre-write journal path inside destDir.
+func PromotionJournalPath(destDir string, leaseID int64) string {
+	absDest, _ := filepath.Abs(destDir)
+	return filepath.Join(absDest, fmt.Sprintf(".columbina_journal_%d.json", leaseID))
+}
+
+type promotionJournalEntry struct {
+	RelPath string `json:"rel_path"`
+	Existed bool   `json:"existed"`
+}
+
+type promotionJournal struct {
+	JobID   string                  `json:"job_id"`
+	LeaseID int64                   `json:"lease_id"`
+	Entries []promotionJournalEntry `json:"entries"`
+}
+
+var stagePublishCrashHook func(stage string, relPath string) bool
+
 // PromotingTempDir returns the sibling temporary directory used for two-phase promotion of leaseID.
 func PromotingTempDir(destDir string, leaseID int64) string {
 	absDest, _ := filepath.Abs(destDir)
@@ -466,13 +486,15 @@ func stageAndPublish(stagingDir, destDir string, manifest *types.OutputManifest)
 		}
 	}
 
-	// Non-empty destination (or unremovable mountpoint): stage all entries beside their final names
-	// first, back up any pre-existing files before replacing them, restore backups in reverse order
-	// on failure, and delete backups only after committing the promotion marker.
+	// Non-empty destination (or unremovable mountpoint): stage all entries beside their final names,
+	// durably journal each entry's pre-existing state, back up pre-existing files before replacing
+	// them, restore backups and remove newly created files in reverse order on failure, and clean up
+	// backups and the journal only after committing the promotion marker.
 	type stagedMove struct {
-		staged string
-		dst    string
-		backup string
+		relPath string
+		staged  string
+		dst     string
+		backup  string
 	}
 	type publishedRecord struct {
 		dst       string
@@ -498,7 +520,51 @@ func stageAndPublish(stagingDir, destDir string, manifest *types.OutputManifest)
 			return fmt.Errorf("stage %q into destination: %w", entry.RelPath, err)
 		}
 		backup := dst + fmt.Sprintf(".columbina_bak_%d", manifest.LeaseID)
-		moves = append(moves, stagedMove{staged: staged, dst: dst, backup: backup})
+		moves = append(moves, stagedMove{relPath: entry.RelPath, staged: staged, dst: dst, backup: backup})
+	}
+
+	journalPath := PromotionJournalPath(absDest, manifest.LeaseID)
+	journalTmp := journalPath + ".columbina_tmp"
+	var journal promotionJournal
+	if raw, rErr := os.ReadFile(journalPath); rErr == nil {
+		if uErr := json.Unmarshal(raw, &journal); uErr != nil {
+			cleanupStaged()
+			return fmt.Errorf("parse existing promotion journal: %w", uErr)
+		}
+	} else if !os.IsNotExist(rErr) {
+		cleanupStaged()
+		return fmt.Errorf("read promotion journal: %w", rErr)
+	} else {
+		journal = promotionJournal{
+			JobID:   manifest.JobID,
+			LeaseID: manifest.LeaseID,
+			Entries: make([]promotionJournalEntry, 0, len(moves)),
+		}
+		for _, mv := range moves {
+			existed := false
+			if _, bErr := os.Lstat(mv.backup); bErr == nil {
+				existed = true
+			} else if fi, sErr := os.Lstat(mv.dst); sErr == nil && !fi.IsDir() {
+				existed = true
+			}
+			journal.Entries = append(journal.Entries, promotionJournalEntry{
+				RelPath: mv.relPath,
+				Existed: existed,
+			})
+		}
+		jBytes, err := json.Marshal(journal)
+		if err != nil {
+			cleanupStaged()
+			return fmt.Errorf("marshal promotion journal: %w", err)
+		}
+		if err := writeSyncAndRename(journalTmp, journalPath, jBytes); err != nil {
+			cleanupStaged()
+			return fmt.Errorf("write promotion journal: %w", err)
+		}
+	}
+	existedByRel := make(map[string]bool, len(journal.Entries))
+	for _, je := range journal.Entries {
+		existedByRel[je.RelPath] = je.Existed
 	}
 
 	var published []publishedRecord
@@ -518,41 +584,56 @@ func stageAndPublish(stagingDir, destDir string, manifest *types.OutputManifest)
 			}
 		}
 		cleanupStaged()
+		_ = os.Remove(journalPath)
+		_ = os.Remove(journalTmp)
 	}
 	for _, mv := range moves {
+		existed := existedByRel[mv.relPath]
 		hadBackup := false
-		if _, bErr := os.Lstat(mv.backup); bErr == nil {
-			// Preserve an existing lease-scoped backup from an interrupted attempt of this same lease.
-			hadBackup = true
-			if err := os.Rename(mv.staged, mv.dst); err != nil {
-				_ = os.Remove(mv.dst)
-				if rErr := os.Rename(mv.staged, mv.dst); rErr != nil {
-					if _, dErr := os.Lstat(mv.dst); os.IsNotExist(dErr) {
-						restoreFile(mv.backup, mv.dst)
-					}
-					rollback()
-					return fmt.Errorf("promote %q: %w", mv.dst, err)
-				}
-			}
-		} else {
-			if fi, sErr := os.Lstat(mv.dst); sErr == nil && !fi.IsDir() {
+		if existed {
+			if _, bErr := os.Lstat(mv.backup); bErr == nil {
+				// Preserve an existing lease-scoped backup from an interrupted attempt of this same lease.
+				hadBackup = true
+			} else if fi, sErr := os.Lstat(mv.dst); sErr == nil && !fi.IsDir() {
 				if err := os.Rename(mv.dst, mv.backup); err != nil {
 					rollback()
 					return fmt.Errorf("backup existing %q: %w", mv.dst, err)
 				}
 				hadBackup = true
 			}
-			if err := os.Rename(mv.staged, mv.dst); err != nil {
-				if hadBackup {
-					if _, dErr := os.Lstat(mv.dst); os.IsNotExist(dErr) {
-						restoreFile(mv.backup, mv.dst)
+		}
+		if err := os.Rename(mv.staged, mv.dst); err != nil {
+			if existed {
+				if fi, sErr := os.Lstat(mv.dst); sErr == nil && !fi.IsDir() {
+					_ = os.Remove(mv.dst)
+					if rErr := os.Rename(mv.staged, mv.dst); rErr != nil {
+						if hadBackup {
+							if _, dErr := os.Lstat(mv.dst); os.IsNotExist(dErr) {
+								restoreFile(mv.backup, mv.dst)
+							}
+						}
+						rollback()
+						return fmt.Errorf("promote %q: %w", mv.dst, err)
 					}
+				} else {
+					if hadBackup {
+						if _, dErr := os.Lstat(mv.dst); os.IsNotExist(dErr) {
+							restoreFile(mv.backup, mv.dst)
+						}
+					}
+					rollback()
+					return fmt.Errorf("promote %q: %w", mv.dst, err)
 				}
+			} else {
 				rollback()
 				return fmt.Errorf("promote %q: %w", mv.dst, err)
 			}
 		}
 		published = append(published, publishedRecord{dst: mv.dst, backup: mv.backup, hadBackup: hadBackup})
+		if stagePublishCrashHook != nil && stagePublishCrashHook("after_entry", mv.relPath) {
+			// Simulate abrupt process death mid-loop (no rollback executed).
+			return errors.New("simulated crash after entry")
+		}
 	}
 	dstMarker := filepath.Join(absDest, PromotedMarker)
 	if err := os.Rename(tmpMarker, dstMarker); err != nil {
@@ -561,21 +642,24 @@ func stageAndPublish(stagingDir, destDir string, manifest *types.OutputManifest)
 			return fmt.Errorf("commit promoted marker: rename=%v fallback=%v", err, cpErr)
 		}
 	}
-	for _, rec := range published {
-		if rec.hadBackup {
-			_ = os.Remove(rec.backup)
-		}
+	if stagePublishCrashHook != nil && stagePublishCrashHook("after_marker", "") {
+		// Simulate abrupt process death after marker commit (before cleaning backups/journal).
+		return errors.New("simulated crash after marker")
 	}
+	CleanupCommittedPromotion(absDest, manifest.LeaseID, manifest)
 	return nil
 }
 
-// RestoreAbortedPromotion removes staging/temp files and restores any lease-scoped backups left
-// behind by an aborted promotion. It is a no-op if the promotion marker already matches leaseID.
-func RestoreAbortedPromotion(destDir string, leaseID int64, manifest *types.OutputManifest) {
-	if _, mLease, ok := ReadPromotionMarker(destDir); ok && mLease == leaseID {
+// CleanupCommittedPromotion removes temp dirs, backups, and the pre-write journal once the
+// promotion marker matches leaseID. It is a no-op if the marker is missing or belongs to another lease.
+func CleanupCommittedPromotion(destDir string, leaseID int64, manifest *types.OutputManifest) {
+	if _, mLease, ok := ReadPromotionMarker(destDir); !ok || mLease != leaseID {
 		return
 	}
 	_ = os.RemoveAll(PromotingTempDir(destDir, leaseID))
+	journalPath := PromotionJournalPath(destDir, leaseID)
+	_ = os.Remove(journalPath)
+	_ = os.Remove(journalPath + ".columbina_tmp")
 	if manifest == nil {
 		return
 	}
@@ -586,14 +670,87 @@ func RestoreAbortedPromotion(destDir string, leaseID int64, manifest *types.Outp
 	for _, entry := range manifest.Entries {
 		dst := filepath.Join(absDest, filepath.FromSlash(entry.RelPath))
 		_ = os.Remove(dst + fmt.Sprintf(".columbina_stage_%d", leaseID))
-		backup := dst + fmt.Sprintf(".columbina_bak_%d", leaseID)
-		if _, err := os.Lstat(backup); err == nil {
-			if rErr := os.Rename(backup, dst); rErr != nil {
-				_ = os.Remove(dst)
-				_ = os.Rename(backup, dst)
+		_ = os.Remove(dst + fmt.Sprintf(".columbina_bak_%d", leaseID))
+	}
+}
+
+// RestoreAbortedPromotion removes staging/temp files, restores any lease-scoped backups, and
+// deletes newly created stranded files recorded in the pre-write journal. It is a no-op if the
+// promotion marker already matches leaseID.
+func RestoreAbortedPromotion(destDir string, leaseID int64, manifest *types.OutputManifest) {
+	if _, mLease, ok := ReadPromotionMarker(destDir); ok && mLease == leaseID {
+		return
+	}
+	_ = os.RemoveAll(PromotingTempDir(destDir, leaseID))
+	absDest, err := filepath.Abs(destDir)
+	if err != nil {
+		return
+	}
+	restoreFile := func(backup, dst string) {
+		if rErr := os.Rename(backup, dst); rErr != nil {
+			_ = os.Remove(dst)
+			_ = os.Rename(backup, dst)
+		}
+	}
+	journalPath := PromotionJournalPath(absDest, leaseID)
+	if raw, rErr := os.ReadFile(journalPath); rErr == nil {
+		var journal promotionJournal
+		if json.Unmarshal(raw, &journal) == nil {
+			for _, je := range journal.Entries {
+				dst := filepath.Join(absDest, filepath.FromSlash(je.RelPath))
+				_ = os.Remove(dst + fmt.Sprintf(".columbina_stage_%d", leaseID))
+				backup := dst + fmt.Sprintf(".columbina_bak_%d", leaseID)
+				if je.Existed {
+					if _, bErr := os.Lstat(backup); bErr == nil {
+						restoreFile(backup, dst)
+					}
+				} else {
+					if fi, sErr := os.Lstat(dst); sErr == nil && !fi.IsDir() {
+						_ = os.Remove(dst)
+					}
+				}
 			}
 		}
 	}
+	_ = os.Remove(journalPath)
+	_ = os.Remove(journalPath + ".columbina_tmp")
+	if manifest == nil {
+		return
+	}
+	for _, entry := range manifest.Entries {
+		dst := filepath.Join(absDest, filepath.FromSlash(entry.RelPath))
+		_ = os.Remove(dst + fmt.Sprintf(".columbina_stage_%d", leaseID))
+		backup := dst + fmt.Sprintf(".columbina_bak_%d", leaseID)
+		if _, err := os.Lstat(backup); err == nil {
+			restoreFile(backup, dst)
+		}
+	}
+}
+
+func writeSyncAndRename(tmp, dst string, data []byte) error {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func copyAndAtomicRename(src, dst string) error {

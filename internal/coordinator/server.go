@@ -686,7 +686,7 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 		}
 	}
 	if manifest == nil {
-		if err := s.store.CompleteLease(leaseID, worker.ID, nil, "", req.Logs, time.Now().UTC()); err != nil {
+		if err := s.store.CompleteLease(leaseID, worker.ID, nil, "", req.Logs, time.Time{}); err != nil {
 			if errors.Is(err, store.ErrStaleLease) {
 				writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 				return
@@ -744,9 +744,8 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 		s.beforeBeginPromotionHook(leaseID)
 	}
 
-	// Phase 1: commit JobPromoting/LeasePromoting BEFORE touching destDir using a fresh expiry check.
-	beginNow := time.Now().UTC()
-	if _, err := s.store.BeginPromotion(leaseID, worker.ID, manifest, destDir, req.Logs, beginNow); err != nil {
+	// Phase 1: commit JobPromoting/LeasePromoting BEFORE touching destDir; zero time samples expiry inside tx.
+	if _, err := s.store.BeginPromotion(leaseID, worker.ID, manifest, destDir, req.Logs, time.Time{}); err != nil {
 		if errors.Is(err, store.ErrAlreadyCompleted) {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted_path": destDir})
 			return
@@ -783,6 +782,7 @@ func (s *Server) handleLeaseComplete(w http.ResponseWriter, r *http.Request, wor
 		return
 	}
 	_ = os.RemoveAll(stagingLocal)
+	storage.CleanupCommittedPromotion(destDir, lease.ID, manifest)
 	s.cleanupJobCheckpoints(job.ID, manifest)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "promoted_path": destDir})
 }
@@ -810,6 +810,7 @@ func (s *Server) reconcilePendingPromotions() {
 				continue
 			}
 			_ = os.RemoveAll(stagingLocal)
+			storage.CleanupCommittedPromotion(p.PromotedPath, p.LeaseID, p.Manifest)
 			s.cleanupJobCheckpoints(p.JobID, p.Manifest)
 			log.Printf("recovery finalized promoted job=%s lease=%d", p.JobID, p.LeaseID)
 			continue
@@ -822,6 +823,7 @@ func (s *Server) reconcilePendingPromotions() {
 					continue
 				}
 				_ = os.RemoveAll(stagingLocal)
+				storage.CleanupCommittedPromotion(p.PromotedPath, p.LeaseID, p.Manifest)
 				s.cleanupJobCheckpoints(p.JobID, p.Manifest)
 				log.Printf("recovery promoted and finalized job=%s lease=%d", p.JobID, p.LeaseID)
 				continue

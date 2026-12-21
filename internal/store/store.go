@@ -1037,6 +1037,9 @@ func (s *Store) BeginPromotion(leaseID int64, workerID string, manifest *types.O
 	if lWorker != workerID {
 		return "", ErrStaleLease
 	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
 	if types.LeaseState(state) == types.LeaseCompleted {
 		return jobID, ErrAlreadyCompleted
 	}
@@ -1275,6 +1278,9 @@ func (s *Store) CompleteLease(leaseID int64, workerID string, manifest *types.Ou
 	}
 	if err != nil {
 		return err
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
 	}
 	if lWorker != workerID || types.LeaseState(state) != types.LeaseActive || !parseTime(expStr).After(now.UTC()) {
 		return ErrStaleLease

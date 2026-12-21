@@ -191,10 +191,24 @@ type Agent struct {
 	activeMu    sync.Mutex
 	activeJobID string
 	activeYield chan struct{}
-	yieldReason         string
-	revoked             bool
-	cancelFn            context.CancelFunc
-	completeRetryDelays []time.Duration
+	yieldReason          string
+	revoked              bool
+	cancelFn             context.CancelFunc
+	completeRetryDelays  []time.Duration
+	completeRetryTimeout time.Duration
+}
+
+// SetCompleteRetryPolicy overrides the transient /complete retry backoff delays and overall
+// retry deadline for this Agent. Must be called before Run.
+func (a *Agent) SetCompleteRetryPolicy(delays []time.Duration, timeout time.Duration) {
+	a.cfgMu.Lock()
+	defer a.cfgMu.Unlock()
+	if len(delays) > 0 {
+		a.completeRetryDelays = append([]time.Duration(nil), delays...)
+	} else {
+		a.completeRetryDelays = nil
+	}
+	a.completeRetryTimeout = timeout
 }
 
 // NewAgent constructs a worker Agent from a paired dataDir and Config.
@@ -772,7 +786,7 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 				return
 			case <-t.C:
 				if !finalizing.Load() {
-					if reason := criticalPressureReason(ProbeCapabilities(a.dataDir, a.mapper, a.modelCache)); reason != "" {
+					if reason := criticalPressureReason(probeLiveResourceCapabilities(a.dataDir)); reason != "" {
 						pressureStrikes++
 						if pressureStrikes >= 2 {
 							a.triggerPreemption("resource_pressure: " + reason)
@@ -896,11 +910,15 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 		}
 	}
 
-	// Keep heartbeats running across transient /complete retries with bounded backoff.
+	// Keep heartbeats running across transient /complete retries until accepted, authoritatively
+	// rejected (4xx/revoked), context canceled, or the extended retry deadline elapses.
 	completing.Store(true)
 	compBody, _ := json.Marshal(types.CompleteRequest{Manifest: res.Manifest, Logs: remainingLogs})
 	compPath := fmt.Sprintf("/api/v1/worker/leases/%d/complete", lease.ID)
-	delays := a.completeRetryDelays
+	a.cfgMu.RLock()
+	delays := append([]time.Duration(nil), a.completeRetryDelays...)
+	retryTimeout := a.completeRetryTimeout
+	a.cfgMu.RUnlock()
 	if len(delays) == 0 {
 		delays = []time.Duration{
 			250 * time.Millisecond,
@@ -908,26 +926,46 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 			1 * time.Second,
 			2 * time.Second,
 			4 * time.Second,
+			5 * time.Second,
 		}
 	}
+	if retryTimeout <= 0 {
+		retryTimeout = 2 * leaseDur
+		if retryTimeout < 30*time.Second {
+			retryTimeout = 30 * time.Second
+		}
+	}
+	deadline := time.Now().Add(retryTimeout)
 	var compErr error
-	for attempt := 0; attempt <= len(delays); attempt++ {
+	for attempt := 0; ; attempt++ {
 		compErr = a.postMTLS(ctx, compPath, compBody, nil)
 		if compErr == nil || errors.Is(compErr, ErrRevoked) || strings.HasPrefix(compErr.Error(), "HTTP 4") {
 			break
 		}
-		if attempt == len(delays) {
+		if !time.Now().Before(deadline) {
 			break
 		}
-		timer := time.NewTimer(delays[attempt])
+		idx := attempt
+		if idx >= len(delays) {
+			idx = len(delays) - 1
+		}
+		wait := delays[idx]
+		if rem := time.Until(deadline); wait > rem {
+			wait = rem
+		}
+		if wait <= 0 {
+			break
+		}
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			compErr = ctx.Err()
-			attempt = len(delays)
+			goto completeDone
 		case <-timer.C:
 		}
 	}
+completeDone:
 	stopHB()
 	if compErr != nil {
 		log.Printf("complete lease %d rejected: %v", lease.ID, compErr)
