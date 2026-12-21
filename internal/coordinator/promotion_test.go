@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"columbina/internal/localipc"
 	"columbina/internal/pki"
 	"columbina/internal/storage"
 	"columbina/internal/types"
@@ -916,5 +918,296 @@ func TestStartupRecoveryCleansPostCommitBackupsAndAbortedNewFiles(t *testing.T) 
 	}
 	if _, err := os.Stat(storage.PromotionJournalPath(destB, lB.ID)); !os.IsNotExist(err) {
 		t.Fatalf("expected journal removed for aborted jobB, err=%v", err)
+	}
+}
+
+func TestArtifactUploadRejectsReservedPromotionName(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "coord")
+	srv, err := New(Config{
+		DataDir:             dataDir,
+		MTLSListen:          "127.0.0.1:0",
+		AdminListen:         "127.0.0.1:0",
+		RetentionDays:       14,
+		SweepInterval:       time.Hour,
+		HealthCheckInterval: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	tokResp, err := http.Post("http://"+srv.AdminAddr()+"/api/v1/pairing/tokens", "application/json", strings.NewReader(`{"label":"res-up","ttl_minutes":5}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info types.PairingTokenInfo
+	_ = json.NewDecoder(tokResp.Body).Decode(&info)
+	tokResp.Body.Close()
+
+	wDir := filepath.Join(t.TempDir(), "w")
+	paired, err := worker.Pair(context.Background(), "https://"+srv.MTLSAddr(), info.Token, srv.CAFingerprint(), wDir, worker.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM, _ := os.ReadFile(paired.CACertPath)
+	certPEM, _ := os.ReadFile(paired.ClientCertPath)
+	keyPEM, _ := os.ReadFile(paired.ClientKeyPath)
+	tlsCfg, err := pki.WorkerMTLSConfig(caPEM, certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: tlsCfg}}
+
+	now := time.Now().UTC()
+	job := &types.Job{ID: "job_res_up", Family: types.FamilyCIDev, Name: "res-up", Spec: json.RawMessage(`{"command":["echo","ok"]}`), RetryPolicy: types.RetryPolicy{RetrySafe: true, MaxRetries: 1, LeaseDurationSec: 30}}
+	_ = srv.Store().CreateJob(job, now)
+	lease, _, err := srv.Store().ClaimNextLease(paired.WorkerID, func(j *types.Job) bool { return j.ID == job.ID }, now)
+	if err != nil || lease == nil {
+		t.Fatalf("ClaimNextLease: %v", err)
+	}
+
+	u := fmt.Sprintf("https://%s/api/v1/worker/leases/%d/artifacts?name=.columbina_journal_2.json", srv.MTLSAddr(), lease.ID)
+	resp, err := cli.Post(u, "application/octet-stream", strings.NewReader("payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for reserved artifact name, got %d", resp.StatusCode)
+	}
+	stagingFile := filepath.Join(storage.StagingDir(dataDir, job.ID, lease.ID), ".columbina_journal_2.json")
+	if _, err := os.Stat(stagingFile); !os.IsNotExist(err) {
+		t.Fatalf("expected reserved artifact file not written to staging, err=%v", err)
+	}
+}
+
+func TestPauseNowInterruptsInFlightArtifactUpload(t *testing.T) {
+	srv, err := New(Config{
+		DataDir:             filepath.Join(t.TempDir(), "coord"),
+		MTLSListen:          "127.0.0.1:0",
+		AdminListen:         "127.0.0.1:0",
+		RetentionDays:       14,
+		SweepInterval:       200 * time.Millisecond,
+		HealthCheckInterval: time.Second,
+		StaleWorkerAfter:    15 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	uploadStarted := make(chan struct{}, 1)
+	var uploadCanceled atomic.Bool
+	baseHandler := srv.mtlsSrv.Handler
+	srv.mtlsSrv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/artifacts") {
+			// Drain request body so net/http starts backgroundRead and propagates client disconnects to r.Context().
+			_, _ = io.Copy(io.Discard, r.Body)
+			select {
+			case uploadStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-r.Context().Done():
+				uploadCanceled.Store(true)
+				return
+			case <-time.After(10 * time.Second):
+			}
+		}
+		baseHandler.ServeHTTP(w, r)
+	})
+
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	tokResp, err := http.Post("http://"+srv.AdminAddr()+"/api/v1/pairing/tokens", "application/json", strings.NewReader(`{"label":"pause-up","ttl_minutes":5}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info types.PairingTokenInfo
+	_ = json.NewDecoder(tokResp.Body).Decode(&info)
+	tokResp.Body.Close()
+
+	wDir := filepath.Join(t.TempDir(), "w")
+	cfg := worker.DefaultConfig()
+	cfg.WorkerName = "pause-up"
+	cfg.AssumeIdle = true
+	cfg.HeartbeatIntervalSec = 1
+	cfg.PollIntervalMS = 100
+	cfg.Consent.OptedIn = true
+	cfg.Consent.MaxHostCPUPercent = 100
+	paired, err := worker.Pair(context.Background(), "https://"+srv.MTLSAddr(), info.Token, srv.CAFingerprint(), wDir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := worker.NewAgent(wDir, paired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wCtx, wCancel := context.WithCancel(context.Background())
+	wDone := make(chan error, 1)
+	go func() { wDone <- ag.Run(wCtx) }()
+	defer func() {
+		wCancel()
+		select {
+		case <-wDone:
+		case <-time.After(3 * time.Second):
+		}
+	}()
+
+	job := &types.Job{
+		ID:          "job_pause_upload",
+		Family:      types.FamilyAI,
+		Adapter:     string(types.FamilyAI),
+		Name:        "pause-upload",
+		Spec:        json.RawMessage(`{"batch_items":["a","b"],"chunk_size":1}`),
+		RetryPolicy: types.RetryPolicy{RetrySafe: true, SupportsCheckpoints: true, MaxRetries: 0, LeaseDurationSec: 10},
+	}
+	if err := srv.Store().CreateJob(job, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case <-uploadStarted:
+	case <-time.After(8 * time.Second):
+		t.Fatal("timed out waiting for artifact upload to start")
+	}
+
+	pauseResp, err := localipc.Send(context.Background(), ag.IPCAddr(), types.LocalIPCRequest{
+		Action: "pause",
+		Reason: "pause_during_upload",
+	})
+	if err != nil || !pauseResp.OK {
+		t.Fatalf("pause IPC failed: resp=%+v err=%v", pauseResp, err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		j, _ := srv.Store().GetJob(job.ID)
+		if uploadCanceled.Load() && j != nil && j.Status == types.JobQueued {
+			if len(j.Checkpoint) == 0 {
+				t.Fatalf("expected non-empty checkpoint preserved on yielded job")
+			}
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	j, _ := srv.Store().GetJob(job.ID)
+	t.Fatalf("expected upload canceled promptly and job queued via yield; uploadCanceled=%v status=%v err=%q", uploadCanceled.Load(), j.Status, j.ErrorMessage)
+}
+
+func TestWorkerContinuesCompleteRetriesWhileHeartbeatsSucceed(t *testing.T) {
+	srv, err := New(Config{
+		DataDir:             filepath.Join(t.TempDir(), "coord"),
+		MTLSListen:          "127.0.0.1:0",
+		AdminListen:         "127.0.0.1:0",
+		RetentionDays:       14,
+		SweepInterval:       200 * time.Millisecond,
+		HealthCheckInterval: time.Second,
+		StaleWorkerAfter:    15 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var firstCompNano atomic.Int64
+	var compCalls atomic.Int32
+	baseHandler := srv.mtlsSrv.Handler
+	srv.mtlsSrv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/complete") {
+			n := compCalls.Add(1)
+			nowNano := time.Now().UnixNano()
+			if firstCompNano.CompareAndSwap(0, nowNano) {
+				http.Error(w, "temporary complete outage", http.StatusServiceUnavailable)
+				return
+			}
+			if time.Since(time.Unix(0, firstCompNano.Load())) < 600*time.Millisecond {
+				_ = n
+				http.Error(w, "temporary complete outage", http.StatusServiceUnavailable)
+				return
+			}
+		}
+		baseHandler.ServeHTTP(w, r)
+	})
+
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	tokResp, err := http.Post("http://"+srv.AdminAddr()+"/api/v1/pairing/tokens", "application/json", strings.NewReader(`{"label":"hb-retry-w","ttl_minutes":5}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var info types.PairingTokenInfo
+	_ = json.NewDecoder(tokResp.Body).Decode(&info)
+	tokResp.Body.Close()
+
+	wDir := filepath.Join(t.TempDir(), "w")
+	cfg := worker.DefaultConfig()
+	cfg.WorkerName = "hb-retry-w"
+	cfg.AssumeIdle = true
+	cfg.HeartbeatIntervalSec = 1
+	cfg.PollIntervalMS = 100
+	cfg.Consent.OptedIn = true
+	cfg.Consent.MaxHostCPUPercent = 100
+	paired, err := worker.Pair(context.Background(), "https://"+srv.MTLSAddr(), info.Token, srv.CAFingerprint(), wDir, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ag, err := worker.NewAgent(wDir, paired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Set retryTimeout (300ms) well below the 600ms /complete outage so only fresh heartbeats keep retries alive.
+	ag.SetCompleteRetryPolicy([]time.Duration{50 * time.Millisecond}, 300*time.Millisecond)
+	wCtx, wCancel := context.WithCancel(context.Background())
+	wDone := make(chan error, 1)
+	go func() { wDone <- ag.Run(wCtx) }()
+	defer func() {
+		wCancel()
+		select {
+		case <-wDone:
+		case <-time.After(3 * time.Second):
+		}
+	}()
+
+	job := &types.Job{
+		ID:          "job_hb_keeps_complete_retry",
+		Family:      types.FamilyAI,
+		Adapter:     string(types.FamilyAI),
+		Name:        "hb-complete-retry",
+		Spec:        json.RawMessage(`{"batch_items":["a"],"chunk_size":1}`),
+		RetryPolicy: types.RetryPolicy{RetrySafe: true, SupportsCheckpoints: true, MaxRetries: 0, LeaseDurationSec: 3},
+	}
+	if err := srv.Store().CreateJob(job, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+
+	detail := waitForJobTerminal(t, srv, job.ID, 12*time.Second)
+	if detail.Job.Status != types.JobCompleted {
+		t.Fatalf("expected job completed past retry deadline while heartbeats stayed fresh, got status=%s err=%s", detail.Job.Status, detail.Job.ErrorMessage)
+	}
+	if detail.Job.AttemptCount != 1 {
+		t.Fatalf("expected single attempt, got %d", detail.Job.AttemptCount)
+	}
+	if compCalls.Load() < 3 {
+		t.Fatalf("expected multiple /complete retries across 600ms outage, got %d", compCalls.Load())
 	}
 }

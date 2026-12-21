@@ -536,6 +536,10 @@ func (s *Server) handleLeaseArtifactUpload(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid artifact name"})
 		return
 	}
+	if storage.IsReservedPromotionPath(cleanRel) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "artifact name uses reserved Columbina promotion filename"})
+		return
+	}
 	stagingDir := storage.StagingDir(s.cfg.DataDir, job.ID, lease.ID)
 	destFile := filepath.Join(stagingDir, cleanRel)
 	if err := os.MkdirAll(filepath.Dir(destFile), 0o755); err != nil {

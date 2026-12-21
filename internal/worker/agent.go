@@ -762,6 +762,8 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 	}
 	var finalizing atomic.Bool
 	var completing atomic.Bool
+	var lastHBSucceededNano atomic.Int64
+	lastHBSucceededNano.Store(time.Now().UnixNano())
 	uploadCtx, uploadCancel := context.WithCancel(ctx)
 	defer uploadCancel()
 
@@ -809,6 +811,9 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 				body, _ := json.Marshal(types.LeaseHeartbeatRequest{Checkpoint: cpSnap, Logs: batch})
 				var hbResp types.LeaseHeartbeatResponse
 				err := a.postMTLS(ctx, fmt.Sprintf("/api/v1/worker/leases/%d/heartbeat", lease.ID), body, &hbResp)
+				if err == nil {
+					lastHBSucceededNano.Store(time.Now().UnixNano())
+				}
 				if completing.Load() {
 					if errors.Is(err, ErrRevoked) || (err != nil && strings.HasPrefix(err.Error(), "HTTP 4")) {
 						// Lease already transitioned (e.g., to promoting/completed) or was revoked; stop heartbeating quietly.
@@ -888,30 +893,72 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 		return
 	}
 
-	// Keep renewing the lease throughout artifact upload so slow transfers do not expire it.
+	// Keep renewing the lease throughout artifact upload so slow transfers do not expire it,
+	// while still honoring owner pause / preemption signals immediately via yieldCh.
 	finalizing.Store(true)
 	if res.Manifest != nil && res.Manifest.Kind == "small_http" {
+		uploadDone := make(chan struct{})
+		go func() {
+			select {
+			case <-yieldCh:
+				uploadCancel()
+			case <-uploadDone:
+			}
+		}()
+		var uploadErr error
 		for _, ent := range res.Manifest.Entries {
+			select {
+			case <-yieldCh:
+				uploadErr = adapters.ErrYielded
+			default:
+			}
+			if uploadErr != nil {
+				break
+			}
 			full := filepath.Join(res.StagingDir, filepath.FromSlash(ent.RelPath))
 			data, rErr := os.ReadFile(full)
 			if rErr != nil {
-				stopHB()
-				a.reportFail(ctx, lease.ID, "read artifact: "+rErr.Error(), true, remainingLogs)
-				_ = os.RemoveAll(stagingDir)
-				return
+				uploadErr = fmt.Errorf("read artifact: %w", rErr)
+				break
 			}
 			u := fmt.Sprintf("/api/v1/worker/leases/%d/artifacts?name=%s", lease.ID, url.QueryEscape(ent.RelPath))
 			if err := a.postRawMTLS(uploadCtx, u, data); err != nil {
-				stopHB()
-				a.reportFail(ctx, lease.ID, "upload artifact: "+err.Error(), true, remainingLogs)
-				_ = os.RemoveAll(stagingDir)
-				return
+				uploadErr = fmt.Errorf("upload artifact: %w", err)
+				break
 			}
+		}
+		close(uploadDone)
+		if uploadErr != nil {
+			preempted := errors.Is(uploadErr, adapters.ErrYielded)
+			if !preempted {
+				select {
+				case <-yieldCh:
+					preempted = true
+				default:
+				}
+			}
+			stopHB()
+			if preempted {
+				a.activeMu.Lock()
+				reason := a.yieldReason
+				a.activeMu.Unlock()
+				if reason == "" {
+					reason = "owner_activity"
+				}
+				if reason != "lease_lost_or_canceled" {
+					a.reportYield(ctx, lease.ID, reason, finalCP, remainingLogs)
+				}
+			} else {
+				a.reportFail(ctx, lease.ID, uploadErr.Error(), true, remainingLogs)
+			}
+			_ = os.RemoveAll(stagingDir)
+			return
 		}
 	}
 
 	// Keep heartbeats running across transient /complete retries until accepted, authoritatively
-	// rejected (4xx/revoked), context canceled, or the extended retry deadline elapses.
+	// rejected (4xx/revoked), context canceled, or both the retry deadline elapses and heartbeats
+	// are no longer succeeding.
 	completing.Store(true)
 	compBody, _ := json.Marshal(types.CompleteRequest{Manifest: res.Manifest, Logs: remainingLogs})
 	compPath := fmt.Sprintf("/api/v1/worker/leases/%d/complete", lease.ID)
@@ -942,7 +989,8 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 		if compErr == nil || errors.Is(compErr, ErrRevoked) || strings.HasPrefix(compErr.Error(), "HTTP 4") {
 			break
 		}
-		if !time.Now().Before(deadline) {
+		hbFresh := time.Since(time.Unix(0, lastHBSucceededNano.Load())) < leaseDur
+		if !time.Now().Before(deadline) && !hbFresh {
 			break
 		}
 		idx := attempt
@@ -950,8 +998,10 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 			idx = len(delays) - 1
 		}
 		wait := delays[idx]
-		if rem := time.Until(deadline); wait > rem {
-			wait = rem
+		if !hbFresh {
+			if rem := time.Until(deadline); wait > rem {
+				wait = rem
+			}
 		}
 		if wait <= 0 {
 			break

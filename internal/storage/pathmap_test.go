@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"columbina/internal/types"
 )
 
 func TestPathMapperResolveAndTraversal(t *testing.T) {
@@ -404,6 +406,158 @@ func TestPromoteCrashAfterMarkerCleanupRemovesBackupsAndJournal(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dest, "a.txt.columbina_bak_22")); !os.IsNotExist(err) {
 		t.Fatalf("expected backup removed after cleanup, err=%v", err)
+	}
+}
+
+func TestPromoteSecondFailureDuringRetryRollsBackFirstAttemptOutputs(t *testing.T) {
+	base := t.TempDir()
+	staging := StagingDir(base, "job_retry_rb", 31)
+	if err := os.MkdirAll(staging, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(staging, "a.txt"), []byte("new-a"), 0o644)
+	_ = os.WriteFile(filepath.Join(staging, "aa_new.txt"), []byte("brand-new"), 0o644)
+	_ = os.WriteFile(filepath.Join(staging, "z.txt"), []byte("last"), 0o644)
+
+	dest := filepath.Join(base, "dest_retry_rb")
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dest, "a.txt"), []byte("orig-a"), 0o644)
+	_ = os.WriteFile(filepath.Join(dest, "keep.txt"), []byte("keep"), 0o644)
+
+	manifest, err := BuildManifest("job_retry_rb", 31, staging, "small_http", "", dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	origCrash := stagePublishCrashHook
+	origFail := stagePublishFailHook
+	defer func() {
+		stagePublishCrashHook = origCrash
+		stagePublishFailHook = origFail
+	}()
+
+	// Attempt 1: crash after publishing a.txt (overwrite) and aa_new.txt (new file).
+	stagePublishCrashHook = func(stage, relPath string) bool {
+		return stage == "after_entry" && relPath == "aa_new.txt"
+	}
+	if err := PromoteRecoverable(staging, dest, manifest); err == nil {
+		t.Fatal("expected simulated crash on attempt 1")
+	}
+	if _, err := os.Stat(filepath.Join(dest, "aa_new.txt")); err != nil {
+		t.Fatalf("expected aa_new.txt published by attempt 1, err=%v", err)
+	}
+
+	// Attempt 2: fail on a.txt BEFORE reaching aa_new.txt.
+	stagePublishCrashHook = nil
+	stagePublishFailHook = func(stage, relPath string) error {
+		if stage == "before_entry" && relPath == "a.txt" {
+			return errors.New("injected retry failure before aa_new.txt")
+		}
+		return nil
+	}
+	if err := PromoteRecoverable(staging, dest, manifest); err == nil {
+		t.Fatal("expected injected failure on attempt 2")
+	}
+
+	// Verify immediate rollback removed Attempt 1's aa_new.txt and restored orig-a.
+	assertCleanAbortedDest := func(label string) {
+		gotA, err := os.ReadFile(filepath.Join(dest, "a.txt"))
+		if err != nil || string(gotA) != "orig-a" {
+			t.Fatalf("%s: expected orig-a restored, got %q err=%v", label, string(gotA), err)
+		}
+		if _, err := os.Stat(filepath.Join(dest, "aa_new.txt")); !os.IsNotExist(err) {
+			t.Fatalf("%s: expected Attempt 1 new file aa_new.txt deleted, err=%v", label, err)
+		}
+		gotKeep, err := os.ReadFile(filepath.Join(dest, "keep.txt"))
+		if err != nil || string(gotKeep) != "keep" {
+			t.Fatalf("%s: expected keep.txt untouched, got %q err=%v", label, string(gotKeep), err)
+		}
+		entries, err := os.ReadDir(dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, ent := range entries {
+			name := ent.Name()
+			if name == PromotedMarker ||
+				containsSub(name, ".columbina_bak_") ||
+				containsSub(name, ".columbina_stage_") ||
+				containsSub(name, ".columbina_journal_") {
+				t.Fatalf("%s: unexpected leftover artifact %q", label, name)
+			}
+		}
+	}
+	assertCleanAbortedDest("after retry rollback")
+	RestoreAbortedPromotion(dest, 31, manifest)
+	assertCleanAbortedDest("after RestoreAbortedPromotion")
+}
+
+func TestBuildAndVerifyManifestRejectsReservedPromotionNames(t *testing.T) {
+	cases := []string{
+		".columbina_journal_2.json",
+		".COLUMBINA_JOURNAL_2.JSON",
+		".columbina_promoted",
+		"foo.columbina_bak_2",
+		"sub/bar.columbina_stage_2",
+		"baz.columbina_tmp",
+	}
+	for _, rel := range cases {
+		staging := t.TempDir()
+		full := filepath.Join(staging, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("collide"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := BuildManifest("job_res", 2, staging, "small_http", "", ""); !errors.Is(err, ErrReservedArtifactName) {
+			t.Fatalf("BuildManifest(%q): expected ErrReservedArtifactName, got %v", rel, err)
+		}
+	}
+
+	// Verify hand-crafted manifest targeting .columbina_journal_2.json is rejected by VerifyManifest and PromoteRecoverable.
+	base := t.TempDir()
+	staging := StagingDir(base, "job_hand", 2)
+	if err := os.MkdirAll(staging, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("evil-journal-payload")
+	if err := os.WriteFile(filepath.Join(staging, ".columbina_journal_2.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	digest, size, err := FileSHA256(filepath.Join(staging, ".columbina_journal_2.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(base, "dest_nonempty")
+	if err := os.MkdirAll(dest, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dest, "existing.txt"), []byte("keep"), 0o644)
+	badManifest, err := BuildManifest("job_hand", 2, t.TempDir(), "small_http", "", dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badManifest.Entries = append(badManifest.Entries, badManifestEntry(".columbina_journal_2.json", size, digest))
+	if err := VerifyManifest(staging, badManifest); !errors.Is(err, ErrReservedArtifactName) {
+		t.Fatalf("VerifyManifest: expected ErrReservedArtifactName, got %v", err)
+	}
+	if err := PromoteRecoverable(staging, dest, badManifest); !errors.Is(err, ErrReservedArtifactName) {
+		t.Fatalf("PromoteRecoverable: expected ErrReservedArtifactName, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, PromotedMarker)); !os.IsNotExist(err) {
+		t.Fatalf("expected dest unpromoted after reserved filename rejection, err=%v", err)
+	}
+}
+
+func badManifestEntry(rel string, size int64, digest string) types.ArtifactEntry {
+	return types.ArtifactEntry{
+		Name:      rel,
+		Kind:      "small_http",
+		RelPath:   rel,
+		SizeBytes: size,
+		SHA256:    digest,
 	}
 }
 

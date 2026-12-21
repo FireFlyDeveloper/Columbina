@@ -27,9 +27,31 @@ var (
 	ErrNotSharedPath    = errors.New("path must use share://<mount>/... logical shared storage URI")
 	ErrMountNotMapped   = errors.New("logical storage mount is not mapped on this host")
 	ErrPathTraversal    = errors.New("path escapes root boundary")
-	ErrAlreadyPromoted  = errors.New("destination already has promoted outputs")
-	ErrManifestMismatch = errors.New("output manifest verification failed")
+	ErrAlreadyPromoted      = errors.New("destination already has promoted outputs")
+	ErrManifestMismatch     = errors.New("output manifest verification failed")
+	ErrReservedArtifactName = errors.New("artifact path uses a reserved Columbina promotion filename")
 )
+
+// IsReservedPromotionPath reports whether relPath contains any segment that collides with
+// Columbina's internal promotion markers, journals, staging files, backups, or temp files.
+func IsReservedPromotionPath(relPath string) bool {
+	slashed := filepath.ToSlash(filepath.Clean(filepath.FromSlash(relPath)))
+	for _, seg := range strings.Split(slashed, "/") {
+		low := strings.ToLower(seg)
+		if low == "" || low == "." {
+			continue
+		}
+		if low == PromotedMarker ||
+			strings.HasPrefix(low, ".columbina_journal_") ||
+			strings.Contains(low, ".columbina_stage_") ||
+			strings.Contains(low, ".columbina_bak_") ||
+			strings.Contains(low, ".columbina_promoting_") ||
+			strings.HasSuffix(low, ".columbina_tmp") {
+			return true
+		}
+	}
+	return false
+}
 
 // PathMapper maps logical shared storage mount names (e.g. "media") to local OS paths.
 type PathMapper struct {
@@ -221,10 +243,6 @@ func BuildManifest(jobID string, leaseID int64, stagingDir, kind, logicalBase, d
 		if d.IsDir() {
 			return nil
 		}
-		// Skip internal staging metadata marker.
-		if d.Name() == PromotedMarker {
-			return nil
-		}
 		if d.Type()&os.ModeSymlink != 0 {
 			return fmt.Errorf("%w: symlink %q not allowed in staging", ErrPathTraversal, d.Name())
 		}
@@ -235,11 +253,14 @@ func BuildManifest(jobID string, leaseID int64, stagingDir, kind, logicalBase, d
 		if rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
 			return fmt.Errorf("%w: %q", ErrPathTraversal, rel)
 		}
+		relSlash := filepath.ToSlash(rel)
+		if IsReservedPromotionPath(relSlash) {
+			return fmt.Errorf("%w: %q", ErrReservedArtifactName, relSlash)
+		}
 		digest, size, err := FileSHA256(path)
 		if err != nil {
 			return err
 		}
-		relSlash := filepath.ToSlash(rel)
 		logicalPath := ""
 		if logicalBase != "" {
 			logicalPath = strings.TrimRight(logicalBase, "/") + "/" + relSlash
@@ -286,6 +307,9 @@ func VerifyManifest(stagingDir string, manifest *types.OutputManifest) error {
 		cleanRel := filepath.Clean(filepath.FromSlash(entry.RelPath))
 		if filepath.IsAbs(cleanRel) || cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(os.PathSeparator)) {
 			return fmt.Errorf("%w: %q", ErrPathTraversal, entry.RelPath)
+		}
+		if IsReservedPromotionPath(entry.RelPath) {
+			return fmt.Errorf("%w: %q", ErrReservedArtifactName, entry.RelPath)
 		}
 		full := filepath.Join(absStaging, cleanRel)
 		relCheck, err := filepath.Rel(absStaging, full)
@@ -367,6 +391,7 @@ type promotionJournal struct {
 }
 
 var stagePublishCrashHook func(stage string, relPath string) bool
+var stagePublishFailHook func(stage string, relPath string) error
 
 // PromotingTempDir returns the sibling temporary directory used for two-phase promotion of leaseID.
 func PromotingTempDir(destDir string, leaseID int64) string {
@@ -452,7 +477,7 @@ func stageAndPublish(stagingDir, destDir string, manifest *types.OutputManifest)
 	markerContent := fmt.Sprintf("job_id=%s\nlease_id=%d\npromoted_at=%s\n",
 		manifest.JobID, manifest.LeaseID, time.Now().UTC().Format(time.RFC3339Nano))
 	tmpMarker := filepath.Join(publishTmp, PromotedMarker)
-	if err := os.WriteFile(tmpMarker, []byte(markerContent), 0o644); err != nil {
+	if err := writeSyncAndRename(tmpMarker+".columbina_tmp", tmpMarker, []byte(markerContent)); err != nil {
 		return fmt.Errorf("write promoted marker: %w", err)
 	}
 
@@ -462,6 +487,7 @@ func stageAndPublish(stagingDir, destDir string, manifest *types.OutputManifest)
 		if err := os.Rename(publishTmp, absDest); err != nil {
 			return fmt.Errorf("publish destination dir: %w", err)
 		}
+		syncDir(filepath.Dir(absDest))
 		cleanupTmp = false
 		return nil
 	}
@@ -481,6 +507,7 @@ func stageAndPublish(stagingDir, destDir string, manifest *types.OutputManifest)
 			if err := os.Rename(publishTmp, absDest); err != nil {
 				return fmt.Errorf("publish destination dir: %w", err)
 			}
+			syncDir(filepath.Dir(absDest))
 			cleanupTmp = false
 			return nil
 		}
@@ -488,18 +515,13 @@ func stageAndPublish(stagingDir, destDir string, manifest *types.OutputManifest)
 
 	// Non-empty destination (or unremovable mountpoint): stage all entries beside their final names,
 	// durably journal each entry's pre-existing state, back up pre-existing files before replacing
-	// them, restore backups and remove newly created files in reverse order on failure, and clean up
-	// backups and the journal only after committing the promotion marker.
+	// them, unwind the ENTIRE journal on any failure (including prior crashed attempts), and clean
+	// up backups and the journal only after committing the promotion marker.
 	type stagedMove struct {
 		relPath string
 		staged  string
 		dst     string
 		backup  string
-	}
-	type publishedRecord struct {
-		dst       string
-		backup    string
-		hadBackup bool
 	}
 	moves := make([]stagedMove, 0, len(manifest.Entries))
 	cleanupStaged := func() {
@@ -567,27 +589,24 @@ func stageAndPublish(stagingDir, destDir string, manifest *types.OutputManifest)
 		existedByRel[je.RelPath] = je.Existed
 	}
 
-	var published []publishedRecord
+	rollback := func() {
+		cleanupStaged()
+		RestoreAbortedPromotion(absDest, manifest.LeaseID, manifest)
+	}
 	restoreFile := func(backup, dst string) {
 		if err := os.Rename(backup, dst); err != nil {
 			_ = os.Remove(dst)
 			_ = os.Rename(backup, dst)
 		}
 	}
-	rollback := func() {
-		for i := len(published) - 1; i >= 0; i-- {
-			rec := published[i]
-			if rec.hadBackup {
-				restoreFile(rec.backup, rec.dst)
-			} else {
-				_ = os.Remove(rec.dst)
+	touchedDirs := map[string]struct{}{absDest: {}}
+	for _, mv := range moves {
+		if stagePublishFailHook != nil {
+			if err := stagePublishFailHook("before_entry", mv.relPath); err != nil {
+				rollback()
+				return err
 			}
 		}
-		cleanupStaged()
-		_ = os.Remove(journalPath)
-		_ = os.Remove(journalTmp)
-	}
-	for _, mv := range moves {
 		existed := existedByRel[mv.relPath]
 		hadBackup := false
 		if existed {
@@ -629,11 +648,14 @@ func stageAndPublish(stagingDir, destDir string, manifest *types.OutputManifest)
 				return fmt.Errorf("promote %q: %w", mv.dst, err)
 			}
 		}
-		published = append(published, publishedRecord{dst: mv.dst, backup: mv.backup, hadBackup: hadBackup})
+		touchedDirs[filepath.Dir(mv.dst)] = struct{}{}
 		if stagePublishCrashHook != nil && stagePublishCrashHook("after_entry", mv.relPath) {
 			// Simulate abrupt process death mid-loop (no rollback executed).
 			return errors.New("simulated crash after entry")
 		}
+	}
+	for d := range touchedDirs {
+		syncDir(d)
 	}
 	dstMarker := filepath.Join(absDest, PromotedMarker)
 	if err := os.Rename(tmpMarker, dstMarker); err != nil {
@@ -642,6 +664,7 @@ func stageAndPublish(stagingDir, destDir string, manifest *types.OutputManifest)
 			return fmt.Errorf("commit promoted marker: rename=%v fallback=%v", err, cpErr)
 		}
 	}
+	syncDir(absDest)
 	if stagePublishCrashHook != nil && stagePublishCrashHook("after_marker", "") {
 		// Simulate abrupt process death after marker commit (before cleaning backups/journal).
 		return errors.New("simulated crash after marker")
@@ -661,6 +684,9 @@ func CleanupCommittedPromotion(destDir string, leaseID int64, manifest *types.Ou
 	_ = os.Remove(journalPath)
 	_ = os.Remove(journalPath + ".columbina_tmp")
 	if manifest == nil {
+		if absDest, err := filepath.Abs(destDir); err == nil {
+			syncDir(absDest)
+		}
 		return
 	}
 	absDest, err := filepath.Abs(destDir)
@@ -672,6 +698,7 @@ func CleanupCommittedPromotion(destDir string, leaseID int64, manifest *types.Ou
 		_ = os.Remove(dst + fmt.Sprintf(".columbina_stage_%d", leaseID))
 		_ = os.Remove(dst + fmt.Sprintf(".columbina_bak_%d", leaseID))
 	}
+	syncDir(absDest)
 }
 
 // RestoreAbortedPromotion removes staging/temp files, restores any lease-scoped backups, and
@@ -696,7 +723,8 @@ func RestoreAbortedPromotion(destDir string, leaseID int64, manifest *types.Outp
 	if raw, rErr := os.ReadFile(journalPath); rErr == nil {
 		var journal promotionJournal
 		if json.Unmarshal(raw, &journal) == nil {
-			for _, je := range journal.Entries {
+			for i := len(journal.Entries) - 1; i >= 0; i-- {
+				je := journal.Entries[i]
 				dst := filepath.Join(absDest, filepath.FromSlash(je.RelPath))
 				_ = os.Remove(dst + fmt.Sprintf(".columbina_stage_%d", leaseID))
 				backup := dst + fmt.Sprintf(".columbina_bak_%d", leaseID)
@@ -712,19 +740,28 @@ func RestoreAbortedPromotion(destDir string, leaseID int64, manifest *types.Outp
 			}
 		}
 	}
-	_ = os.Remove(journalPath)
-	_ = os.Remove(journalPath + ".columbina_tmp")
-	if manifest == nil {
-		return
-	}
-	for _, entry := range manifest.Entries {
-		dst := filepath.Join(absDest, filepath.FromSlash(entry.RelPath))
-		_ = os.Remove(dst + fmt.Sprintf(".columbina_stage_%d", leaseID))
-		backup := dst + fmt.Sprintf(".columbina_bak_%d", leaseID)
-		if _, err := os.Lstat(backup); err == nil {
-			restoreFile(backup, dst)
+	if manifest != nil {
+		for _, entry := range manifest.Entries {
+			dst := filepath.Join(absDest, filepath.FromSlash(entry.RelPath))
+			_ = os.Remove(dst + fmt.Sprintf(".columbina_stage_%d", leaseID))
+			backup := dst + fmt.Sprintf(".columbina_bak_%d", leaseID)
+			if _, err := os.Lstat(backup); err == nil {
+				restoreFile(backup, dst)
+			}
 		}
 	}
+	_ = os.Remove(journalPath)
+	_ = os.Remove(journalPath + ".columbina_tmp")
+	syncDir(absDest)
+}
+
+func syncDir(dir string) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = f.Sync()
+	_ = f.Close()
 }
 
 func writeSyncAndRename(tmp, dst string, data []byte) error {
@@ -750,6 +787,7 @@ func writeSyncAndRename(tmp, dst string, data []byte) error {
 		_ = os.Remove(tmp)
 		return err
 	}
+	syncDir(filepath.Dir(dst))
 	return nil
 }
 
