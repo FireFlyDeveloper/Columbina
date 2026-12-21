@@ -48,11 +48,11 @@
     });
   }
 
-  let currentTheme = 'system';
+  let currentTheme = 'dark';
   try {
-    currentTheme = localStorage.getItem(THEME_KEY) || 'system';
+    currentTheme = localStorage.getItem(THEME_KEY) || 'dark';
   } catch {
-    currentTheme = 'system';
+    currentTheme = 'dark';
   }
   applyTheme(currentTheme);
 
@@ -446,6 +446,16 @@
       api('/api/app/coord/services'),
       api('/api/app/coord/audit?limit=30')
     ]);
+    const wList = workers.workers || [];
+    const jList = jobs.jobs || [];
+    const leaseDetails = await Promise.all(jList.filter(window.ColumbinaAssignmentMap.needsLeaseDetail).map(async (job) => {
+      try { return [job.id, await api('/api/app/coord/jobs/' + encodeURIComponent(job.id))]; }
+      catch { return [job.id, null]; }
+    }));
+    if (window.ColumbinaAssignmentMap && window.ColumbinaAssignmentView) {
+      const model = window.ColumbinaAssignmentMap.build(jList, wList, Object.fromEntries(leaseDetails), status.jobs_queued ?? 0);
+      window.ColumbinaAssignmentView.render(model, esc);
+    }
     document.getElementById('m-workers-total').textContent = status.workers_total ?? 0;
     document.getElementById('m-workers-sub').textContent = `${status.workers_idle ?? 0} idle, ${status.workers_busy ?? 0} busy, ${status.workers_paused ?? 0} paused`;
     document.getElementById('m-jobs-queued').textContent = status.jobs_queued ?? 0;
@@ -467,7 +477,6 @@
     banner.textContent = warns.map((w) => w.warning_message).join(' | ');
 
     const wtb = document.getElementById('workers-tbody');
-    const wList = workers.workers || [];
     const isHostOverloaded = (w) => {
       const cap = w.capabilities || {};
       if (!cap.live_resources_sampled) return false;
@@ -512,7 +521,6 @@
     });
 
     const jtb = document.getElementById('jobs-tbody');
-    const jList = jobs.jobs || [];
     jtb.innerHTML = jList.length ? jList.map((j) => `<tr>
       <td><strong>${esc(j.name)}</strong><div class="hint mono">${esc(j.id)}</div></td>
       <td><span class="status-tag">${esc(j.family)}</span></td>

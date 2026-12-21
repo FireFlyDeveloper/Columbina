@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -294,6 +294,34 @@
                 <span class="tele-sub">Metadata kept indefinitely</span>
               </div>
             </div>
+
+            <section class="table-section assignment-section" aria-labelledby="assignment-heading">
+              <div class="assignment-section-head">
+                <div>
+                  <h2 class="section-heading" id="assignment-heading">Live job routing</h2>
+                  <p class="assignment-summary" id="assignment-summary">Checking current job leases…</p>
+                </div>
+                <div class="assignment-legend" aria-label="Connection legend">
+                  <span><i class="legend-line legend-running" aria-hidden="true"></i>Running</span>
+                  <span><i class="legend-line legend-publishing" aria-hidden="true"></i>Publishing</span>
+                  <span><i class="legend-line legend-waiting" aria-hidden="true"></i>Waiting</span>
+                </div>
+              </div>
+              <div class="assignment-board-frame">
+                <div class="assignment-stage" id="assignment-stage">
+                  <svg class="assignment-edges" id="assignment-edges" aria-hidden="true"></svg>
+                  <section class="assignment-column" aria-labelledby="assignment-jobs-heading">
+                    <div class="assignment-column-heading"><h3 id="assignment-jobs-heading">Jobs</h3><span>queue</span></div>
+                    <div class="assignment-node-list" id="assignment-jobs"><p class="assignment-empty">Loading jobs…</p></div>
+                  </section>
+                  <div class="assignment-link-label" aria-hidden="true"><span>Active leases</span></div>
+                  <section class="assignment-column" aria-labelledby="assignment-machines-heading">
+                    <div class="assignment-column-heading"><h3 id="assignment-machines-heading">Machines</h3><span>workers</span></div>
+                    <div class="assignment-node-list" id="assignment-machines"><p class="assignment-empty">Loading workers…</p></div>
+                  </section>
+                </div>
+              </div>
+            </section>
 
             <div class="table-section">
               <h2 class="section-heading">Paired workers</h2>
@@ -694,6 +722,8 @@
     </form>
   </dialog>
 
+  <script src="/assignment-map.js"></script>
+  <script src="/assignment-map-view.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

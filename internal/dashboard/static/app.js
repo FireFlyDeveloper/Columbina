@@ -52,8 +52,8 @@
     });
   }
 
-  let currentTheme = 'system';
-  try { currentTheme = localStorage.getItem(THEME_KEY) || 'system'; } catch {}
+  let currentTheme = 'dark';
+  try { currentTheme = localStorage.getItem(THEME_KEY) || 'dark'; } catch {}
   applyTheme(currentTheme);
 
   const btnTheme = document.getElementById('btn-theme');
@@ -201,6 +201,12 @@
         fetchJSON('/api/v1/services'),
         fetchJSON('/api/v1/audit?limit=40')
       ]);
+      const jobList = jobs.jobs || [];
+      const leaseDetails = await Promise.all(jobList.filter(window.ColumbinaAssignmentMap.needsLeaseDetail).map(async (job) => {
+        try { return [job.id, await fetchJSON('/api/v1/jobs/' + encodeURIComponent(job.id))]; }
+        catch { return [job.id, null]; }
+      }));
+      const detailsByJobID = Object.fromEntries(leaseDetails);
 
       document.getElementById('metrics-strip').setAttribute('data-loading', 'false');
       const fp = status.ca_fingerprint || '';
@@ -231,13 +237,20 @@
         banner.textContent = '';
       }
 
+      renderAssignmentMap(jobList, workers.workers || [], detailsByJobID, status.jobs_queued ?? 0);
       renderWorkers(workers.workers || []);
-      renderJobs(jobs.jobs || []);
+      renderJobs(jobList);
       renderServices(services.services || []);
       renderAudit(audit.events || []);
     } catch (err) {
       document.getElementById('maint-status').textContent = 'Refresh error: ' + err.message;
     }
+  }
+
+  function renderAssignmentMap(jobs, workers, detailsByJobID, queuedTotal) {
+    if (!window.ColumbinaAssignmentMap || !window.ColumbinaAssignmentView) return;
+    const model = window.ColumbinaAssignmentMap.build(jobs, workers, detailsByJobID, queuedTotal);
+    window.ColumbinaAssignmentView.render(model, esc);
   }
 
   function renderWorkers(list) {
