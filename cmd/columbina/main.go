@@ -102,7 +102,7 @@ Running 'columbina' (or double-clicking columbina.exe) with no arguments opens t
 All command-line options below are optional.
 
 Desktop App & Boot Startup:
-  app | gui [--data-dir DIR] [--listen 127.0.0.1:8090] [--minimized] [--no-browser]
+  app | gui [--data-dir DIR] [--listen 127.0.0.1:8090] [--minimized] [--no-browser] [--no-tray]
   autostart <enable|disable|status> [--method auto|xdg|systemd]
 
 Daemon & Agent Commands (optional headless mode):

@@ -37,9 +37,14 @@ type Options struct {
 	Version             string
 	Minimized           bool
 	NoBrowser           bool
+	NoTray              bool
 	CoordinatorAdminURL string
 	CoordinatorMTLSURL  string
 	UpdateClient        *updater.GitHubClient
+}
+
+func shouldStartTray(goos string, opts Options) bool {
+	return goos == "windows" && !opts.NoTray
 }
 
 // UpdateState represents the live version-checker and self-updater state exposed to the GUI.
@@ -224,7 +229,7 @@ func (c *Controller) Run(ctx context.Context) error {
 
 	// On Windows interactive sessions, start the native system tray icon & GetLastInputInfo idle reporter.
 	var trayDone chan struct{}
-	if runtime.GOOS == "windows" && !c.opts.NoBrowser {
+	if shouldStartTray(runtime.GOOS, c.opts) {
 		trayDone = make(chan struct{})
 		go func() {
 			defer close(trayDone)

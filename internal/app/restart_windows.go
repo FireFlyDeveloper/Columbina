@@ -17,6 +17,9 @@ func spawnRestartedApp(exePath string, opts Options) error {
 	if opts.Minimized {
 		args = append(args, "--minimized")
 	}
+	if opts.NoTray {
+		args = append(args, "--no-tray")
+	}
 	cmd := exec.Command(exePath, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	return cmd.Start()

@@ -21,6 +21,18 @@ import (
 	"columbina/internal/updater"
 )
 
+func TestWindowsTrayStartsWhenBrowserSuppressed(t *testing.T) {
+	if !shouldStartTray("windows", Options{NoBrowser: true}) {
+		t.Fatal("suppressing the browser must not suppress the Windows tray")
+	}
+	if shouldStartTray("windows", Options{NoTray: true}) {
+		t.Fatal("explicit NoTray option should suppress the Windows tray")
+	}
+	if shouldStartTray("linux", Options{}) {
+		t.Fatal("tray should not start on non-Windows platforms")
+	}
+}
+
 func TestDesktopAppLifecycle(t *testing.T) {
 	dir := t.TempDir()
 	ctrl := NewController(Options{
@@ -28,6 +40,7 @@ func TestDesktopAppLifecycle(t *testing.T) {
 		ListenAddr: "127.0.0.1:0",
 		Version:    "v0.3.0-test",
 		NoBrowser:  true,
+		NoTray:     true,
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -192,6 +205,7 @@ func TestUnpairedOptInDoesNotMarkWorkerPaired(t *testing.T) {
 		ListenAddr: "127.0.0.1:0",
 		Version:    "v0.5.1-test",
 		NoBrowser:  true,
+		NoTray:     true,
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -246,6 +260,7 @@ func startTestController(t *testing.T, ver string) (*Controller, string, chan er
 		ListenAddr: "127.0.0.1:0",
 		Version:    ver,
 		NoBrowser:  true,
+		NoTray:     true,
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -419,6 +434,7 @@ func TestDesktopAppUpdateCheckAndState(t *testing.T) {
 		ListenAddr: "127.0.0.1:0",
 		Version:    "v0.5.2",
 		NoBrowser:  true,
+		NoTray:     true,
 		UpdateClient: &updater.GitHubClient{
 			APIBase:           srv.URL,
 			AllowInsecureHTTP: true,

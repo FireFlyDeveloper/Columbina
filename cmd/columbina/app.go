@@ -25,6 +25,7 @@ func cmdApp(args []string) {
 	attachMTLSURL := fs.String("attach-mtls-url", "", "LAN-reachable mTLS endpoint shown by the attached coordinator")
 	minimized := fs.Bool("minimized", false, "start minimized (for run-on-boot launch)")
 	noBrowser := fs.Bool("no-browser", false, "do not open a desktop browser/app window")
+	noTray := fs.Bool("no-tray", false, "do not start the Windows system tray icon")
 	_ = fs.Parse(args)
 
 	desktop.HideDetachedConsole()
@@ -48,6 +49,7 @@ func cmdApp(args []string) {
 		Version:             version,
 		Minimized:           *minimized,
 		NoBrowser:           *noBrowser,
+		NoTray:              *noTray,
 		CoordinatorAdminURL: *attachAdminURL,
 		CoordinatorMTLSURL:  *attachMTLSURL,
 	})
