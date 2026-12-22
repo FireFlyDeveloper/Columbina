@@ -44,18 +44,11 @@
         <div class="header-left"><div class="header-titles"><h1 class="page-title" id="page-title">Home</h1><p class="page-subtitle" id="page-subtitle" hidden></p></div></div>
         <div class="header-actions">
           <div class="hero-action-group" id="home-hero-actions">
-            <span class="status-tag" id="home-coord-badge"><i class="status-dot status-dot-neutral" id="home-hero-coord-dot" aria-hidden="true"></i><span id="home-hero-coord-text">Stopped</span></span><span class="status-tag" id="home-worker-badge"><i class="status-dot status-dot-neutral" id="home-hero-worker-dot" aria-hidden="true"></i><span id="home-hero-worker-text">Unpaired</span></span>
-            <button type="button" class="btn btn-primary btn-sm" id="btn-coord-start">Start Coordinator</button>
-            <button type="button" class="btn btn-outline btn-sm" id="btn-coord-stop" hidden>Stop Coordinator</button>
             <button type="button" class="btn btn-outline btn-sm" id="btn-worker-go-pair">Pair This PC</button>
-            <button type="button" class="btn btn-outline btn-sm" id="btn-worker-start" hidden>Start Worker</button>
-            <button type="button" class="btn btn-outline btn-sm" id="btn-worker-stop" hidden>Stop Worker</button>
-            <button type="button" class="btn btn-outline btn-sm" id="btn-home-pair-token" hidden>Pair Token</button>
           </div>
           <div class="hero-action-group" id="cluster-hero-actions" hidden>
             <span class="status-tag status-ok" id="cluster-live-status"><i class="status-dot" aria-hidden="true"></i><span id="cluster-live-label">Live</span></span>
             <button type="button" class="icon-btn topbar-icon" id="btn-cluster-refresh" aria-label="Refresh cluster data" title="Refresh cluster data"><i class="ph-icon ph-arrows-clockwise" aria-hidden="true"></i></button>
-            <button type="button" class="btn btn-outline btn-sm" id="btn-nav-pair-token" hidden>Pair Token</button>
             <button type="button" class="btn btn-outline btn-sm" id="btn-open-pair">Pair Worker</button>
             <button type="button" class="btn btn-primary btn-sm" id="btn-open-job">Submit Job</button>
           </div>
@@ -63,8 +56,6 @@
             <span class="status-tag" id="worker-hero-status"><i class="status-dot status-dot-neutral" id="worker-hero-dot" aria-hidden="true"></i><span id="worker-hero-status-text">Unpaired</span></span>
             <button type="button" class="btn btn-outline btn-sm" id="btn-top-pause" hidden>Pause Now</button>
             <button type="button" class="btn btn-outline btn-sm" id="btn-top-resume" hidden>Resume</button>
-            <button type="button" class="btn btn-outline btn-sm" id="w-btn-start" hidden>Start Worker</button>
-            <button type="button" class="btn btn-outline btn-sm" id="w-btn-stop" hidden>Stop Worker</button>
           </div>
           <div class="hero-action-group" id="settings-hero-actions" hidden>
             <span class="saved-state" id="settings-save-status">Saved</span>
@@ -88,7 +79,10 @@
 
           <div class="role-grid">
             <section class="role-section" aria-labelledby="home-coordinator-heading">
-              <h2 class="section-heading" id="home-coordinator-heading"><i class="status-dot" id="home-coord-dot" aria-hidden="true"></i>Coordinator</h2>
+              <div class="role-runtime-heading">
+                <h2 class="section-heading" id="home-coordinator-heading"><i class="status-dot" id="home-coord-dot" aria-hidden="true"></i>Coordinator</h2>
+                <div class="runtime-control"><span class="runtime-state" id="home-coord-runtime-state">Not running</span><label class="runtime-toggle"><input class="switch-input" type="checkbox" id="home-coord-toggle" role="switch" aria-label="Run coordinator"><span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span></label></div>
+              </div>
               <dl class="kv-list">
                 <dt>mTLS URL</dt><dd class="mono small-wrap" id="home-coord-url">-</dd>
                 <dt>CA fingerprint</dt><dd class="mono small-wrap" id="home-coord-fp">-</dd>
@@ -96,9 +90,12 @@
               </dl>
             </section>
             <section class="role-section" aria-labelledby="home-worker-heading">
-              <h2 class="section-heading" id="home-worker-heading"><i class="status-dot" id="home-worker-dot" aria-hidden="true"></i>Worker</h2>
+              <div class="role-runtime-heading">
+                <h2 class="section-heading" id="home-worker-heading"><i class="status-dot" id="home-worker-dot" aria-hidden="true"></i>Worker</h2>
+                <div class="runtime-control"><span class="runtime-state" id="home-worker-runtime-state">Not running</span><label class="runtime-toggle"><input class="switch-input" type="checkbox" id="home-worker-toggle" role="switch" aria-label="Run worker"><span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span></label></div>
+              </div>
               <dl class="kv-list">
-                <dt>Worker ID</dt><dd class="mono" id="home-worker-id">Not paired</dd>
+                <dt>Name</dt><dd class="mono" id="home-worker-name">Not paired</dd>
                 <dt>Idle state</dt><dd id="home-worker-idle">-</dd>
                 <dt>GPU policy</dt><dd class="mono" id="home-worker-gpu">idle_only</dd>
               </dl>
@@ -111,7 +108,6 @@
         <section class="tab-panel" id="tab-cluster" aria-label="Cluster and jobs" hidden>
           <div id="cluster-stopped" class="empty-state" hidden>
             <h2>Coordinator stopped</h2>
-            <button type="button" class="btn btn-primary btn-sm" id="btn-cluster-start-coord">Start Coordinator</button>
           </div>
 
           <div id="cluster-running" hidden>

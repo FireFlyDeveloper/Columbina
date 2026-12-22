@@ -1828,3 +1828,16 @@ dialog { padding: 18px; border-radius: 4px; box-shadow: none; }
   .nav-item { width: 32px; padding: 0; justify-content: center; }
   .nav-item span { display: none; }
 }
+
+.role-runtime-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 15px;
+}
+.role-section .role-runtime-heading .section-heading { margin: 0; }
+.runtime-control { display: flex; align-items: center; gap: 10px; }
+.runtime-state { color: var(--ink-muted); font-size: .74rem; white-space: nowrap; }
+.runtime-toggle { position: relative; display: inline-flex; width: 36px; height: 20px; align-items: center; cursor: pointer; }
+.runtime-toggle .switch-input:disabled + .switch-track { opacity: .5; }

@@ -330,18 +330,15 @@
     document.getElementById('dot-coord').className = 'dot ' + (cRun ? 'is-ok' : '');
     document.getElementById('lbl-coord').textContent = cAttached ? 'Attached' : (cRun ? 'Running' : 'Stopped');
     document.getElementById('home-coord-dot').className = 'status-dot ' + (cRun ? 'status-dot-ok' : 'status-dot-neutral');
-    document.getElementById('home-hero-coord-dot').className = 'status-dot ' + (cRun ? 'status-dot-ok' : 'status-dot-neutral');
-    document.getElementById('home-hero-coord-text').textContent = cAttached ? 'Attached' : (cRun ? 'Running' : 'Stopped');
-    document.getElementById('home-coord-badge').className = 'status-tag ' + (cRun ? 'status-ok' : '');
+    const homeCoordToggle = document.getElementById('home-coord-toggle');
+    homeCoordToggle.checked = cRun;
+    homeCoordToggle.disabled = cAttached;
+    document.getElementById('home-coord-runtime-state').textContent = cRun ? 'Running' : 'Not running';
     document.getElementById('home-coord-url').textContent = cRun ? (c.mtls_url || c.mtls_addr) : '-';
     document.getElementById('home-coord-fp').textContent = cRun ? (c.ca_fingerprint || '-') : '-';
     const ccCfg = c.config || {};
     document.getElementById('home-coord-auto').checked = !!ccCfg.auto_start;
     document.getElementById('home-coord-auto').disabled = cAttached;
-    document.getElementById('btn-coord-start').hidden = cRun;
-    document.getElementById('btn-coord-stop').hidden = !cRun || cAttached;
-    document.getElementById('btn-home-pair-token').hidden = !cRun;
-    document.getElementById('btn-nav-pair-token').hidden = !cRun;
     document.getElementById('cluster-live-label').textContent = cRun ? 'Live' : 'Offline';
     document.querySelector('#cluster-live-status')?.classList.toggle('status-ok', cRun);
     document.getElementById('cluster-stopped').hidden = cRun;
@@ -395,13 +392,15 @@
       : 'status-dot-neutral';
     const workerTagClass = wRun ? (wPaused || isWorkerBusy ? 'status-warn' : (/error|offline|unhealthy|failed/i.test(wStatus) ? 'status-danger' : 'status-ok')) : '';
     document.getElementById('home-worker-dot').className = `status-dot ${workerDotClass}`;
-    document.getElementById('home-hero-worker-dot').className = `status-dot ${workerDotClass}`;
-    document.getElementById('home-hero-worker-text').textContent = visibleWorkerStatus;
-    document.getElementById('home-worker-badge').className = 'status-tag ' + workerTagClass;
+    const homeWorkerToggle = document.getElementById('home-worker-toggle');
+    homeWorkerToggle.checked = wRun;
+    homeWorkerToggle.disabled = !wPaired;
+    document.getElementById('home-worker-runtime-state').textContent = wRun ? 'Running' : 'Not running';
     document.getElementById('worker-hero-status-text').textContent = visibleWorkerStatus;
     document.getElementById('worker-hero-status').className = 'status-tag ' + workerTagClass;
     document.getElementById('worker-hero-dot').className = `status-dot ${workerDotClass}`;
-    document.getElementById('home-worker-id').textContent = wPaired ? w.config.worker_id : 'Not paired';
+    const workerName = w.config && typeof w.config.worker_name === 'string' ? w.config.worker_name.trim() : '';
+    document.getElementById('home-worker-name').textContent = wPaired ? (workerName || 'Unnamed worker') : 'Not paired';
     document.getElementById('home-worker-gpu').textContent = (w.config && w.config.consent && w.config.consent.gpu_policy) || 'idle_only';
     const idleInfo = w.live_status && w.live_status.idle;
     document.getElementById('home-worker-idle').textContent = idleInfo
@@ -419,8 +418,6 @@
     document.getElementById('home-worker-auto').checked = !!w.auto_start;
     document.getElementById('home-worker-optin').checked = !!(w.config && w.config.consent && w.config.consent.opted_in);
     document.getElementById('btn-worker-go-pair').hidden = wPaired;
-    document.getElementById('btn-worker-start').hidden = !wPaired || wRun;
-    document.getElementById('btn-worker-stop').hidden = !wRun;
     document.getElementById('btn-top-pause').hidden = !wRun || wPaused;
     document.getElementById('btn-top-resume').hidden = !wRun || !wPaused;
 
@@ -433,8 +430,6 @@
       document.getElementById('w-cert-serial').textContent = w.config.cert_serial || '-';
       document.getElementById('w-status-badge').textContent = wStatus;
       document.getElementById('w-status-badge').className = 'status-tag ' + (wRun ? (wPaused ? 'status-warn' : 'status-ok') : '');
-      document.getElementById('w-btn-start').hidden = wRun;
-      document.getElementById('w-btn-stop').hidden = !wRun;
     }
 
     // Capabilities
@@ -694,19 +689,17 @@
   document.getElementById('home-autostart').addEventListener('change', (e) => toggleAutostart(e.target.checked));
   document.getElementById('settings-autostart').addEventListener('change', (e) => toggleAutostart(e.target.checked));
 
-  // Coordinator controls
-  const startCoord = async () => {
-    try { await api('/api/app/coordinator/start', { method: 'POST' }); showToast('Coordinator started.'); }
-    catch (err) { showToast(err.message, true); }
-    refresh();
+  // Home runtime toggles are the single start/stop controls for each process.
+  const setCoordinatorRunning = async (running) => {
+    const toggle = document.getElementById('home-coord-toggle');
+    toggle.disabled = true;
+    try {
+      await api(`/api/app/coordinator/${running ? 'start' : 'stop'}`, { method: 'POST' });
+      showToast(`Coordinator ${running ? 'started' : 'stopped'}.`);
+    } catch (err) { showToast(err.message, true); }
+    await refresh();
   };
-  document.getElementById('btn-coord-start').addEventListener('click', startCoord);
-  document.getElementById('btn-cluster-start-coord').addEventListener('click', startCoord);
-  document.getElementById('btn-coord-stop').addEventListener('click', async () => {
-    try { await api('/api/app/coordinator/stop', { method: 'POST' }); showToast('Coordinator stopped.'); }
-    catch (err) { showToast(err.message, true); }
-    refresh();
-  });
+  document.getElementById('home-coord-toggle').addEventListener('change', (event) => setCoordinatorRunning(event.target.checked));
   document.getElementById('home-coord-auto').addEventListener('change', async (e) => {
     const cfg = Object.assign({}, (appState && appState.coordinator && appState.coordinator.config) || {}, { auto_start: e.target.checked });
     try {
@@ -718,20 +711,16 @@
   });
 
   // Worker controls
-  const startWorker = async () => {
-    try { await api('/api/app/worker/start', { method: 'POST' }); showToast('Worker started.'); }
-    catch (err) { showToast(err.message, true); }
-    refresh();
+  const setWorkerRunning = async (running) => {
+    const toggle = document.getElementById('home-worker-toggle');
+    toggle.disabled = true;
+    try {
+      await api(`/api/app/worker/${running ? 'start' : 'stop'}`, { method: 'POST' });
+      showToast(`Worker ${running ? 'started' : 'stopped'}.`);
+    } catch (err) { showToast(err.message, true); }
+    await refresh();
   };
-  const stopWorker = async () => {
-    try { await api('/api/app/worker/stop', { method: 'POST' }); showToast('Worker stopped.'); }
-    catch (err) { showToast(err.message, true); }
-    refresh();
-  };
-  document.getElementById('btn-worker-start').addEventListener('click', startWorker);
-  document.getElementById('w-btn-start').addEventListener('click', startWorker);
-  document.getElementById('btn-worker-stop').addEventListener('click', stopWorker);
-  document.getElementById('w-btn-stop').addEventListener('click', stopWorker);
+  document.getElementById('home-worker-toggle').addEventListener('change', (event) => setWorkerRunning(event.target.checked));
 
   document.getElementById('btn-top-pause').addEventListener('click', async () => {
     try { await api('/api/app/worker/pause', { method: 'POST' }); showToast('Worker paused immediately.'); }
@@ -889,8 +878,6 @@
     dlgPair.showModal();
   };
   document.getElementById('btn-open-pair').addEventListener('click', openPairDlg);
-  document.getElementById('btn-home-pair-token').addEventListener('click', openPairDlg);
-  document.getElementById('btn-nav-pair-token').addEventListener('click', openPairDlg);
   document.getElementById('btn-copy-lan').addEventListener('click', async (e) => {
     const btn = e.currentTarget;
     const val = btn.dataset.copy || '';
