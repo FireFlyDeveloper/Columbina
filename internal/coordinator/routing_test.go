@@ -170,6 +170,9 @@ func TestRoutingPreferRemoteNoRemotesRunsLocallyImmediately(t *testing.T) {
 	ws := waitForWorkers(t, srv, func(list []types.Worker) bool {
 		return len(list) == 1 && list[0].Capabilities.IsLocal && list[0].Status == types.WorkerIdle
 	})
+	if ws[0].Consent.GPUPolicy != types.GPUPolicyAlways {
+		t.Fatalf("local worker GPU policy = %q, want always for coordinator-local availability", ws[0].Consent.GPUPolicy)
+	}
 	localID := ws[0].ID
 
 	start := time.Now()

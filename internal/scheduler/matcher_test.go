@@ -118,6 +118,40 @@ func TestMatchFailClosed(t *testing.T) {
 	}
 }
 
+func TestLocalWorkerRemainsSchedulableWhenCoordinatorHostIsActive(t *testing.T) {
+	now := time.Now().UTC()
+	local := baseWorker(now)
+	local.Capabilities.IsLocal = true
+	local.Idle = types.IdleSnapshot{IsIdle: false, UserActive: true, InQuietHours: true, UpdatedAt: now}
+	job := &types.Job{Requirements: types.JobRequirements{OS: "linux", Arch: "amd64", MinCPUCores: 4}}
+
+	if ok, reasons := Match(local, job, now, 30*time.Second); !ok {
+		t.Fatalf("local worker should ignore host-idle and quiet-hours gating, got: %v", reasons)
+	}
+
+	paused := *local
+	paused.Consent.Paused = true
+	if ok, _ := Match(&paused, job, now, 30*time.Second); ok {
+		t.Fatal("local worker must still respect owner pause")
+	}
+
+	limited := *local
+	limited.Consent.MaxHostCPUPercent = 80
+	limited.Capabilities.LiveResourcesSampled = true
+	limited.Capabilities.CPUUsagePercent = 95
+	if ok, _ := Match(&limited, job, now, 30*time.Second); ok {
+		t.Fatal("local worker must still respect host CPU resource limits")
+	}
+
+	remote := *local
+	remote.Capabilities.IsLocal = false
+	remote.Consent.MaxHostCPUPercent = 0
+	remote.Capabilities.LiveResourcesSampled = false
+	if ok, _ := Match(&remote, job, now, 30*time.Second); ok {
+		t.Fatal("remote workers must continue respecting host-idle gating")
+	}
+}
+
 func TestAllowDispatchPolicies(t *testing.T) {
 	now := time.Now().UTC()
 	local := baseWorker(now)

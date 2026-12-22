@@ -579,6 +579,8 @@ func (a *Agent) currentStatus(cfg Config, snap types.IdleSnapshot, activeJob str
 		return types.WorkerPaused
 	case activeJob != "":
 		return types.WorkerBusy
+	case cfg.LocalToCoordinator && cfg.Consent.OptedIn:
+		return types.WorkerIdle
 	case cfg.Consent.OptedIn && snap.IsIdle && !snap.UserActive && !snap.InQuietHours:
 		return types.WorkerIdle
 	default:

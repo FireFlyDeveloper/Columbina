@@ -91,11 +91,13 @@ func Match(worker *types.Worker, job *types.Job, now time.Time, staleAfter time.
 	if worker.Consent.Paused {
 		reasons = append(reasons, "worker is paused by owner")
 	}
-	if !worker.Idle.IsIdle || worker.Idle.UserActive {
-		reasons = append(reasons, "host is not idle / owner is active")
-	}
-	if worker.Idle.InQuietHours {
-		reasons = append(reasons, "host is in owner quiet hours")
+	if !worker.Capabilities.IsLocal {
+		if !worker.Idle.IsIdle || worker.Idle.UserActive {
+			reasons = append(reasons, "host is not idle / owner is active")
+		}
+		if worker.Idle.InQuietHours {
+			reasons = append(reasons, "host is in owner quiet hours")
+		}
 	}
 	if overloaded, pReasons := CheckResourcePressure(worker); overloaded {
 		reasons = append(reasons, pReasons...)

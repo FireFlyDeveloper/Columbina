@@ -98,7 +98,7 @@ func (s *Server) startLocalWorker() error {
 	cfg.Consent.Paused = false
 	cfg.Consent.CPUPercentCap = s.cfg.LocalWorkerCPUCap
 	cfg.Consent.MemoryMBCap = s.cfg.LocalWorkerMemoryMB
-	cfg.Consent.GPUPolicy = types.GPUPolicyIdleOnly
+	cfg.Consent.GPUPolicy = types.GPUPolicyAlways
 	cfg.Consent.MaxHostCPUPercent = s.cfg.LocalWorkerMaxCPUPercent
 	cfg.Consent.MaxHostRAMPercent = 90
 	cfg.Consent.MinFreeDiskMB = 512

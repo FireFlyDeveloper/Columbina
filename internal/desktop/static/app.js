@@ -516,7 +516,7 @@
       api('/api/app/coord/services'),
       api('/api/app/coord/audit?limit=30')
     ]);
-    const wList = workers.workers || [];
+    const wList = window.ColumbinaWorkerActions.filterPairedWorkers(workers.workers || []);
     const jList = jobs.jobs || [];
     const leaseDetails = await Promise.all(jList.filter(window.ColumbinaAssignmentMap.needsLeaseDetail).map(async (job) => {
       try { return [job.id, await api('/api/app/coord/jobs/' + encodeURIComponent(job.id))]; }
@@ -526,7 +526,7 @@
     lastAssignmentModel = window.ColumbinaAssignmentMap.build(jList, wList, Object.fromEntries(leaseDetails), status.jobs_queued ?? 0, familyRollups);
     renderAssignmentModel();
     updateWorkerFilterCounts(wList);
-    document.getElementById('m-workers-total').textContent = status.workers_total ?? 0;
+    document.getElementById('m-workers-total').textContent = wList.length;
     const publishingTotal = Object.values(familyRollups).reduce((sum, counts) => sum + Number(counts.publishing || 0), 0);
     document.getElementById('m-jobs-publishing').textContent = publishingTotal;
     document.getElementById('m-jobs-queued').textContent = status.jobs_queued ?? 0;
@@ -535,11 +535,11 @@
     const stamp = Date.parse(status.server_time || '');
     const elapsed = Number.isFinite(stamp) ? Math.max(0, Math.round((Date.now() - stamp) / 1000)) : 0;
     document.getElementById('cluster-updated-at').textContent = elapsed < 2 ? 'Updated just now' : `Updated ${elapsed}s ago`;
-    document.getElementById('home-m-workers').textContent = status.workers_total ?? 0;
+    document.getElementById('home-m-workers').textContent = wList.length;
     document.getElementById('home-m-idle').textContent = status.workers_idle ?? 0;
     document.getElementById('home-m-jobs').textContent = (status.jobs_queued ?? 0) + (status.jobs_running ?? 0);
     document.getElementById('home-m-retention').textContent = `${status.retention_days ?? 14}d`;
-    document.getElementById('cluster-summary-line').textContent = `${status.workers_total ?? 0} workers · ${status.jobs_completed ?? 0} completed · ${status.jobs_failed ?? 0} failed · logs ${status.retention_days ?? 14}d`;
+    document.getElementById('cluster-summary-line').textContent = `${wList.length} workers · ${status.jobs_completed ?? 0} completed · ${status.jobs_failed ?? 0} failed · logs ${status.retention_days ?? 14}d`;
     if (appState && appState.coordinator && appState.coordinator.attached && status.execution_policy) {
       const coordForm = document.getElementById('form-coord-config');
       coordForm.execution_policy.value = status.execution_policy;
@@ -581,13 +581,14 @@
         ? `<div class="hint mono">CPU ${esc(cap.cpu_usage_percent ?? 0)}%, ${esc(cap.available_ram_mb ?? 0)}/${esc(cap.ram_mb || 0)} MB free</div>`
         : '';
       const loadTag = isHostOverloaded(w) ? ' <span class="status-tag status-warn">high load</span>' : '';
+      const workerAction = window.ColumbinaWorkerActions.renderAction(w, esc);
       return `<tr>
       <td><strong>${esc(w.name)}</strong>${cap.is_local ? ' <span class="status-tag status-info">local</span>' : ''}<div class="hint mono">${esc(w.id)}</div></td>
       <td class="mono">${esc(w.os)}/${esc(w.arch)}${liveRes}</td>
       <td>${statusBadge(w.status)}${loadTag}</td>
       <td>opt-in: <strong>${w.consent && w.consent.opted_in ? 'yes' : 'no'}</strong><div class="hint">Slots ${esc(w.active_slots ?? 0)} / ${esc(w.max_concurrent_jobs ?? (w.consent && w.consent.max_concurrent_jobs) ?? 1)} · GPU ${esc(w.gpu_active_slots ?? 0)} active<br>GPU: ${esc((w.consent && w.consent.gpu_policy) || 'idle_only')}</div></td>
-      <td class="mono">${w.idle && w.idle.is_idle ? 'idle' : 'active'} (${(w.idle && w.idle.idle_seconds) || 0}s)</td>
-      <td>${w.status === 'revoked' ? '<span class="hint">revoked</span>' : `<button type="button" class="btn btn-danger btn-sm" data-revoke="${esc(w.id)}" data-name="${esc(w.name)}">Revoke</button>`}</td>
+      <td class="mono">${esc(window.ColumbinaWorkerActions.renderAvailability(w))}</td>
+      <td>${workerAction}</td>
     </tr>`;
     }).join('') : '<tr><td colspan="6" class="empty">No paired workers.</td></tr>';
     wtb.querySelectorAll('[data-revoke]').forEach((btn) => {
