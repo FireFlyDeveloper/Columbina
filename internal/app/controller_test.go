@@ -109,9 +109,31 @@ func TestDesktopAppLifecycle(t *testing.T) {
 		"ca_fingerprint":  caFP,
 	})
 
+	// Invalid slot counts must be rejected by the public desktop API, not silently clamped.
+	for _, slots := range []int{0, 17} {
+		body, err := json.Marshal(map[string]any{"max_concurrent_jobs": slots})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequest(http.MethodPut, base+"/api/app/worker/config", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("max_concurrent_jobs=%d returned HTTP %d, want %d", slots, resp.StatusCode, http.StatusBadRequest)
+		}
+	}
+
 	// 4. Enable opt-in & start worker, then pause & resume.
 	putJSON(t, base+"/api/app/worker/config", map[string]any{
 		"opted_in":             true,
+		"max_concurrent_jobs":  3,
 		"assume_idle":          true,
 		"max_host_cpu_percent": 85,
 		"max_host_ram_percent": 88,
@@ -123,7 +145,8 @@ func TestDesktopAppLifecycle(t *testing.T) {
 	stateCheck := getJSON(t, base+"/api/app/state")
 	wCheck := stateCheck["worker"].(map[string]any)
 	wConsent := wCheck["config"].(map[string]any)["consent"].(map[string]any)
-	if int(wConsent["max_host_cpu_percent"].(float64)) != 85 ||
+	if int(wConsent["max_concurrent_jobs"].(float64)) != 3 ||
+		int(wConsent["max_host_cpu_percent"].(float64)) != 85 ||
 		int(wConsent["max_host_ram_percent"].(float64)) != 88 ||
 		int(wConsent["min_free_disk_mb"].(float64)) != 1024 {
 		t.Fatalf("unexpected persisted worker pressure limits: %+v", wConsent)

@@ -474,7 +474,21 @@ func (s *Store) ListWorkers() ([]types.Worker, error) {
 		}
 		out = append(out, *w)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	_ = rows.Close()
+	loads, err := s.ActiveLeaseLoads(time.Now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].MaxConcurrentJobs = out[i].Consent.EffectiveMaxConcurrentJobs()
+		load := loads[out[i].ID]
+		out[i].ActiveSlots = load.ActiveSlots
+		out[i].GPUActiveSlots = load.GPUActive
+	}
+	return out, nil
 }
 
 type scanner interface {
@@ -752,6 +766,71 @@ func (s *Store) ActiveLeaseWorkerIDs() (map[string]bool, error) {
 	return out, rows.Err()
 }
 
+// ActiveLeaseLoads returns fresh per-worker active slot and GPU occupancy for routing and telemetry.
+func (s *Store) ActiveLeaseLoads(now time.Time) (map[string]types.WorkerLeaseLoad, error) {
+	rows, err := s.db.Query(`SELECT l.worker_id, l.expires_at, j.requirements_json FROM leases l
+		JOIN jobs j ON j.id = l.job_id
+		WHERE l.state IN (?, ?)`,
+		string(types.LeaseActive), string(types.LeasePromoting))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	loads := make(map[string]types.WorkerLeaseLoad)
+	for rows.Next() {
+		var workerID, expiry, raw string
+		var req types.JobRequirements
+		if err := rows.Scan(&workerID, &expiry, &raw); err != nil {
+			return nil, err
+		}
+		if !parseTime(expiry).After(now) {
+			continue
+		}
+		if err := json.Unmarshal([]byte(raw), &req); err != nil {
+			return nil, fmt.Errorf("decode active job requirements: %w", err)
+		}
+		load := loads[workerID]
+		load.ActiveSlots++
+		if req.RequireGPU {
+			load.GPUActive++
+		}
+		loads[workerID] = load
+	}
+	return loads, rows.Err()
+}
+
+// QueueFamilyRollups returns exact all-row lifecycle counts grouped by family.
+func (s *Store) QueueFamilyRollups() (map[string]types.QueueFamilyRollup, error) {
+	rows, err := s.db.Query(`SELECT family, status, COUNT(*) FROM jobs GROUP BY family, status`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]types.QueueFamilyRollup)
+	for rows.Next() {
+		var family, status string
+		var count int
+		if err := rows.Scan(&family, &status, &count); err != nil {
+			return nil, err
+		}
+		rollup := out[family]
+		switch types.JobStatus(status) {
+		case types.JobQueued:
+			rollup.Waiting += count
+		case types.JobLeased, types.JobRunning:
+			rollup.Running += count
+		case types.JobPromoting:
+			rollup.Publishing += count
+		case types.JobCompleted:
+			rollup.Completed += count
+		case types.JobFailed:
+			rollup.Failed += count
+		}
+		out[family] = rollup
+	}
+	return out, rows.Err()
+}
+
 // ListJobsPendingCleanup returns completed jobs whose post-commit cleanup has not yet succeeded.
 func (s *Store) ListJobsPendingCleanup() ([]types.Job, error) {
 	rows, err := s.db.Query(`SELECT id, family, adapter, name, status, spec_json, requirements_json, retry_policy_json,
@@ -890,6 +969,15 @@ func (s *Store) CancelJob(jobID, actor string, now time.Time) error {
 
 // ClaimNextLease atomically finds the oldest queued job passing matchFn and assigns a monotonic lease_id.
 func (s *Store) ClaimNextLease(workerID string, matchFn func(*types.Job) bool, now time.Time) (*types.Lease, *types.Job, error) {
+	return s.claimNextLease(workerID, matchFn, now, false)
+}
+
+// ClaimNextLeaseWithCapacity enforces owner slot and GPU limits within the claim transaction.
+func (s *Store) ClaimNextLeaseWithCapacity(workerID string, matchFn func(*types.Job) bool, now time.Time) (*types.Lease, *types.Job, error) {
+	return s.claimNextLease(workerID, matchFn, now, true)
+}
+
+func (s *Store) claimNextLease(workerID string, matchFn func(*types.Job) bool, now time.Time, enforceCapacity bool) (*types.Lease, *types.Job, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, nil, err
@@ -898,7 +986,8 @@ func (s *Store) ClaimNextLease(workerID string, matchFn func(*types.Job) bool, n
 
 	// Ensure worker exists and is not revoked.
 	var revokedAt sql.NullString
-	if err := tx.QueryRow(`SELECT revoked_at FROM workers WHERE id = ?`, workerID).Scan(&revokedAt); err != nil {
+	var consentJSON string
+	if err := tx.QueryRow(`SELECT revoked_at, consent_json FROM workers WHERE id = ?`, workerID).Scan(&revokedAt, &consentJSON); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil, ErrNotFound
 		}
@@ -906,6 +995,41 @@ func (s *Store) ClaimNextLease(workerID string, matchFn func(*types.Job) bool, n
 	}
 	if revokedAt.Valid && revokedAt.String != "" {
 		return nil, nil, ErrWorkerRevoked
+	}
+	var consent types.ConsentConfig
+	if err := json.Unmarshal([]byte(consentJSON), &consent); err != nil {
+		return nil, nil, fmt.Errorf("decode worker consent: %w", err)
+	}
+	activeRows, err := tx.Query(`SELECT l.expires_at, j.requirements_json FROM leases l JOIN jobs j ON j.id = l.job_id WHERE l.worker_id = ? AND l.state IN (?, ?)`, workerID, string(types.LeaseActive), string(types.LeasePromoting))
+	if err != nil {
+		return nil, nil, err
+	}
+	occupied := 0
+	gpuOccupied := false
+	for activeRows.Next() {
+		var expiry, raw string
+		var requirements types.JobRequirements
+		if err := activeRows.Scan(&expiry, &raw); err != nil {
+			activeRows.Close()
+			return nil, nil, err
+		}
+		if !parseTime(expiry).After(now) {
+			continue
+		}
+		if err := json.Unmarshal([]byte(raw), &requirements); err != nil {
+			activeRows.Close()
+			return nil, nil, fmt.Errorf("decode active job requirements: %w", err)
+		}
+		occupied++
+		gpuOccupied = gpuOccupied || requirements.RequireGPU
+	}
+	if err := activeRows.Err(); err != nil {
+		activeRows.Close()
+		return nil, nil, err
+	}
+	activeRows.Close()
+	if enforceCapacity && occupied >= consent.EffectiveMaxConcurrentJobs() {
+		return nil, nil, nil
 	}
 
 	rows, err := tx.Query(`SELECT id, family, adapter, name, status, spec_json, requirements_json, retry_policy_json,
@@ -928,7 +1052,7 @@ func (s *Store) ClaimNextLease(workerID string, matchFn func(*types.Job) bool, n
 
 	var chosen *types.Job
 	for _, j := range candidates {
-		if matchFn(j) {
+		if !(enforceCapacity && j.Requirements.RequireGPU && gpuOccupied) && matchFn(j) {
 			chosen = j
 			break
 		}

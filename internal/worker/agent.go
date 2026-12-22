@@ -176,17 +176,23 @@ func Pair(ctx context.Context, coordinatorURL, token, expectedCAFingerprint, dat
 
 // Agent runs the opt-in worker lifecycle: local IPC control, idle sensing, optional live services,
 // mTLS heartbeats, fail-closed job polling, cooperative yield, and hard process-group preemption.
+type activeSlot struct {
+	jobID      string
+	yield      chan struct{}
+	finalizing bool
+}
+
 type Agent struct {
-	dataDir     string
-	cfgMu       sync.RWMutex
-	cfg         Config
-	client      *http.Client
-	detector    idle.Detector
-	mapper      *storage.PathMapper
-	modelCache  *cache.LRUCache
-	registry    *adapters.Registry
-	procRunner  procgroup.Runner
-	ipcSrv      localipc.Server
+	dataDir                string
+	cfgMu                  sync.RWMutex
+	cfg                    Config
+	client                 *http.Client
+	detector               idle.Detector
+	mapper                 *storage.PathMapper
+	modelCache             *cache.LRUCache
+	registry               *adapters.Registry
+	procRunner             procgroup.Runner
+	ipcSrv                 localipc.Server
 	svcMu                  sync.Mutex
 	svcWG                  sync.WaitGroup
 	shuttingDown           atomic.Bool
@@ -194,10 +200,12 @@ type Agent struct {
 	activeMu               sync.Mutex
 	activeJobID            string
 	activeYield            chan struct{}
+	activeSlots            map[int64]*activeSlot
 	activeFinalizing       bool
 	yieldReason            string
 	revoked                bool
 	cancelFn               context.CancelFunc
+	jobWG                  sync.WaitGroup
 	completeRetryDelays    []time.Duration
 	completeRetryTimeout   time.Duration
 	completeAttemptTimeout time.Duration
@@ -328,6 +336,8 @@ func (a *Agent) Run(ctx context.Context) error {
 		a.triggerPreemption("worker_shutdown")
 		a.drainAllServices()
 		wg.Wait()
+		a.triggerPreemption("worker_shutdown")
+		a.jobWG.Wait()
 		a.svcWG.Wait()
 	}()
 
@@ -579,8 +589,24 @@ func (a *Agent) currentStatus(cfg Config, snap types.IdleSnapshot, activeJob str
 func (a *Agent) triggerPreemption(reason string) (wasActive, wasFinalizing bool) {
 	a.activeMu.Lock()
 	defer a.activeMu.Unlock()
-	wasActive = a.activeJobID != ""
+	wasActive = a.activeJobID != "" || len(a.activeSlots) > 0
 	wasFinalizing = a.activeFinalizing
+	if a.activeSlots != nil {
+		for _, slot := range a.activeSlots {
+			wasFinalizing = wasFinalizing || slot.finalizing
+			if slot.yield != nil {
+				if a.yieldReason == "" {
+					a.yieldReason = reason
+				}
+				select {
+				case <-slot.yield:
+				default:
+					close(slot.yield)
+				}
+			}
+		}
+	}
+	// Keep compatibility for tests and older in-process callers that set the legacy slot fields.
 	if a.activeYield != nil {
 		if a.yieldReason == "" {
 			a.yieldReason = reason
@@ -795,7 +821,11 @@ func (a *Agent) pollLoop(ctx context.Context) {
 				continue
 			}
 			if resp.Assigned && resp.Job != nil && resp.Lease != nil {
-				a.executeLease(ctx, *resp.Job, *resp.Lease)
+				a.jobWG.Add(1)
+				go func(job types.Job, lease types.Lease) {
+					defer a.jobWG.Done()
+					a.executeLease(ctx, job, lease)
+				}(*resp.Job, *resp.Lease)
 			}
 		}
 	}
@@ -804,17 +834,35 @@ func (a *Agent) pollLoop(ctx context.Context) {
 func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lease) {
 	yieldCh := make(chan struct{})
 	a.activeMu.Lock()
-	a.activeJobID = job.ID
-	a.activeYield = yieldCh
-	a.yieldReason = ""
+	if a.activeSlots == nil {
+		a.activeSlots = make(map[int64]*activeSlot)
+	}
+	a.activeSlots[lease.ID] = &activeSlot{jobID: job.ID, yield: yieldCh}
+	if a.activeJobID == "" {
+		a.activeJobID = job.ID
+		a.activeYield = yieldCh
+	}
+	if len(a.activeSlots) == 1 {
+		a.yieldReason = ""
+	}
 	a.activeMu.Unlock()
 
 	defer func() {
 		a.activeMu.Lock()
+		delete(a.activeSlots, lease.ID)
+		a.activeFinalizing = false
 		a.activeJobID = ""
 		a.activeYield = nil
-		a.activeFinalizing = false
-		a.yieldReason = ""
+		for _, slot := range a.activeSlots {
+			if a.activeJobID == "" {
+				a.activeJobID = slot.jobID
+				a.activeYield = slot.yield
+			}
+			a.activeFinalizing = a.activeFinalizing || slot.finalizing
+		}
+		if len(a.activeSlots) == 0 {
+			a.yieldReason = ""
+		}
 		a.activeMu.Unlock()
 	}()
 
@@ -1109,6 +1157,9 @@ func (a *Agent) executeLease(ctx context.Context, job types.Job, lease types.Lea
 		return
 	default:
 		a.activeFinalizing = true
+		if slot := a.activeSlots[lease.ID]; slot != nil {
+			slot.finalizing = true
+		}
 		a.activeMu.Unlock()
 	}
 	completing.Store(true)

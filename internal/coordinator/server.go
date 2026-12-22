@@ -61,16 +61,16 @@ type jobLockEntry struct {
 
 // Server hosts both the mTLS worker control-plane server and the local admin/dashboard server.
 type Server struct {
-	cfg         Config
-	ca          *pki.LocalCA
-	store       *store.Store
-	mapper      *storage.PathMapper
-	registry    *adapters.Registry
-	svcMgr      *services.Manager
-	mtlsSrv     *http.Server
-	adminSrv    *http.Server
-	mtlsAddr    string
-	adminAddr   string
+	cfg                      Config
+	ca                       *pki.LocalCA
+	store                    *store.Store
+	mapper                   *storage.PathMapper
+	registry                 *adapters.Registry
+	svcMgr                   *services.Manager
+	mtlsSrv                  *http.Server
+	adminSrv                 *http.Server
+	mtlsAddr                 string
+	adminAddr                string
 	stopCh                   chan struct{}
 	stopOnce                 sync.Once
 	bgCtx                    context.Context
@@ -165,12 +165,12 @@ func New(cfg Config) (*Server, error) {
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:      cfg,
-		ca:       ca,
-		store:    st,
-		mapper:   storage.NewPathMapper(cfg.SharedMounts),
-		registry: adapters.NewDefaultRegistry(),
-		svcMgr:   services.NewManager(st),
+		cfg:             cfg,
+		ca:              ca,
+		store:           st,
+		mapper:          storage.NewPathMapper(cfg.SharedMounts),
+		registry:        adapters.NewDefaultRegistry(),
+		svcMgr:          services.NewManager(st),
 		stopCh:          make(chan struct{}),
 		recoveryWake:    make(chan struct{}, 1),
 		cleanupWake:     make(chan struct{}, 1),
@@ -599,11 +599,12 @@ func (s *Server) handleWorkerHeartbeat(w http.ResponseWriter, r *http.Request, w
 	writeJSON(w, http.StatusOK, types.HeartbeatResponse{ServerTime: now, WorkerID: worker.ID, OK: true})
 }
 
-func (s *Server) routingConfig() scheduler.RoutingConfig {
+func (s *Server) routingConfig(loads map[string]scheduler.WorkerLoad) scheduler.RoutingConfig {
 	return scheduler.RoutingConfig{
 		DefaultPolicy:      s.cfg.ExecutionPolicy,
 		DefaultFallbackSec: int(s.cfg.RemoteFallbackWait / time.Second),
 		StaleWorkerAfter:   s.cfg.StaleWorkerAfter,
+		WorkerLoads:        loads,
 	}
 }
 
@@ -620,15 +621,29 @@ func (s *Server) handleWorkerPoll(w http.ResponseWriter, _ *http.Request, worker
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	if busyWorkers, bErr := s.store.ActiveLeaseWorkerIDs(); bErr == nil && len(busyWorkers) > 0 {
-		for i := range allWorkers {
-			if busyWorkers[allWorkers[i].ID] {
-				allWorkers[i].Status = types.WorkerBusy
-			}
+	leaseLoads, err := s.store.ActiveLeaseLoads(now)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	loads := make(map[string]scheduler.WorkerLoad, len(leaseLoads))
+	for id, load := range leaseLoads {
+		loads[id] = scheduler.WorkerLoad{ActiveSlots: load.ActiveSlots, GPUActive: load.GPUActive}
+	}
+	for i := range allWorkers {
+		load := loads[allWorkers[i].ID]
+		allWorkers[i].ActiveSlots = load.ActiveSlots
+		allWorkers[i].GPUActiveSlots = load.GPUActive
+		allWorkers[i].MaxConcurrentJobs = allWorkers[i].Consent.EffectiveMaxConcurrentJobs()
+		if load.ActiveSlots > 0 {
+			allWorkers[i].Status = types.WorkerBusy
 		}
 	}
-	routingCfg := s.routingConfig()
-	lease, job, err := s.store.ClaimNextLease(fresh.ID, func(candidate *types.Job) bool {
+	freshLoad := loads[fresh.ID]
+	fresh.ActiveSlots = freshLoad.ActiveSlots
+	fresh.GPUActiveSlots = freshLoad.GPUActive
+	routingCfg := s.routingConfig(loads)
+	lease, job, err := s.store.ClaimNextLeaseWithCapacity(fresh.ID, func(candidate *types.Job) bool {
 		ok, _ := scheduler.AllowDispatch(fresh, candidate, allWorkers, routingCfg, now)
 		return ok
 	}, now)
@@ -1160,42 +1175,47 @@ func (s *Server) reconcilePendingPromotions() {
 }
 
 func (s *Server) handleAdminStatus(w http.ResponseWriter, _ *http.Request) {
-	workers, _ := s.store.ListWorkers()
-	jobs, _ := s.store.ListJobs(1000)
+	workers, err := s.store.ListWorkers()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	rollups, err := s.store.QueueFamilyRollups()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	views, _ := s.svcMgr.ListViews()
 	st := types.ClusterStatus{
 		Project:            "Columbina",
 		ServerTime:         time.Now().UTC(),
 		CAFingerprint:      s.ca.Fingerprint,
 		WorkersTotal:       len(workers),
+		FamilyQueueRollups: rollups,
 		RetentionDays:      s.cfg.RetentionDays,
 		ExecutionPolicy:    s.cfg.ExecutionPolicy,
 		RemoteFallbackSec:  int(s.cfg.RemoteFallbackWait / time.Second),
 		LocalWorkerEnabled: s.cfg.LocalWorkerEnabled && s.cfg.ExecutionPolicy != types.PolicyRemoteOnly,
 	}
 	for _, wr := range workers {
-		switch wr.Status {
-		case types.WorkerIdle:
-			st.WorkersIdle++
-		case types.WorkerBusy:
-			st.WorkersBusy++
-		case types.WorkerPaused:
+		st.WorkerSlotsTotal += wr.Consent.EffectiveMaxConcurrentJobs()
+		st.WorkerSlotsUsed += wr.ActiveSlots
+		switch {
+		case wr.Status == types.WorkerPaused:
 			st.WorkersPaused++
-		case types.WorkerRevoked:
+		case wr.Status == types.WorkerRevoked:
 			st.WorkersRevoked++
+		case wr.ActiveSlots > 0:
+			st.WorkersBusy++
+		case wr.Status == types.WorkerIdle:
+			st.WorkersIdle++
 		}
 	}
-	for _, j := range jobs {
-		switch j.Status {
-		case types.JobQueued:
-			st.JobsQueued++
-		case types.JobLeased, types.JobRunning, types.JobPromoting:
-			st.JobsRunning++
-		case types.JobCompleted:
-			st.JobsCompleted++
-		case types.JobFailed:
-			st.JobsFailed++
-		}
+	for _, rollup := range rollups {
+		st.JobsQueued += rollup.Waiting
+		st.JobsRunning += rollup.Running + rollup.Publishing
+		st.JobsCompleted += rollup.Completed
+		st.JobsFailed += rollup.Failed
 	}
 	for _, v := range views {
 		if v.SingleReplicaWarning {

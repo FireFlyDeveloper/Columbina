@@ -69,6 +69,7 @@ func cmdWorkerRun(args []string) {
 	assumeIdle := fs.Bool("assume-idle", false, "treat headless host as idle unless IPC activity or Pause Now is triggered")
 	requireTray := fs.Bool("require-tray", false, "Windows Session 0 mode: require recent tray GetLastInputInfo telemetry")
 	idleThreshold := fs.Int("idle-threshold", 0, "override idle threshold seconds")
+	maxConcurrentJobs := fs.Int("max-concurrent-jobs", 0, "allow 1-16 simultaneous jobs (default 1)")
 	cpuCap := fs.Int("cpu-cap", 0, "override CPU percent cap (1-100)")
 	memCap := fs.Int("mem-cap", 0, "override memory cap in MB")
 	gpuPolicy := fs.String("gpu-policy", "", "GPU policy: idle_only (default), disabled, always")
@@ -86,6 +87,9 @@ func cmdWorkerRun(args []string) {
 	if err != nil {
 		log.Fatalf("load worker config (run 'columbina worker pair' first): %v", err)
 	}
+	if *maxConcurrentJobs != 0 && (*maxConcurrentJobs < 1 || *maxConcurrentJobs > 16) {
+		log.Fatal("--max-concurrent-jobs must be between 1 and 16")
+	}
 	if *optIn {
 		cfg.Consent.OptedIn = true
 	}
@@ -97,6 +101,9 @@ func cmdWorkerRun(args []string) {
 	}
 	if *idleThreshold > 0 {
 		cfg.Consent.IdleThresholdSec = *idleThreshold
+	}
+	if *maxConcurrentJobs > 0 {
+		cfg.Consent.MaxConcurrentJobs = *maxConcurrentJobs
 	}
 	if *cpuCap > 0 && *cpuCap <= 100 {
 		cfg.Consent.CPUPercentCap = *cpuCap

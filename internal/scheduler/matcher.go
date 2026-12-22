@@ -197,6 +197,21 @@ type RoutingConfig struct {
 	DefaultPolicy      types.ExecutionPolicy
 	DefaultFallbackSec int
 	StaleWorkerAfter   time.Duration
+	WorkerLoads        map[string]WorkerLoad
+}
+
+// WorkerLoad captures active leases, including GPU leases, for dispatch decisions.
+type WorkerLoad struct {
+	ActiveSlots int
+	GPUActive   int
+}
+
+func workerHasCapacity(worker *types.Worker, job *types.Job, loads map[string]WorkerLoad) bool {
+	if loads == nil {
+		return worker.Status != types.WorkerBusy
+	}
+	load := loads[worker.ID]
+	return load.ActiveSlots < worker.Consent.EffectiveMaxConcurrentJobs() && (!job.Requirements.RequireGPU || load.GPUActive == 0)
 }
 
 const minPreferenceHold = 3 * time.Second
@@ -269,7 +284,7 @@ func AllowDispatch(worker *types.Worker, job *types.Job, allWorkers []types.Work
 			if hwOK, _ := MatchesHardwareAndCapabilities(w, job); !hwOK {
 				continue
 			}
-			if w.Status == types.WorkerBusy {
+			if !workerHasCapacity(w, job, cfg.WorkerLoads) {
 				// Already running a job; allow immediate overflow to another idle worker (including local)
 				// unless another compatible remote worker is idle or holding.
 				continue
@@ -302,7 +317,7 @@ func AllowDispatch(worker *types.Worker, job *types.Job, allWorkers []types.Work
 			if w.ID == worker.ID || !w.Capabilities.IsLocal {
 				continue
 			}
-			if ok, _ := Match(w, job, now, cfg.StaleWorkerAfter); ok && w.Status != types.WorkerBusy {
+			if ok, _ := Match(w, job, now, cfg.StaleWorkerAfter); ok && workerHasCapacity(w, job, cfg.WorkerLoads) {
 				if waited < minPreferenceHold {
 					return false, []string{"holding remote dispatch briefly for idle local worker"}
 				}

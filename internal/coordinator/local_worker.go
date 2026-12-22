@@ -29,7 +29,7 @@ func (s *Server) loopbackMTLSURL() string {
 }
 
 func (s *Server) startLocalWorker() error {
-	if !s.cfg.LocalWorkerEnabled || s.routingConfig().DefaultPolicy == types.PolicyRemoteOnly {
+	if !s.cfg.LocalWorkerEnabled || s.routingConfig(nil).DefaultPolicy == types.PolicyRemoteOnly {
 		return nil
 	}
 	s.localMu.Lock()

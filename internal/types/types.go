@@ -106,13 +106,14 @@ type QuietHours struct {
 
 // ConsentConfig captures owner-controlled per-device opt-in and resource limits.
 type ConsentConfig struct {
-	OptedIn          bool            `json:"opted_in"`
-	Paused           bool            `json:"paused"`
-	IdleThresholdSec int             `json:"idle_threshold_sec"`
-	CPUPercentCap    int             `json:"cpu_percent_cap"`
-	MemoryMBCap      int             `json:"memory_mb_cap"`
-	GPUPolicy        GPUPolicy       `json:"gpu_policy"`
-	DiskCacheQuotaMB int             `json:"disk_cache_quota_mb"`
+	OptedIn           bool            `json:"opted_in"`
+	Paused            bool            `json:"paused"`
+	MaxConcurrentJobs int             `json:"max_concurrent_jobs,omitempty"`
+	IdleThresholdSec  int             `json:"idle_threshold_sec"`
+	CPUPercentCap     int             `json:"cpu_percent_cap"`
+	MemoryMBCap       int             `json:"memory_mb_cap"`
+	GPUPolicy         GPUPolicy       `json:"gpu_policy"`
+	DiskCacheQuotaMB  int             `json:"disk_cache_quota_mb"`
 	QuietHours        QuietHours      `json:"quiet_hours"`
 	GracePeriodSec    int             `json:"grace_period_sec"`
 	MaxHostCPUPercent int             `json:"max_host_cpu_percent,omitempty"`
@@ -121,11 +122,23 @@ type ConsentConfig struct {
 	ServicesEnabled   map[string]bool `json:"services_enabled"`
 }
 
+// EffectiveMaxConcurrentJobs preserves single-slot behavior for older configs.
+func (c ConsentConfig) EffectiveMaxConcurrentJobs() int {
+	if c.MaxConcurrentJobs <= 0 {
+		return 1
+	}
+	if c.MaxConcurrentJobs > 16 {
+		return 16
+	}
+	return c.MaxConcurrentJobs
+}
+
 // DefaultConsentConfig returns conservative owner-first defaults.
 func DefaultConsentConfig() ConsentConfig {
 	return ConsentConfig{
 		OptedIn:           false,
 		Paused:            false,
+		MaxConcurrentJobs: 1,
 		IdleThresholdSec:  300,
 		CPUPercentCap:     50,
 		MemoryMBCap:       4096,
@@ -149,22 +162,22 @@ type GPUInfo struct {
 
 // CapabilityRecord describes live host capabilities advertised by a worker.
 type CapabilityRecord struct {
-	OS              string    `json:"os"`
-	Arch            string    `json:"arch"`
-	Hostname        string    `json:"hostname"`
+	OS                   string    `json:"os"`
+	Arch                 string    `json:"arch"`
+	Hostname             string    `json:"hostname"`
 	CPUCores             int       `json:"cpu_cores"`
 	RAMMB                int       `json:"ram_mb"`
 	AvailableRAMMB       int       `json:"available_ram_mb,omitempty"`
 	CPUUsagePercent      int       `json:"cpu_usage_percent,omitempty"`
 	LiveResourcesSampled bool      `json:"live_resources_sampled,omitempty"`
 	FreeDiskMB           int       `json:"free_disk_mb"`
-	GPUs            []GPUInfo `json:"gpus"`
-	Runtimes        []string  `json:"runtimes"`
-	Codecs          []string  `json:"codecs"`
-	CachedModels    []string  `json:"cached_models"`
-	StorageMounts   []string  `json:"storage_mounts"`
-	SandboxBackends []string  `json:"sandbox_backends"`
-	IsLocal         bool      `json:"is_local,omitempty"`
+	GPUs                 []GPUInfo `json:"gpus"`
+	Runtimes             []string  `json:"runtimes"`
+	Codecs               []string  `json:"codecs"`
+	CachedModels         []string  `json:"cached_models"`
+	StorageMounts        []string  `json:"storage_mounts"`
+	SandboxBackends      []string  `json:"sandbox_backends"`
+	IsLocal              bool      `json:"is_local,omitempty"`
 }
 
 // IdleSnapshot reports the worker host's interactive idle state.
@@ -179,16 +192,16 @@ type IdleSnapshot struct {
 
 // JobRequirements declares strict fail-closed prerequisites for a job.
 type JobRequirements struct {
-	OS               string   `json:"os,omitempty"`
-	Arch             string   `json:"arch,omitempty"`
-	MinCPUCores      int      `json:"min_cpu_cores,omitempty"`
-	MinRAMMB         int      `json:"min_ram_mb,omitempty"`
-	MinFreeDiskMB    int      `json:"min_free_disk_mb,omitempty"`
-	RequireGPU       bool     `json:"require_gpu,omitempty"`
-	MinVRAMMB        int      `json:"min_vram_mb,omitempty"`
-	RequiredRuntimes []string `json:"required_runtimes,omitempty"`
-	RequiredCodecs   []string `json:"required_codecs,omitempty"`
-	RequiredMounts   []string `json:"required_mounts,omitempty"`
+	OS                string          `json:"os,omitempty"`
+	Arch              string          `json:"arch,omitempty"`
+	MinCPUCores       int             `json:"min_cpu_cores,omitempty"`
+	MinRAMMB          int             `json:"min_ram_mb,omitempty"`
+	MinFreeDiskMB     int             `json:"min_free_disk_mb,omitempty"`
+	RequireGPU        bool            `json:"require_gpu,omitempty"`
+	MinVRAMMB         int             `json:"min_vram_mb,omitempty"`
+	RequiredRuntimes  []string        `json:"required_runtimes,omitempty"`
+	RequiredCodecs    []string        `json:"required_codecs,omitempty"`
+	RequiredMounts    []string        `json:"required_mounts,omitempty"`
 	RequiredModels    []string        `json:"required_models,omitempty"`
 	SandboxProfile    string          `json:"sandbox_profile,omitempty"`
 	ExecutionPolicy   ExecutionPolicy `json:"execution_policy,omitempty"`
@@ -205,20 +218,29 @@ type RetryPolicy struct {
 
 // Worker represents a paired worker node tracked by the coordinator.
 type Worker struct {
-	ID           string           `json:"id"`
-	Name         string           `json:"name"`
-	Hostname     string           `json:"hostname"`
-	OS           string           `json:"os"`
-	Arch         string           `json:"arch"`
-	Status       WorkerStatus     `json:"status"`
-	CertSerial   string           `json:"cert_serial"`
-	CertPEM      string           `json:"-"`
-	RevokedAt    *time.Time       `json:"revoked_at,omitempty"`
-	LastSeenAt   *time.Time       `json:"last_seen_at,omitempty"`
-	Capabilities CapabilityRecord `json:"capabilities"`
-	Consent      ConsentConfig    `json:"consent"`
-	Idle         IdleSnapshot     `json:"idle"`
-	CreatedAt    time.Time        `json:"created_at"`
+	ID                string           `json:"id"`
+	Name              string           `json:"name"`
+	Hostname          string           `json:"hostname"`
+	OS                string           `json:"os"`
+	Arch              string           `json:"arch"`
+	Status            WorkerStatus     `json:"status"`
+	ActiveSlots       int              `json:"active_slots,omitempty"`
+	GPUActiveSlots    int              `json:"gpu_active_slots,omitempty"`
+	MaxConcurrentJobs int              `json:"max_concurrent_jobs"`
+	CertSerial        string           `json:"cert_serial"`
+	CertPEM           string           `json:"-"`
+	RevokedAt         *time.Time       `json:"revoked_at,omitempty"`
+	LastSeenAt        *time.Time       `json:"last_seen_at,omitempty"`
+	Capabilities      CapabilityRecord `json:"capabilities"`
+	Consent           ConsentConfig    `json:"consent"`
+	Idle              IdleSnapshot     `json:"idle"`
+	CreatedAt         time.Time        `json:"created_at"`
+}
+
+// WorkerLeaseLoad reports live lease occupancy derived from unexpired active leases.
+type WorkerLeaseLoad struct {
+	ActiveSlots int
+	GPUActive   int
 }
 
 // Job represents a submitted unit of work in the durable SQLite queue.
@@ -436,25 +458,37 @@ type LocalIPCResponse struct {
 	Error              string        `json:"error,omitempty"`
 }
 
+// QueueFamilyRollup summarizes jobs by workload family and lifecycle phase.
+type QueueFamilyRollup struct {
+	Running    int `json:"running"`
+	Waiting    int `json:"waiting"`
+	Publishing int `json:"publishing"`
+	Completed  int `json:"completed"`
+	Failed     int `json:"failed"`
+}
+
 // ClusterStatus summarizes coordinator health for the dashboard and CLI.
 type ClusterStatus struct {
-	Project               string        `json:"project"`
-	ServerTime            time.Time     `json:"server_time"`
-	CAFingerprint         string        `json:"ca_fingerprint"`
-	WorkersTotal          int           `json:"workers_total"`
-	WorkersIdle           int           `json:"workers_idle"`
-	WorkersBusy           int           `json:"workers_busy"`
-	WorkersPaused         int           `json:"workers_paused"`
-	WorkersRevoked        int           `json:"workers_revoked"`
-	JobsQueued            int           `json:"jobs_queued"`
-	JobsRunning           int           `json:"jobs_running"`
-	JobsCompleted         int           `json:"jobs_completed"`
-	JobsFailed            int           `json:"jobs_failed"`
-	RetentionDays         int             `json:"retention_days"`
-	ExecutionPolicy       ExecutionPolicy `json:"execution_policy"`
-	RemoteFallbackSec     int             `json:"remote_fallback_sec"`
-	LocalWorkerEnabled    bool            `json:"local_worker_enabled"`
-	SingleReplicaWarnings []ServiceView   `json:"single_replica_warnings,omitempty"`
+	Project               string                       `json:"project"`
+	ServerTime            time.Time                    `json:"server_time"`
+	CAFingerprint         string                       `json:"ca_fingerprint"`
+	WorkersTotal          int                          `json:"workers_total"`
+	WorkersIdle           int                          `json:"workers_idle"`
+	WorkersBusy           int                          `json:"workers_busy"`
+	WorkersPaused         int                          `json:"workers_paused"`
+	WorkersRevoked        int                          `json:"workers_revoked"`
+	JobsQueued            int                          `json:"jobs_queued"`
+	JobsRunning           int                          `json:"jobs_running"`
+	JobsCompleted         int                          `json:"jobs_completed"`
+	JobsFailed            int                          `json:"jobs_failed"`
+	FamilyQueueRollups    map[string]QueueFamilyRollup `json:"family_queue_rollups,omitempty"`
+	WorkerSlotsTotal      int                          `json:"worker_slots_total"`
+	WorkerSlotsUsed       int                          `json:"worker_slots_used"`
+	RetentionDays         int                          `json:"retention_days"`
+	ExecutionPolicy       ExecutionPolicy              `json:"execution_policy"`
+	RemoteFallbackSec     int                          `json:"remote_fallback_sec"`
+	LocalWorkerEnabled    bool                         `json:"local_worker_enabled"`
+	SingleReplicaWarnings []ServiceView                `json:"single_replica_warnings,omitempty"`
 }
 
 // SubmitJobRequest defines the admin API payload for enqueueing a job.
@@ -469,11 +503,11 @@ type SubmitJobRequest struct {
 
 // InventoryDocument models the Phase 0 inventory JSON template for validation.
 type InventoryDocument struct {
-	SchemaVersion       string `json:"schema_version"`
-	Project             string `json:"project"`
-	Phase               string `json:"phase"`
-	LANSubnet           string `json:"lan_subnet"`
-	CoordinatorHost     struct {
+	SchemaVersion   string `json:"schema_version"`
+	Project         string `json:"project"`
+	Phase           string `json:"phase"`
+	LANSubnet       string `json:"lan_subnet"`
+	CoordinatorHost struct {
 		Hostname    string `json:"hostname"`
 		OS          string `json:"os"`
 		Arch        string `json:"arch"`
@@ -501,8 +535,8 @@ type InventoryDocument struct {
 		LinuxPath   string `json:"linux_path"`
 	} `json:"shared_storage_mounts"`
 	RetentionPolicy struct {
-		Metadata          string `json:"metadata"`
-		LogsDays          int    `json:"logs_days"`
-		WorkerCacheQuotaMB int   `json:"worker_cache_quota_mb"`
+		Metadata           string `json:"metadata"`
+		LogsDays           int    `json:"logs_days"`
+		WorkerCacheQuotaMB int    `json:"worker_cache_quota_mb"`
 	} `json:"retention_policy"`
 }

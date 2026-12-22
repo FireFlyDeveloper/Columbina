@@ -421,6 +421,7 @@
       const fw = document.getElementById('form-worker-config');
       fw.opted_in.checked = !!con.opted_in;
       fw.auto_start.checked = !!w.auto_start;
+      fw.max_concurrent_jobs.value = con.max_concurrent_jobs || 1;
       fw.idle_threshold_sec.value = con.idle_threshold_sec || 300;
       fw.cpu_percent_cap.value = con.cpu_percent_cap || 50;
       fw.memory_mb_cap.value = con.memory_mb_cap || 4096;
@@ -457,7 +458,12 @@
       window.ColumbinaAssignmentView.render(model, esc);
     }
     document.getElementById('m-workers-total').textContent = status.workers_total ?? 0;
-    document.getElementById('m-workers-sub').textContent = `${status.workers_idle ?? 0} idle, ${status.workers_busy ?? 0} busy, ${status.workers_paused ?? 0} paused`;
+    document.getElementById('m-workers-sub').textContent = `${status.workers_idle ?? 0} idle, ${status.workers_busy ?? 0} busy, ${status.workers_paused ?? 0} paused · slots ${status.worker_slots_used ?? 0}/${status.worker_slots_total ?? 0}`;
+    const familyRollups = status.family_queue_rollups || {};
+    document.getElementById('family-queue-rollups').textContent = Object.keys(familyRollups).sort().map((family) => {
+      const counts = familyRollups[family];
+      return `${family}: ${counts.running ?? 0} running, ${counts.waiting ?? 0} waiting, ${counts.publishing ?? 0} publishing`;
+    }).join(' · ') || 'No family queue activity';
     document.getElementById('m-jobs-queued').textContent = status.jobs_queued ?? 0;
     document.getElementById('m-jobs-running').textContent = `${status.jobs_running ?? 0} leased or running`;
     document.getElementById('m-jobs-completed').textContent = status.jobs_completed ?? 0;
@@ -504,7 +510,7 @@
       <td><strong>${esc(w.name)}</strong>${cap.is_local ? ' <span class="status-tag status-info">local</span>' : ''}<div class="hint mono">${esc(w.id)}</div></td>
       <td class="mono">${esc(w.os)}/${esc(w.arch)}${liveRes}</td>
       <td>${statusBadge(w.status)}${loadTag}</td>
-      <td>opt-in: <strong>${w.consent && w.consent.opted_in ? 'yes' : 'no'}</strong><div class="hint">GPU: ${esc((w.consent && w.consent.gpu_policy) || 'idle_only')}</div></td>
+      <td>opt-in: <strong>${w.consent && w.consent.opted_in ? 'yes' : 'no'}</strong><div class="hint">Slots ${esc(w.active_slots ?? 0)} / ${esc(w.max_concurrent_jobs ?? (w.consent && w.consent.max_concurrent_jobs) ?? 1)} · GPU ${esc(w.gpu_active_slots ?? 0)} active<br>GPU: ${esc((w.consent && w.consent.gpu_policy) || 'idle_only')}</div></td>
       <td class="mono">${w.idle && w.idle.is_idle ? 'idle' : 'active'} (${(w.idle && w.idle.idle_seconds) || 0}s)</td>
       <td>${w.status === 'revoked' ? '<span class="hint">revoked</span>' : `<button type="button" class="btn btn-danger btn-sm" data-revoke="${esc(w.id)}" data-name="${esc(w.name)}">Revoke</button>`}</td>
     </tr>`;
@@ -717,6 +723,7 @@
         body: JSON.stringify({
           opted_in: !!fd.get('opted_in'),
           auto_start: !!fd.get('auto_start'),
+          max_concurrent_jobs: Number(fd.get('max_concurrent_jobs')),
           idle_threshold_sec: Number(fd.get('idle_threshold_sec')),
           cpu_percent_cap: Number(fd.get('cpu_percent_cap')),
           memory_mb_cap: Number(fd.get('memory_mb_cap')),

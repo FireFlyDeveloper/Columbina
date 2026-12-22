@@ -214,7 +214,12 @@
       document.getElementById('ca-fp').title = 'Local CA SHA-256: ' + fp;
       document.getElementById('m-workers-total').textContent = status.workers_total ?? 0;
       document.getElementById('m-workers-sub').textContent =
-        `${status.workers_idle ?? 0} idle, ${status.workers_busy ?? 0} busy, ${status.workers_paused ?? 0} paused`;
+        `${status.workers_idle ?? 0} idle, ${status.workers_busy ?? 0} busy, ${status.workers_paused ?? 0} paused · slots ${status.worker_slots_used ?? 0}/${status.worker_slots_total ?? 0}`;
+      const familyRollups = status.family_queue_rollups || {};
+      document.getElementById('family-queue-rollups').textContent = Object.keys(familyRollups).sort().map((family) => {
+        const counts = familyRollups[family];
+        return `${family}: ${counts.running ?? 0} running, ${counts.waiting ?? 0} waiting, ${counts.publishing ?? 0} publishing`;
+      }).join(' · ') || 'No family queue activity';
       document.getElementById('m-jobs-queued').textContent = status.jobs_queued ?? 0;
       document.getElementById('m-jobs-running').textContent = `${status.jobs_running ?? 0} leased or running`;
       document.getElementById('m-jobs-completed').textContent = status.jobs_completed ?? 0;
@@ -288,7 +293,7 @@
         <td><strong>${esc(w.name)}</strong>${cap.is_local ? ' <span class="badge badge-info">local</span>' : ''}<div class="hint mono">${esc(w.id)}</div></td>
         <td class="mono">${esc(w.os)}/${esc(w.arch)}${resLine}</td>
         <td><div class="status-stack">${statusBadge(w.status)}${loadBadge}</div></td>
-        <td>opt-in: <strong>${con.opted_in ? 'yes' : 'no'}</strong><div class="hint">CPU ${con.cpu_percent_cap || 0}%, RAM ${con.memory_mb_cap || 0} MB</div></td>
+        <td>opt-in: <strong>${con.opted_in ? 'yes' : 'no'}</strong><div class="hint">Slots ${esc(w.active_slots ?? 0)} / ${esc(w.max_concurrent_jobs ?? 1)} · GPU ${esc(w.gpu_active_slots ?? 0)} active<br>CPU ${con.cpu_percent_cap || 0}%, RAM ${con.memory_mb_cap || 0} MB</div></td>
         <td><span class="badge">${esc(con.gpu_policy || 'idle_only')}</span></td>
         <td class="mono">${idle.is_idle ? 'idle' : 'active'} (${idle.idle_seconds || 0}s)<div class="hint">${esc(idle.source || '')}${idle.in_quiet_hours ? ', quiet hours' : ''}</div></td>
         <td class="hint">mounts: ${esc(mounts)}<br>sandbox: ${esc(sb)}</td>

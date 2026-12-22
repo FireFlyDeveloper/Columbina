@@ -766,27 +766,32 @@ func (c *Controller) handleWorkerRevoke(w http.ResponseWriter, r *http.Request) 
 
 func (c *Controller) handleWorkerConfig(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		AutoStart        *bool             `json:"auto_start"`
-		OptedIn          *bool             `json:"opted_in"`
-		AssumeIdle       *bool             `json:"assume_idle"`
-		IdleThresholdSec *int              `json:"idle_threshold_sec"`
-		CPUPercentCap    *int              `json:"cpu_percent_cap"`
-		MemoryMBCap      *int              `json:"memory_mb_cap"`
-		GPUPolicy        *types.GPUPolicy  `json:"gpu_policy"`
+		AutoStart         *bool             `json:"auto_start"`
+		OptedIn           *bool             `json:"opted_in"`
+		MaxConcurrentJobs *int              `json:"max_concurrent_jobs"`
+		AssumeIdle        *bool             `json:"assume_idle"`
+		IdleThresholdSec  *int              `json:"idle_threshold_sec"`
+		CPUPercentCap     *int              `json:"cpu_percent_cap"`
+		MemoryMBCap       *int              `json:"memory_mb_cap"`
+		GPUPolicy         *types.GPUPolicy  `json:"gpu_policy"`
 		DiskCacheQuotaMB  *int              `json:"disk_cache_quota_mb"`
 		GracePeriodSec    *int              `json:"grace_period_sec"`
 		MaxHostCPUPercent *int              `json:"max_host_cpu_percent"`
 		MaxHostRAMPercent *int              `json:"max_host_ram_percent"`
 		MinFreeDiskMB     *int              `json:"min_free_disk_mb"`
 		QuietHours        *types.QuietHours `json:"quiet_hours"`
-		StorageMounts    map[string]string `json:"storage_mounts"`
-		ServicePorts     map[string]int    `json:"service_ports"`
+		StorageMounts     map[string]string `json:"storage_mounts"`
+		ServicePorts      map[string]int    `json:"service_ports"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
 	}
 
+	if body.MaxConcurrentJobs != nil && (*body.MaxConcurrentJobs < 1 || *body.MaxConcurrentJobs > 16) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "max_concurrent_jobs must be between 1 and 16"})
+		return
+	}
 	if body.AutoStart != nil {
 		c.mu.Lock()
 		c.appCfg.Worker.AutoStart = *body.AutoStart
@@ -802,6 +807,7 @@ func (c *Controller) handleWorkerConfig(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		// Allow saving auto_start alone before pairing without creating worker.json.
 		hasWorkerField := body.OptedIn != nil ||
+			body.MaxConcurrentJobs != nil ||
 			body.AssumeIdle != nil ||
 			body.IdleThresholdSec != nil ||
 			body.CPUPercentCap != nil ||
@@ -823,6 +829,9 @@ func (c *Controller) handleWorkerConfig(w http.ResponseWriter, r *http.Request) 
 	}
 	if body.OptedIn != nil {
 		cfg.Consent.OptedIn = *body.OptedIn
+	}
+	if body.MaxConcurrentJobs != nil {
+		cfg.Consent.MaxConcurrentJobs = *body.MaxConcurrentJobs
 	}
 	if body.AssumeIdle != nil {
 		cfg.AssumeIdle = *body.AssumeIdle

@@ -109,6 +109,7 @@ func LoadConfig(dataDir string) (Config, error) {
 	if cfg.ServicePorts == nil {
 		cfg.ServicePorts = map[string]int{}
 	}
+	cfg.Consent.MaxConcurrentJobs = cfg.Consent.EffectiveMaxConcurrentJobs()
 	if cfg.Consent.ServicesEnabled == nil {
 		cfg.Consent.ServicesEnabled = map[string]bool{}
 	}
@@ -171,20 +172,20 @@ func ProbeCapabilities(dataDir string, mapper *storage.PathMapper, modelCache *c
 	staticProbeMu.Unlock()
 
 	cap := types.CapabilityRecord{
-		OS:              runtime.GOOS,
-		Arch:            runtime.GOARCH,
-		Hostname:        hn,
+		OS:                   runtime.GOOS,
+		Arch:                 runtime.GOARCH,
+		Hostname:             hn,
 		CPUCores:             runtime.NumCPU(),
 		RAMMB:                ramMB,
 		AvailableRAMMB:       availRAMMB,
 		CPUUsagePercent:      cpuUsagePct,
 		LiveResourcesSampled: sampled,
 		FreeDiskMB:           freeDiskMB,
-		GPUs:            gpus,
-		Runtimes:        runtimes,
-		Codecs:          codecs,
-		StorageMounts:   mapper.AvailableMountNames(),
-		SandboxBackends: backends,
+		GPUs:                 gpus,
+		Runtimes:             runtimes,
+		Codecs:               codecs,
+		StorageMounts:        mapper.AvailableMountNames(),
+		SandboxBackends:      backends,
 	}
 	if modelCache != nil {
 		cap.CachedModels = modelCache.ListKeys()
