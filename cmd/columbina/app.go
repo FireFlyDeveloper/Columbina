@@ -21,6 +21,8 @@ func cmdApp(args []string) {
 	fs := flag.NewFlagSet("app", flag.ExitOnError)
 	dataDir := fs.String("data-dir", app.DefaultAppDataDir(), "desktop app data directory")
 	listen := fs.String("listen", "127.0.0.1:8090", "local Desktop GUI listen address")
+	attachAdminURL := fs.String("attach-admin-url", "", "attach Desktop GUI to an existing coordinator admin API on loopback (for example http://127.0.0.1:8080)")
+	attachMTLSURL := fs.String("attach-mtls-url", "", "LAN-reachable mTLS endpoint shown by the attached coordinator")
 	minimized := fs.Bool("minimized", false, "start minimized (for run-on-boot launch)")
 	noBrowser := fs.Bool("no-browser", false, "do not open a desktop browser/app window")
 	_ = fs.Parse(args)
@@ -41,11 +43,13 @@ func cmdApp(args []string) {
 	}
 
 	ctrl := app.NewController(app.Options{
-		DataDir:    *dataDir,
-		ListenAddr: *listen,
-		Version:    version,
-		Minimized:  *minimized,
-		NoBrowser:  *noBrowser,
+		DataDir:             *dataDir,
+		ListenAddr:          *listen,
+		Version:             version,
+		Minimized:           *minimized,
+		NoBrowser:           *noBrowser,
+		CoordinatorAdminURL: *attachAdminURL,
+		CoordinatorMTLSURL:  *attachMTLSURL,
 	})
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()

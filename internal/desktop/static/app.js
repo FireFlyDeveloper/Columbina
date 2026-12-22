@@ -2,10 +2,10 @@
   'use strict';
 
   const tabMeta = {
-    home: ['Home', 'Manage local coordinator, idle worker consent, and boot startup.'],
-    cluster: ['Cluster & Jobs', 'Manage paired workers, durable queues, live services, and backups.'],
-    worker: ['Worker & Consent', 'Pair this PC and control exactly how and when idle compute is shared.'],
-    settings: ['Settings & Startup', 'Configure Run on Boot, app updates, and coordinator network listeners.']
+    home: ['Home', ''],
+    cluster: ['Cluster & Jobs', ''],
+    worker: ['Worker & Consent', ''],
+    settings: ['Settings & Startup', '']
   };
 
   const defaultSpecs = {
@@ -25,6 +25,10 @@
   let confirmCallback = null;
   let toastTimer = null;
   let isRestarting = false;
+  let lastAssignmentModel = null;
+  let workerFilter = 'all';
+  let workerSort = 'cluster';
+  let coordinatorSettingsDirty = false;
 
   // Theme management (System / Light / Dark)
   function applyTheme(mode) {
@@ -36,8 +40,10 @@
     }
     const label = document.getElementById('theme-label');
     const btn = document.getElementById('btn-theme');
+    const settingsBtn = document.getElementById('btn-settings-theme');
     if (label) label.textContent = themeNames[valid];
-    if (btn) btn.setAttribute('aria-label', `Color theme: ${themeNames[valid]}. Click to change.`);
+    if (settingsBtn) settingsBtn.textContent = themeNames[valid];
+    if (btn) btn.setAttribute('aria-label', `Theme: ${themeNames[valid]}. Click to change.`);
     const icons = {
       system: document.getElementById('theme-icon-system'),
       light: document.getElementById('theme-icon-light'),
@@ -57,14 +63,17 @@
   applyTheme(currentTheme);
 
   const btnTheme = document.getElementById('btn-theme');
-  if (btnTheme) {
-    btnTheme.addEventListener('click', () => {
-      const idx = themeOrder.indexOf(currentTheme);
-      currentTheme = themeOrder[(idx + 1) % themeOrder.length];
-      try { localStorage.setItem(THEME_KEY, currentTheme); } catch {}
-      applyTheme(currentTheme);
-    });
+  const btnSettingsTheme = document.getElementById('btn-settings-theme');
+  function cycleTheme() {
+    const idx = themeOrder.indexOf(currentTheme);
+    currentTheme = themeOrder[(idx + 1) % themeOrder.length];
+    try { localStorage.setItem(THEME_KEY, currentTheme); } catch {}
+    applyTheme(currentTheme);
   }
+  if (btnTheme) {
+    btnTheme.addEventListener('click', cycleTheme);
+  }
+  if (btnSettingsTheme) btnSettingsTheme.addEventListener('click', cycleTheme);
 
   // Mobile sidebar drawer
   const sidebar = document.getElementById('app-sidebar');
@@ -205,6 +214,14 @@
     const meta = tabMeta[tab] || tabMeta.home;
     document.getElementById('page-title').textContent = meta[0];
     document.getElementById('page-subtitle').textContent = meta[1];
+    document.getElementById('home-hero-actions').hidden = tab !== 'home';
+    document.getElementById('cluster-hero-actions').hidden = tab !== 'cluster';
+    document.getElementById('worker-hero-actions').hidden = tab !== 'worker';
+    document.getElementById('settings-hero-actions').hidden = tab !== 'settings';
+    const contextLink = document.getElementById('footer-context-link');
+    const contextTab = tab === 'cluster' ? 'home' : 'cluster';
+    contextLink.dataset.tab = contextTab;
+    contextLink.textContent = tab === 'cluster' ? 'Home ↗' : 'Cluster & Jobs ↗';
     setDrawerOpen(false);
   }
 
@@ -250,7 +267,7 @@
     badge.className = bCls;
 
     document.getElementById('upd-current').textContent = upd.current_version || '-';
-    document.getElementById('upd-latest').textContent = upd.latest_version || '-';
+    document.getElementById('upd-latest').textContent = upd.update_available ? 'Available' : (status === 'error' || status === 'offline' ? 'Unavailable' : 'Current');
     document.getElementById('upd-exe-path').textContent = upd.executable_path || '-';
     document.getElementById('upd-checked').textContent = upd.checked_at
       ? new Date(upd.checked_at).toLocaleString()
@@ -265,21 +282,11 @@
     }
 
     const msgEl = document.getElementById('upd-message');
-    if (upd.error) {
-      msgEl.textContent = upd.error;
-      msgEl.style.color = 'var(--danger-ink)';
-    } else {
-      msgEl.textContent = upd.message || '';
-      msgEl.style.color = '';
-    }
+    msgEl.textContent = upd.error || '';
+    msgEl.style.color = upd.error ? 'var(--danger-ink)' : '';
 
     const notesEl = document.getElementById('upd-notes');
-    if (upd.update_available && upd.release_notes) {
-      notesEl.textContent = upd.release_notes;
-      notesEl.hidden = false;
-    } else {
-      notesEl.hidden = true;
-    }
+    notesEl.hidden = true;
 
     const btnCheck = document.getElementById('btn-update-check');
     btnCheck.disabled = busy;
@@ -289,10 +296,8 @@
     btnApply.hidden = !upd.update_available || busy;
 
     const btnSidebar = document.getElementById('btn-sidebar-update');
-    btnSidebar.hidden = !upd.update_available;
-    if (upd.update_available) {
-      document.getElementById('sidebar-update-label').textContent = `Update ${upd.latest_version} available`;
-    }
+    btnSidebar.hidden = true;
+    document.getElementById('sidebar-update-label').textContent = 'Update available';
   }
 
   function renderState(s) {
@@ -300,7 +305,8 @@
     document.getElementById('home-telemetry').setAttribute('data-loading', 'false');
     document.getElementById('app-version').textContent = s.version || 'Desktop';
     renderUpdateState(s.update);
-    document.getElementById('host-badge').textContent = `${s.hostname || 'local'} / ${s.os}-${s.arch}`;
+    document.getElementById('host-badge').textContent = s.hostname || 'local';
+    document.getElementById('footer-platform').textContent = `${s.os || 'unknown'}-${s.arch || 'unknown'}`;
     document.getElementById('home-os').textContent = `${s.os}/${s.arch}`;
     document.getElementById('home-ips').textContent = (s.lan_ips || []).join(', ') || '127.0.0.1';
     document.getElementById('home-datadir').textContent = s.data_dir || '-';
@@ -309,6 +315,7 @@
     const as = s.autostart || {};
     document.getElementById('home-autostart').checked = !!as.enabled;
     document.getElementById('settings-autostart').checked = !!as.enabled;
+    document.getElementById('footer-runboot').textContent = `Run on Boot: ${as.enabled ? 'On' : 'Off'}`;
     document.getElementById('home-boot-method').textContent = as.method || '-';
     document.getElementById('as-status').textContent = as.enabled ? 'Enabled' : 'Disabled';
     document.getElementById('as-method').textContent = as.method || '-';
@@ -319,35 +326,58 @@
     // Coordinator
     const c = s.coordinator || {};
     const cRun = !!c.running;
+    const cAttached = !!c.attached;
     document.getElementById('dot-coord').className = 'dot ' + (cRun ? 'is-ok' : '');
-    document.getElementById('lbl-coord').textContent = cRun ? 'Running' : 'Stopped';
-    document.getElementById('home-coord-badge').textContent = cRun ? 'Running' : 'Stopped';
+    document.getElementById('lbl-coord').textContent = cAttached ? 'Attached' : (cRun ? 'Running' : 'Stopped');
+    document.getElementById('home-coord-dot').className = 'status-dot ' + (cRun ? 'status-dot-ok' : 'status-dot-neutral');
+    document.getElementById('home-hero-coord-dot').className = 'status-dot ' + (cRun ? 'status-dot-ok' : 'status-dot-neutral');
+    document.getElementById('home-hero-coord-text').textContent = cAttached ? 'Attached' : (cRun ? 'Running' : 'Stopped');
     document.getElementById('home-coord-badge').className = 'status-tag ' + (cRun ? 'status-ok' : '');
     document.getElementById('home-coord-url').textContent = cRun ? (c.mtls_url || c.mtls_addr) : '-';
-    document.getElementById('home-coord-fp').textContent = cRun ? (c.ca_fingerprint || '').slice(0, 29) + '...' : '-';
+    document.getElementById('home-coord-fp').textContent = cRun ? (c.ca_fingerprint || '-') : '-';
     const ccCfg = c.config || {};
-    const cfgPol = ccCfg.execution_policy || 'prefer_remote';
-    const cfgWait = ccCfg.remote_fallback_sec ?? 15;
-    const cfgLocal = ccCfg.local_worker_enabled !== false && cfgPol !== 'remote_only';
-    document.getElementById('home-coord-policy').textContent = `${cfgPol} (${cfgWait}s, local ${cfgLocal ? 'on' : 'off'})`;
     document.getElementById('home-coord-auto').checked = !!ccCfg.auto_start;
+    document.getElementById('home-coord-auto').disabled = cAttached;
     document.getElementById('btn-coord-start').hidden = cRun;
-    document.getElementById('btn-coord-stop').hidden = !cRun;
+    document.getElementById('btn-coord-stop').hidden = !cRun || cAttached;
     document.getElementById('btn-home-pair-token').hidden = !cRun;
     document.getElementById('btn-nav-pair-token').hidden = !cRun;
+    document.getElementById('cluster-live-label').textContent = cRun ? 'Live' : 'Offline';
+    document.querySelector('#cluster-live-status')?.classList.toggle('status-ok', cRun);
     document.getElementById('cluster-stopped').hidden = cRun;
     document.getElementById('cluster-running').hidden = !cRun;
+    document.querySelectorAll('#form-coord-config input, #form-coord-config select, #form-coord-config button').forEach((el) => {
+      el.disabled = cAttached;
+    });
+    document.getElementById('btn-settings-save').disabled = cAttached || !coordinatorSettingsDirty;
+    document.getElementById('settings-save-status').textContent = cAttached ? 'Attached' : (coordinatorSettingsDirty ? 'Unsaved changes' : 'Saved');
 
     const stripText = document.getElementById('home-strip-text');
     const copyLan = document.getElementById('btn-copy-lan');
     if (cRun) {
-      stripText.textContent = `${c.mtls_url || c.mtls_addr}  (CA ${(c.ca_fingerprint || '').slice(0, 14)})`;
+      stripText.textContent = c.mtls_url || c.mtls_addr || 'Endpoint active';
       copyLan.hidden = false;
       copyLan.dataset.copy = c.mtls_url || c.mtls_addr || '';
     } else {
-      stripText.textContent = 'Coordinator stopped. Start it to expose a local endpoint.';
+      stripText.textContent = 'Endpoint inactive';
       copyLan.hidden = true;
     }
+
+    const lanIPs = Array.from(new Set((s.lan_ips || []).filter((ip) => ip && ip !== '127.0.0.1')));
+    let primaryIP = s.primary_lan_ip || '';
+    if (!lanIPs.includes(primaryIP)) primaryIP = '';
+    try {
+      const mtlsHost = new URL(c.mtls_url || '').hostname;
+      if (lanIPs.includes(mtlsHost)) primaryIP = mtlsHost;
+    } catch {}
+    if (!primaryIP && lanIPs.includes(window.location.hostname)) primaryIP = window.location.hostname;
+    if (!primaryIP) primaryIP = lanIPs[0] || '127.0.0.1';
+    const moreIPs = lanIPs.filter((ip) => ip !== primaryIP);
+    document.getElementById('home-ips').textContent = primaryIP;
+    document.getElementById('home-ips-more-wrap').hidden = moreIPs.length === 0;
+    document.getElementById('home-ips-more-summary').textContent = `+${moreIPs.length} more`;
+    document.getElementById('home-ips-more').textContent = moreIPs.join(' · ');
+    document.getElementById('home-ips-more-wrap').title = moreIPs.join('\n');
 
     // Worker
     const w = s.worker || {};
@@ -358,14 +388,33 @@
 
     document.getElementById('dot-worker').className = 'dot ' + (wRun ? (wPaused ? 'is-warn' : 'is-ok') : '');
     document.getElementById('lbl-worker').textContent = wRun ? (wPaused ? 'Paused' : wStatus) : (wPaired ? 'Stopped' : 'Unpaired');
-    document.getElementById('home-worker-badge').textContent = wStatus;
-    document.getElementById('home-worker-badge').className = 'status-tag ' + (wRun ? (wPaused ? 'status-warn' : 'status-ok') : '');
+    const visibleWorkerStatus = wRun ? (wPaused ? 'Paused' : wStatus) : (wPaired ? 'Stopped' : 'Unpaired');
+    const isWorkerBusy = wStatus === 'busy' || Number(w.active_slots || 0) > 0;
+    const workerDotClass = wRun
+      ? (wPaused || isWorkerBusy ? 'status-dot-warn' : (/error|offline|unhealthy|failed/i.test(wStatus) ? 'status-dot-danger' : 'status-dot-ok'))
+      : 'status-dot-neutral';
+    const workerTagClass = wRun ? (wPaused || isWorkerBusy ? 'status-warn' : (/error|offline|unhealthy|failed/i.test(wStatus) ? 'status-danger' : 'status-ok')) : '';
+    document.getElementById('home-worker-dot').className = `status-dot ${workerDotClass}`;
+    document.getElementById('home-hero-worker-dot').className = `status-dot ${workerDotClass}`;
+    document.getElementById('home-hero-worker-text').textContent = visibleWorkerStatus;
+    document.getElementById('home-worker-badge').className = 'status-tag ' + workerTagClass;
+    document.getElementById('worker-hero-status-text').textContent = visibleWorkerStatus;
+    document.getElementById('worker-hero-status').className = 'status-tag ' + workerTagClass;
+    document.getElementById('worker-hero-dot').className = `status-dot ${workerDotClass}`;
     document.getElementById('home-worker-id').textContent = wPaired ? w.config.worker_id : 'Not paired';
     document.getElementById('home-worker-gpu').textContent = (w.config && w.config.consent && w.config.consent.gpu_policy) || 'idle_only';
     const idleInfo = w.live_status && w.live_status.idle;
     document.getElementById('home-worker-idle').textContent = idleInfo
       ? `${idleInfo.is_idle ? 'idle' : 'active'} (${idleInfo.idle_seconds || 0}s, ${idleInfo.source || 'local'})`
       : '-';
+
+    const consent = (w.config && w.config.consent) || {};
+    const cacheMB = Number(consent.disk_cache_quota_mb || 10240);
+    const cacheLabel = cacheMB >= 1024 ? `${(cacheMB / 1024).toFixed(cacheMB % 1024 ? 1 : 0)} GiB` : `${cacheMB} MB`;
+    document.getElementById('worker-kpi-idle').textContent = `${consent.idle_threshold_sec || 300}s`;
+    document.getElementById('worker-kpi-alloc').textContent = `${consent.cpu_percent_cap || 50}% · ${consent.gpu_policy || 'idle_only'}`;
+    document.getElementById('worker-kpi-storage').textContent = cacheLabel;
+    document.getElementById('worker-kpi-consent').textContent = consent.opted_in ? (consent.paused ? 'Paused' : 'Opted in') : 'Opted out';
 
     document.getElementById('home-worker-auto').checked = !!w.auto_start;
     document.getElementById('home-worker-optin').checked = !!(w.config && w.config.consent && w.config.consent.opted_in);
@@ -439,6 +488,26 @@
     }
   }
 
+  function renderAssignmentModel() {
+    if (lastAssignmentModel && window.ColumbinaAssignmentView) {
+      window.ColumbinaAssignmentView.render(lastAssignmentModel, esc, { filter: workerFilter, sort: workerSort });
+    }
+  }
+
+  function updateWorkerFilterCounts(workers) {
+    const totals = { all: workers.length, busy: 0, ready: 0, paused: 0, offline: 0 };
+    workers.forEach((worker) => {
+      if (window.ColumbinaAssignmentView.workerMatches(worker, 'busy')) totals.busy++;
+      if (window.ColumbinaAssignmentView.workerMatches(worker, 'ready')) totals.ready++;
+      if (window.ColumbinaAssignmentView.workerMatches(worker, 'paused')) totals.paused++;
+      if (window.ColumbinaAssignmentView.workerMatches(worker, 'offline')) totals.offline++;
+    });
+    Object.entries(totals).forEach(([key, value]) => {
+      const el = document.getElementById(`filter-count-${key}`);
+      if (el) el.textContent = String(value);
+    });
+  }
+
   async function refreshCluster() {
     const [status, workers, jobs, services, audit] = await Promise.all([
       api('/api/app/coord/status'),
@@ -453,34 +522,40 @@
       try { return [job.id, await api('/api/app/coord/jobs/' + encodeURIComponent(job.id))]; }
       catch { return [job.id, null]; }
     }));
-    if (window.ColumbinaAssignmentMap && window.ColumbinaAssignmentView) {
-      const model = window.ColumbinaAssignmentMap.build(jList, wList, Object.fromEntries(leaseDetails), status.jobs_queued ?? 0);
-      window.ColumbinaAssignmentView.render(model, esc);
-    }
-    document.getElementById('m-workers-total').textContent = status.workers_total ?? 0;
-    document.getElementById('m-workers-sub').textContent = `${status.workers_idle ?? 0} idle, ${status.workers_busy ?? 0} busy, ${status.workers_paused ?? 0} paused · slots ${status.worker_slots_used ?? 0}/${status.worker_slots_total ?? 0}`;
     const familyRollups = status.family_queue_rollups || {};
-    document.getElementById('family-queue-rollups').textContent = Object.keys(familyRollups).sort().map((family) => {
-      const counts = familyRollups[family];
-      return `${family}: ${counts.running ?? 0} running, ${counts.waiting ?? 0} waiting, ${counts.publishing ?? 0} publishing`;
-    }).join(' · ') || 'No family queue activity';
+    lastAssignmentModel = window.ColumbinaAssignmentMap.build(jList, wList, Object.fromEntries(leaseDetails), status.jobs_queued ?? 0, familyRollups);
+    renderAssignmentModel();
+    updateWorkerFilterCounts(wList);
+    document.getElementById('m-workers-total').textContent = status.workers_total ?? 0;
+    const publishingTotal = Object.values(familyRollups).reduce((sum, counts) => sum + Number(counts.publishing || 0), 0);
+    document.getElementById('m-jobs-publishing').textContent = publishingTotal;
     document.getElementById('m-jobs-queued').textContent = status.jobs_queued ?? 0;
-    document.getElementById('m-jobs-running').textContent = `${status.jobs_running ?? 0} leased or running`;
-    document.getElementById('m-jobs-completed').textContent = status.jobs_completed ?? 0;
-    document.getElementById('m-jobs-failed').textContent = `${status.jobs_failed ?? 0} failed`;
-    document.getElementById('m-retention').textContent = `${status.retention_days ?? 14}d`;
+    document.getElementById('m-jobs-running').textContent = Math.max(0, Number(status.jobs_running || 0) - publishingTotal);
+    document.getElementById('m-slots-in-use').textContent = `${status.worker_slots_used ?? 0} / ${status.worker_slots_total ?? 0}`;
+    const stamp = Date.parse(status.server_time || '');
+    const elapsed = Number.isFinite(stamp) ? Math.max(0, Math.round((Date.now() - stamp) / 1000)) : 0;
+    document.getElementById('cluster-updated-at').textContent = elapsed < 2 ? 'Updated just now' : `Updated ${elapsed}s ago`;
     document.getElementById('home-m-workers').textContent = status.workers_total ?? 0;
     document.getElementById('home-m-idle').textContent = status.workers_idle ?? 0;
     document.getElementById('home-m-jobs').textContent = (status.jobs_queued ?? 0) + (status.jobs_running ?? 0);
     document.getElementById('home-m-retention').textContent = `${status.retention_days ?? 14}d`;
-    if (status.execution_policy) {
-      document.getElementById('home-coord-policy').textContent = `${status.execution_policy} (${status.remote_fallback_sec ?? 15}s, local ${status.local_worker_enabled ? 'on' : 'off'})`;
+    document.getElementById('cluster-summary-line').textContent = `${status.workers_total ?? 0} workers · ${status.jobs_completed ?? 0} completed · ${status.jobs_failed ?? 0} failed · logs ${status.retention_days ?? 14}d`;
+    if (appState && appState.coordinator && appState.coordinator.attached && status.execution_policy) {
+      const coordForm = document.getElementById('form-coord-config');
+      coordForm.execution_policy.value = status.execution_policy;
+      coordForm.remote_fallback_sec.value = status.remote_fallback_sec ?? 15;
+      coordForm.local_worker_enabled.checked = !!status.local_worker_enabled;
     }
 
-    const banner = document.getElementById('outage-banner');
     const warns = status.single_replica_warnings || [];
-    banner.hidden = warns.length === 0;
-    banner.textContent = warns.map((w) => w.warning_message).join(' | ');
+    document.getElementById('cluster-warning').textContent = warns.length
+      ? `${warns.length} service alert${warns.length === 1 ? '' : 's'} · ${warns.map((item) => item.warning_message).join(' · ')}`
+      : '';
+    document.getElementById('outage-banner').hidden = true;
+    if (coordinatorSettingsDirty) {
+      const saveStatus = document.getElementById('settings-save-status');
+      if (saveStatus) saveStatus.textContent = 'Unsaved changes';
+    }
 
     const wtb = document.getElementById('workers-tbody');
     const isHostOverloaded = (w) => {
@@ -514,7 +589,7 @@
       <td class="mono">${w.idle && w.idle.is_idle ? 'idle' : 'active'} (${(w.idle && w.idle.idle_seconds) || 0}s)</td>
       <td>${w.status === 'revoked' ? '<span class="hint">revoked</span>' : `<button type="button" class="btn btn-danger btn-sm" data-revoke="${esc(w.id)}" data-name="${esc(w.name)}">Revoke</button>`}</td>
     </tr>`;
-    }).join('') : '<tr><td colspan="6" class="empty">No paired workers yet. Generate a pairing token to connect a LAN PC.</td></tr>';
+    }).join('') : '<tr><td colspan="6" class="empty">No paired workers.</td></tr>';
     wtb.querySelectorAll('[data-revoke]').forEach((btn) => {
       btn.addEventListener('click', () => {
         askConfirm('Revoke worker certificate?', `Revoking ${btn.dataset.name} immediately invalidates its mTLS certificate.`, async () => {
@@ -534,7 +609,7 @@
       <td class="mono">${j.active_lease_id ? '#' + esc(j.active_lease_id) : '-'}</td>
       <td class="mono">${esc(j.attempt_count)} / ${esc(j.max_retries + 1)}</td>
       <td><button type="button" class="btn btn-secondary btn-sm" data-inspect="${esc(j.id)}">Inspect</button></td>
-    </tr>`).join('') : '<tr><td colspan="6" class="empty">No jobs submitted yet. Use Submit Job to enqueue a batch run.</td></tr>';
+    </tr>`).join('') : '<tr><td colspan="6" class="empty">No jobs.</td></tr>';
     jtb.querySelectorAll('[data-inspect]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const detail = await api('/api/app/coord/jobs/' + encodeURIComponent(btn.dataset.inspect));
@@ -551,7 +626,7 @@
       <td class="mono">${esc(sv.healthy_replicas)}</td>
       <td class="mono">${esc(sv.draining_replicas)}</td>
       <td>${sv.single_replica_warning ? `<span class="status-tag status-warn">Outage Risk</span> ${esc(sv.warning_message)}` : '<span class="status-tag status-ok">Redundant</span>'}</td>
-    </tr>`).join('') : '<tr><td colspan="5" class="empty">No live services enabled. Services stay off by default.</td></tr>';
+    </tr>`).join('') : '<tr><td colspan="5" class="empty">No live services.</td></tr>';
 
     const atb = document.getElementById('audit-tbody');
     const aList = audit.events || [];
@@ -592,7 +667,27 @@
   document.querySelectorAll('.nav-item').forEach((btn) => {
     btn.addEventListener('click', () => switchTab(btn.dataset.tab));
   });
+  document.querySelector('.brand').addEventListener('click', (event) => { event.preventDefault(); switchTab('home'); });
+  document.getElementById('footer-context-link').addEventListener('click', (event) => switchTab(event.currentTarget.dataset.tab));
+  document.getElementById('footer-runboot').addEventListener('click', () => switchTab('settings'));
+  document.getElementById('btn-refresh').addEventListener('click', refresh);
+  document.getElementById('btn-cluster-refresh').addEventListener('click', refreshCluster);
   document.getElementById('btn-worker-go-pair').addEventListener('click', () => switchTab('worker'));
+
+  document.querySelectorAll('[data-worker-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      workerFilter = btn.dataset.workerFilter;
+      document.querySelectorAll('[data-worker-filter]').forEach((item) => item.classList.toggle('is-active', item === btn));
+      renderAssignmentModel();
+    });
+  });
+  document.querySelectorAll('[data-worker-sort]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      workerSort = btn.dataset.workerSort;
+      document.querySelectorAll('[data-worker-sort]').forEach((item) => item.classList.toggle('is-active', item === btn));
+      renderAssignmentModel();
+    });
+  });
 
   // Autostart toggles
   document.getElementById('home-autostart').addEventListener('change', (e) => toggleAutostart(e.target.checked));
@@ -708,7 +803,7 @@
         })
       });
       formsInitialized = false;
-      showToast('Paired. Enable opt-in below and start the worker.');
+      showToast('Paired.');
       refresh();
     } catch (err) { showToast('Pair failed: ' + err.message, true); }
   });
@@ -767,10 +862,24 @@
           shared_mounts: linesToMap(fd.get('shared_mounts'), false)
         })
       });
+      coordinatorSettingsDirty = false;
+      document.getElementById('settings-save-status').textContent = 'Saved';
+      document.getElementById('btn-settings-save').disabled = true;
       showToast('Coordinator configuration saved.');
       refresh();
     } catch (err) { showToast('Save failed: ' + err.message, true); }
   });
+
+  const coordinatorForm = document.getElementById('form-coord-config');
+  const setCoordinatorSettingsDirty = (dirty) => {
+    coordinatorSettingsDirty = !!dirty;
+    const attached = !!(appState && appState.coordinator && appState.coordinator.attached);
+    document.getElementById('btn-settings-save').disabled = attached || !coordinatorSettingsDirty;
+    document.getElementById('settings-save-status').textContent = attached ? 'Attached' : (coordinatorSettingsDirty ? 'Unsaved changes' : 'Saved');
+  };
+  coordinatorForm.addEventListener('input', () => setCoordinatorSettingsDirty(true));
+  coordinatorForm.addEventListener('change', () => setCoordinatorSettingsDirty(true));
+  document.getElementById('btn-settings-save').addEventListener('click', () => coordinatorForm.requestSubmit());
 
   // Pair Token dialog
   const dlgPair = document.getElementById('dlg-pair');
@@ -802,7 +911,7 @@
       const coordURL = (appState && appState.coordinator && appState.coordinator.mtls_url) || 'https://<main-pc-ip>:8443';
       const box = document.getElementById('pair-token-out');
       box.hidden = false;
-      box.textContent = `Token: ${res.token}\nExpires: ${res.expires_at}\nCoordinator URL: ${coordURL}\n\nEnter this token in the Worker & Consent tab on the worker PC.`;
+      box.textContent = `Token: ${res.token}\nExpires: ${res.expires_at}\nCoordinator URL: ${coordURL}`;
     } catch (err) { showToast(err.message, true); }
   });
 
@@ -857,7 +966,7 @@
       const st = await api('/api/app/update/check', { method: 'POST' });
       renderUpdateState(st);
       if (st.update_available) {
-        showToast(`Update ${st.latest_version} is available.`);
+        showToast('A new update is available.');
       } else {
         showToast('Columbina is up to date.');
       }
@@ -889,10 +998,9 @@
   }
 
   document.getElementById('btn-update-apply').addEventListener('click', () => {
-    const latest = (appState && appState.update && appState.update.latest_version) || 'the latest release';
     askConfirm(
       'Update and restart Columbina?',
-      `Download ${latest}, verify SHA-256, replace the local executable, and restart. Active local jobs will stop cleanly.`,
+      'Verify and install the available update, then restart Columbina. Active local jobs will stop cleanly.',
       async () => {
         isRestarting = true;
         renderUpdateState(Object.assign({}, (appState && appState.update) || {}, {
@@ -903,7 +1011,7 @@
           const res = await api('/api/app/update/apply', { method: 'POST' });
           renderUpdateState(Object.assign({}, (appState && appState.update) || {}, {
             status: 'restarting',
-            message: `Updated to ${res.target_version || latest}. Restarting...`
+            message: 'Update installed. Restarting...'
           }));
           showToast('Update verified. Restarting Columbina...');
           waitForRestartAndReload(res.target_version);
@@ -925,9 +1033,11 @@
     try { const r = await api('/api/app/coord/admin/prune', { method: 'POST' }); showToast(`Pruned ${r.deleted} expired log row(s).`); }
     catch (err) { showToast(err.message, true); }
   });
-  document.getElementById('btn-quit').addEventListener('click', async () => {
-    try { await api('/api/app/quit', { method: 'POST' }); showToast('Columbina is shutting down.'); }
-    catch (err) { showToast(err.message, true); }
+  document.getElementById('btn-quit').addEventListener('click', () => {
+    askConfirm('Quit Columbina?', 'The app and its local worker will shut down.', async () => {
+      await api('/api/app/quit', { method: 'POST' });
+      showToast('Columbina is shutting down.');
+    });
   });
 
   refresh();

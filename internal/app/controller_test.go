@@ -815,3 +815,64 @@ func putJSON(t *testing.T, url string, body any) {
 		t.Fatalf("PUT %s status=%d body=%s", url, resp.StatusCode, string(raw))
 	}
 }
+
+func TestCoordinatorAttachProxiesDashboardRequestsAndReportsAttachedState(t *testing.T) {
+	admin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/status" {
+			http.Error(w, "unexpected path: "+r.URL.Path, http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"project":"Columbina","workers_total":2,"ca_fingerprint":"test-fingerprint"}`)
+	}))
+	defer admin.Close()
+
+	ctrl := NewController(Options{DataDir: t.TempDir(), CoordinatorAdminURL: admin.URL, CoordinatorMTLSURL: "https://192.0.2.99:8443"})
+	handler := ctrl.Handler()
+
+	proxyReq := httptest.NewRequest(http.MethodGet, "/api/app/coord/status?view=fleet", nil)
+	proxyRec := httptest.NewRecorder()
+	handler.ServeHTTP(proxyRec, proxyReq)
+	if proxyRec.Code != http.StatusOK || !strings.Contains(proxyRec.Body.String(), `"workers_total":2`) {
+		t.Fatalf("attached coordinator proxy returned code=%d body=%s", proxyRec.Code, proxyRec.Body.String())
+	}
+
+	stateReq := httptest.NewRequest(http.MethodGet, "/api/app/state", nil)
+	stateRec := httptest.NewRecorder()
+	handler.ServeHTTP(stateRec, stateReq)
+	var state map[string]any
+	if err := json.Unmarshal(stateRec.Body.Bytes(), &state); err != nil {
+		t.Fatal(err)
+	}
+	coord := state["coordinator"].(map[string]any)
+	if coord["running"] != true || coord["attached"] != true || coord["admin_addr"] != strings.TrimPrefix(admin.URL, "http://") ||
+		coord["mtls_url"] != "https://192.0.2.99:8443" || coord["ca_fingerprint"] != "test-fingerprint" {
+		t.Fatalf("unexpected attached coordinator state: %+v", coord)
+	}
+
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/app/coordinator/start"},
+		{http.MethodPost, "/api/app/coordinator/stop"},
+		{http.MethodPut, "/api/app/coordinator/config"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(`{}`))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusConflict {
+			t.Errorf("%s %s returned HTTP %d, want %d", tc.method, tc.path, rec.Code, http.StatusConflict)
+		}
+	}
+}
+
+func TestCoordinatorAttachRejectsNonLoopbackAdminURL(t *testing.T) {
+	ctrl := NewController(Options{DataDir: t.TempDir(), CoordinatorAdminURL: "http://192.0.2.99:8080"})
+	req := httptest.NewRequest(http.MethodGet, "/api/app/coord/status", nil)
+	rec := httptest.NewRecorder()
+	ctrl.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("non-loopback attached coordinator URL returned HTTP %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+}

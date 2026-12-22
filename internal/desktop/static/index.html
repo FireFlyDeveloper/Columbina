@@ -15,108 +15,61 @@
   <div class="app-shell">
     <div class="sidebar-backdrop" id="sidebar-backdrop" hidden></div>
 
-    <aside class="sidebar" id="app-sidebar" aria-label="Application navigation">
-      <div class="sidebar-head">
-        <div class="brand">
-          <svg class="brand-mark" viewBox="0 0 256 256" width="32" height="32" aria-hidden="true">
-            <rect x="8" y="8" width="240" height="240" rx="56" fill="#3459c7"/>
-            <path d="M 173.2 82.8 A 64 64 0 1 0 173.2 173.2" fill="none" stroke="#fcfcfd" stroke-width="28" stroke-linecap="round"/>
-            <circle cx="128" cy="128" r="20" fill="#fcfcfd"/>
-          </svg>
-          <div class="brand-copy">
-            <span class="brand-name">Columbina</span>
-            <span class="tag-mono" id="app-version">Desktop</span>
-          </div>
-        </div>
-        <button type="button" class="icon-btn drawer-close" id="btn-drawer-close" aria-label="Close navigation">
-          <svg class="ph-icon" viewBox="0 0 256 256" aria-hidden="true"><path d="M204.24,195.76a6,6,0,1,1-8.48,8.48L128,136.49,60.24,204.24a6,6,0,0,1-8.48-8.48L119.51,128,51.76,60.24a6,6,0,0,1,8.48-8.48L128,119.51l67.76-67.75a6,6,0,0,1,8.48,8.48L136.49,128Z"/></svg>
-        </button>
-      </div>
-
+    <aside class="sidebar topbar" id="app-sidebar" aria-label="Application navigation">
+      <a class="brand" href="#home" aria-label="Columbina home" data-tab="home">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true"><path d="M24.5 9.5a11 11 0 1 0 0 13" fill="none" stroke="currentColor" stroke-width="3.5" stroke-linecap="square"/><circle cx="16" cy="16" r="3" fill="currentColor"/></svg>
+        <span class="brand-name">Columbina</span>
+      </a>
       <nav class="nav-list" aria-label="Primary navigation">
-        <button type="button" class="nav-item is-active" data-tab="home" aria-current="page">
-          <svg class="ph-icon" viewBox="0 0 256 256" aria-hidden="true"><path d="M217.9,110.1l-80-80a14,14,0,0,0-19.8,0l-80,80A13.92,13.92,0,0,0,34,120v96a6,6,0,0,0,6,6h64a6,6,0,0,0,6-6V158h36v58a6,6,0,0,0,6,6h64a6,6,0,0,0,6-6V120A13.92,13.92,0,0,0,217.9,110.1ZM210,210H158V152a6,6,0,0,0-6-6H104a6,6,0,0,0-6,6v58H46V120a2,2,0,0,1,.58-1.42l80-80a2,2,0,0,1,2.84,0l80,80A2,2,0,0,1,210,120Z"/></svg>
-          <span>Home</span>
-        </button>
-        <button type="button" class="nav-item" data-tab="cluster">
-          <svg class="ph-icon" viewBox="0 0 256 256" aria-hidden="true"><path d="M208,138H48a14,14,0,0,0-14,14v48a14,14,0,0,0,14,14H208a14,14,0,0,0,14-14V152A14,14,0,0,0,208,138Zm2,62a2,2,0,0,1-2,2H48a2,2,0,0,1-2-2V152a2,2,0,0,1,2-2H208a2,2,0,0,1,2,2ZM208,42H48A14,14,0,0,0,34,56v48a14,14,0,0,0,14,14H208a14,14,0,0,0,14-14V56A14,14,0,0,0,208,42Zm2,62a2,2,0,0,1-2,2H48a2,2,0,0,1-2-2V56a2,2,0,0,1,2-2H208a2,2,0,0,1,2,2ZM190,80a10,10,0,1,1-10-10A10,10,0,0,1,190,80Zm0,96a10,10,0,1,1-10-10A10,10,0,0,1,190,176Z"/></svg>
-          <span>Cluster &amp; Jobs</span>
-        </button>
-        <button type="button" class="nav-item" data-tab="worker">
-          <svg class="ph-icon" viewBox="0 0 256 256" aria-hidden="true"><path d="M152,98H104a6,6,0,0,0-6,6v48a6,6,0,0,0,6,6h48a6,6,0,0,0,6-6V104A6,6,0,0,0,152,98Zm-6,48H110V110h36Zm86,0H214V110h18a6,6,0,0,0,0-12H214V56a14,14,0,0,0-14-14H158V24a6,6,0,0,0-12,0V42H110V24a6,6,0,0,0-12,0V42H56A14,14,0,0,0,42,56V98H24a6,6,0,0,0,0,12H42v36H24a6,6,0,0,0,0,12H42v42a14,14,0,0,0,14,14H98v18a6,6,0,0,0,12,0V214h36v18a6,6,0,0,0,12,0V214h42a14,14,0,0,0,14-14V158h18a6,6,0,0,0,0-12Zm-30,54a2,2,0,0,1-2,2H56a2,2,0,0,1-2-2V56a2,2,0,0,1,2-2H200a2,2,0,0,1,2,2Z"/></svg>
-          <span>Worker &amp; Consent</span>
-        </button>
-        <button type="button" class="nav-item" data-tab="settings">
-          <svg class="ph-icon" viewBox="0 0 256 256" aria-hidden="true"><path d="M40,86H74.6a30,30,0,0,0,58.8,0H216a6,6,0,0,0,0-12H133.4a30,30,0,0,0-58.8,0H40a6,6,0,0,0,0,12Zm64-24A18,18,0,1,1,86,80,18,18,0,0,1,104,62ZM216,170H197.4a30,30,0,0,0-58.8,0H40a6,6,0,0,0,0,12h98.6a30,30,0,0,0,58.8,0H216a6,6,0,0,0,0-12Zm-48,24a18,18,0,1,1,18-18A18,18,0,0,1,168,194Z"/></svg>
-          <span>Settings &amp; Startup</span>
-        </button>
+        <button type="button" class="nav-item is-active" data-tab="home" aria-label="Home" title="Home" aria-current="page"><svg class="ph-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 11 9-8 9 8v10h-6v-6H9v6H3z"/></svg><span>Home</span></button>
+        <button type="button" class="nav-item" data-tab="cluster" aria-label="Cluster &amp; Jobs" title="Cluster &amp; Jobs"><svg class="ph-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h18v6H3zM3 14h18v6H3z"/><circle cx="17" cy="7" r="1"/><circle cx="7" cy="17" r="1"/></svg><span>Cluster &amp; Jobs</span></button>
+        <button type="button" class="nav-item" data-tab="worker" aria-label="Worker &amp; Consent" title="Worker &amp; Consent"><svg class="ph-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="1"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></svg><span>Worker &amp; Consent</span></button>
+        <button type="button" class="nav-item" data-tab="settings" aria-label="Settings &amp; Startup" title="Settings &amp; Startup"><svg class="ph-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></svg><span>Settings &amp; Startup</span></button>
       </nav>
-
-      <div class="sidebar-footer">
-        <button type="button" class="sidebar-update-btn" id="btn-sidebar-update" hidden>
-          <svg class="ph-icon" viewBox="0 0 256 256" aria-hidden="true"><path d="M222,144v64a6,6,0,0,1-6,6H40a6,6,0,0,1-6-6V144a6,6,0,0,1,12,0v58H210V144a6,6,0,0,1,12,0Zm-98.24,4.24a6,6,0,0,0,8.48,0l40-40a6,6,0,0,0-8.48-8.48L134,129.51V32a6,6,0,0,0-12,0v97.51L92.24,99.76a6,6,0,0,0-8.48,8.48Z"/></svg>
-          <span id="sidebar-update-label">Update available</span>
+      <div class="rail-utility topbar-actions">
+        <button type="button" class="icon-btn topbar-icon" id="btn-refresh" aria-label="Refresh live data" title="Refresh live data"><svg class="ph-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14-5L4 8m0-5v5h5M4 13a8 8 0 0 0 14 5l2-2m0 5v-5h-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"/></svg></button>
+        <button type="button" class="icon-btn topbar-icon" id="btn-theme" aria-label="Toggle color theme" title="Toggle color theme">
+          <svg class="ph-icon theme-icon" id="theme-icon-system" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="14" rx="1" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 21h8m-4-3v3" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+          <svg class="ph-icon theme-icon" id="theme-icon-light" viewBox="0 0 24 24" aria-hidden="true" hidden><circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+          <svg class="ph-icon theme-icon" id="theme-icon-dark" viewBox="0 0 24 24" aria-hidden="true" hidden><path d="M20 15.5A8.5 8.5 0 0 1 8.5 4 8.5 8.5 0 1 0 20 15.5Z" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+          <span id="theme-label" hidden>Dark</span>
         </button>
-
-        <div class="daemon-dock" aria-label="Local daemon status">
-          <div class="status-row">
-            <span class="dot" id="dot-coord" aria-hidden="true"></span>
-            <span class="status-label">Coordinator</span>
-            <strong class="status-value mono" id="lbl-coord">Stopped</strong>
-          </div>
-          <div class="status-row">
-            <span class="dot" id="dot-worker" aria-hidden="true"></span>
-            <span class="status-label">Worker</span>
-            <strong class="status-value mono" id="lbl-worker">Stopped</strong>
-          </div>
-        </div>
-
-        <label class="switch-control" title="Launch Columbina automatically at login or boot">
-          <span class="switch-text">Run on Boot</span>
-          <input type="checkbox" class="switch-input" id="home-autostart">
-          <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
-        </label>
-
-        <div class="rail-utility">
-          <button type="button" class="btn btn-outline btn-sm utility-btn" id="btn-theme" aria-label="Color theme: System. Click to change.">
-            <svg class="ph-icon theme-icon" id="theme-icon-system" viewBox="0 0 256 256" aria-hidden="true"><path d="M208,42H48A22,22,0,0,0,26,64V176a22,22,0,0,0,22,22H208a22,22,0,0,0,22-22V64A22,22,0,0,0,208,42Zm10,134a10,10,0,0,1-10,10H48a10,10,0,0,1-10-10V64A10,10,0,0,1,48,54H208a10,10,0,0,1,10,10Zm-52,48a6,6,0,0,1-6,6H96a6,6,0,0,1,0-12h64A6,6,0,0,1,166,224Z"/></svg>
-            <svg class="ph-icon theme-icon" id="theme-icon-light" viewBox="0 0 256 256" aria-hidden="true" hidden><path d="M122,40V16a6,6,0,0,1,12,0V40a6,6,0,0,1-12,0Zm68,88a62,62,0,1,1-62-62A62.07,62.07,0,0,1,190,128Zm-12,0a50,50,0,1,0-50,50A50.06,50.06,0,0,0,178,128ZM59.76,68.24a6,6,0,1,0,8.48-8.48l-16-16a6,6,0,0,0-8.48,8.48Zm0,119.52-16,16a6,6,0,1,0,8.48,8.48l16-16a6,6,0,1,0-8.48-8.48ZM192,70a6,6,0,0,0,4.24-1.76l16-16a6,6,0,0,0-8.48-8.48l-16,16A6,6,0,0,0,192,70Zm4.24,117.76a6,6,0,0,0-8.48,8.48l16,16a6,6,0,0,0,8.48-8.48ZM46,128a6,6,0,0,0-6-6H16a6,6,0,0,0,0,12H40A6,6,0,0,0,46,128Zm82,82a6,6,0,0,0-6,6v24a6,6,0,0,0,12,0V216A6,6,0,0,0,128,210Zm112-88H216a6,6,0,0,0,0,12h24a6,6,0,0,0,0-12Z"/></svg>
-            <svg class="ph-icon theme-icon" id="theme-icon-dark" viewBox="0 0 256 256" aria-hidden="true" hidden><path d="M232.13,143.64a6,6,0,0,0-6-1.49A90.07,90.07,0,0,1,113.86,29.85a6,6,0,0,0-7.49-7.48A102.88,102.88,0,0,0,54.48,58.68,102,102,0,0,0,197.32,201.52a102.88,102.88,0,0,0,36.31-51.89A6,6,0,0,0,232.13,143.64Zm-42,48.29a90,90,0,0,1-126-126A90.9,90.9,0,0,1,99.65,37.66,102.06,102.06,0,0,0,218.34,156.35,90.9,90.9,0,0,1,190.1,191.93Z"/></svg>
-            <span id="theme-label">System</span>
-          </button>
-          <button type="button" class="btn btn-outline btn-sm utility-btn" id="btn-quit">
-            <svg class="ph-icon" viewBox="0 0 256 256" aria-hidden="true"><path d="M122,128V48a6,6,0,0,1,12,0v80a6,6,0,0,1-12,0Zm57.28-77A6,6,0,0,0,172.72,61C196.41,76.47,210,100.88,210,128a82,82,0,0,1-164,0c0-27.12,13.59-51.53,37.28-67A6,6,0,0,0,76.72,51C49.57,68.68,34,96.75,34,128a94,94,0,0,0,188,0C222,96.75,206.43,68.68,179.28,51Z"/></svg>
-            <span>Quit</span>
-          </button>
-        </div>
+        <button type="button" class="icon-btn topbar-icon" id="btn-quit" aria-label="Quit Columbina" title="Quit Columbina"><svg class="ph-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2v10m5.7-7.7A9 9 0 1 1 6.3 4.3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"/></svg></button>
       </div>
+      <div class="legacy-status" hidden aria-hidden="true"><span id="dot-coord"></span><span id="lbl-coord"></span><span id="dot-worker"></span><span id="lbl-worker"></span><input type="checkbox" id="home-autostart"></div>
     </aside>
 
     <div class="workspace" id="workspace">
       <header class="workspace-header">
-        <div class="header-left">
-          <button type="button" class="icon-btn drawer-open" id="btn-drawer-open" aria-label="Open navigation" aria-expanded="false" aria-controls="app-sidebar">
-            <svg class="ph-icon" viewBox="0 0 256 256" aria-hidden="true"><path d="M222,128a6,6,0,0,1-6,6H40a6,6,0,0,1,0-12H216A6,6,0,0,1,222,128ZM40,70H216a6,6,0,0,0,0-12H40a6,6,0,0,0,0,12ZM216,186H40a6,6,0,0,0,0,12H216a6,6,0,0,0,0-12Z"/></svg>
-          </button>
-          <div class="header-titles">
-            <h1 class="page-title" id="page-title">Home</h1>
-            <p class="page-subtitle" id="page-subtitle">Manage local coordinator, idle worker consent, and boot startup.</p>
-          </div>
-        </div>
+        <div class="header-left"><div class="header-titles"><h1 class="page-title" id="page-title">Home</h1><p class="page-subtitle" id="page-subtitle" hidden></p></div></div>
         <div class="header-actions">
-          <span class="tag-mono host-tag" id="host-badge">Loading...</span>
-          <button type="button" class="btn btn-warn btn-sm" id="btn-top-pause" hidden>
-            <svg class="ph-icon" viewBox="0 0 256 256" aria-hidden="true"><path d="M200,34H160a14,14,0,0,0-14,14V208a14,14,0,0,0,14,14h40a14,14,0,0,0,14-14V48A14,14,0,0,0,200,34Zm2,174a2,2,0,0,1-2,2H160a2,2,0,0,1-2-2V48a2,2,0,0,1,2-2h40a2,2,0,0,1,2,2ZM96,34H56A14,14,0,0,0,42,48V208a14,14,0,0,0,14,14H96a14,14,0,0,0,14-14V48A14,14,0,0,0,96,34Zm2,174a2,2,0,0,1-2,2H56a2,2,0,0,1-2-2V48a2,2,0,0,1,2-2H96a2,2,0,0,1,2,2Z"/></svg>
-            <span>Pause Now</span>
-          </button>
-          <button type="button" class="btn btn-ok btn-sm" id="btn-top-resume" hidden>
-            <svg class="ph-icon" viewBox="0 0 256 256" aria-hidden="true"><path d="M231.36,116.19,87.28,28.06a14,14,0,0,0-14.18-.27A13.69,13.69,0,0,0,66,39.87V216.13a13.69,13.69,0,0,0,7.1,12.08,14,14,0,0,0,14.18-.27l144.08-88.13a13.82,13.82,0,0,0,0-23.62Zm-6.26,13.38L81,217.7a2,2,0,0,1-2.06,0,1.78,1.78,0,0,1-1-1.61V39.87a1.78,1.78,0,0,1,1-1.61A2.06,2.06,0,0,1,80,38a2,2,0,0,1,1,.31L225.1,126.43a1.82,1.82,0,0,1,0,3.14Z"/></svg>
-            <span>Resume Worker</span>
-          </button>
-          <button type="button" class="btn btn-primary btn-sm" id="btn-nav-pair-token" hidden>
-            <svg class="ph-icon" viewBox="0 0 256 256" aria-hidden="true"><path d="M215.15,40.85A78,78,0,0,0,86.2,121.31l-56.1,56.1a13.94,13.94,0,0,0-4.1,9.9V216a14,14,0,0,0,14,14H72a6,6,0,0,0,6-6V206H96a6,6,0,0,0,6-6V182h18a6,6,0,0,0,4.24-1.76l10.45-10.44A77.59,77.59,0,0,0,160,174h.1A78,78,0,0,0,215.15,40.85ZM226,98.16c-1.12,35.16-30.67,63.8-65.88,63.84a65.93,65.93,0,0,1-24.51-4.67,6,6,0,0,0-6.64,1.26L117.51,170H96a6,6,0,0,0-6,6v18H72a6,6,0,0,0-6,6v18H40a2,2,0,0,1-2-2V187.31a2,2,0,0,1,.58-1.41l58.83-58.83a6,6,0,0,0,1.26-6.64A65.61,65.61,0,0,1,94,95.92C94,60.71,122.68,31.16,157.83,30A66,66,0,0,1,226,98.16ZM190,76a10,10,0,1,1-10-10A10,10,0,0,1,190,76Z"/></svg>
-            <span>Pair Token</span>
-          </button>
+          <div class="hero-action-group" id="home-hero-actions">
+            <span class="status-tag" id="home-coord-badge"><i class="status-dot status-dot-neutral" id="home-hero-coord-dot" aria-hidden="true"></i><span id="home-hero-coord-text">Stopped</span></span><span class="status-tag" id="home-worker-badge"><i class="status-dot status-dot-neutral" id="home-hero-worker-dot" aria-hidden="true"></i><span id="home-hero-worker-text">Unpaired</span></span>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-coord-start">Start Coordinator</button>
+            <button type="button" class="btn btn-outline btn-sm" id="btn-coord-stop" hidden>Stop Coordinator</button>
+            <button type="button" class="btn btn-outline btn-sm" id="btn-worker-go-pair">Pair This PC</button>
+            <button type="button" class="btn btn-outline btn-sm" id="btn-worker-start" hidden>Start Worker</button>
+            <button type="button" class="btn btn-outline btn-sm" id="btn-worker-stop" hidden>Stop Worker</button>
+            <button type="button" class="btn btn-outline btn-sm" id="btn-home-pair-token" hidden>Pair Token</button>
+          </div>
+          <div class="hero-action-group" id="cluster-hero-actions" hidden>
+            <span class="status-tag status-ok" id="cluster-live-status"><i class="status-dot" aria-hidden="true"></i><span id="cluster-live-label">Live</span></span>
+            <button type="button" class="icon-btn topbar-icon" id="btn-cluster-refresh" aria-label="Refresh cluster data" title="Refresh cluster data"><i class="ph-icon ph-arrows-clockwise" aria-hidden="true"></i></button>
+            <button type="button" class="btn btn-outline btn-sm" id="btn-nav-pair-token" hidden>Pair Token</button>
+            <button type="button" class="btn btn-outline btn-sm" id="btn-open-pair">Pair Worker</button>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-open-job">Submit Job</button>
+          </div>
+          <div class="hero-action-group" id="worker-hero-actions" hidden>
+            <span class="status-tag" id="worker-hero-status"><i class="status-dot status-dot-neutral" id="worker-hero-dot" aria-hidden="true"></i><span id="worker-hero-status-text">Unpaired</span></span>
+            <button type="button" class="btn btn-outline btn-sm" id="btn-top-pause" hidden>Pause Now</button>
+            <button type="button" class="btn btn-outline btn-sm" id="btn-top-resume" hidden>Resume</button>
+            <button type="button" class="btn btn-outline btn-sm" id="w-btn-start" hidden>Start Worker</button>
+            <button type="button" class="btn btn-outline btn-sm" id="w-btn-stop" hidden>Stop Worker</button>
+          </div>
+          <div class="hero-action-group" id="settings-hero-actions" hidden>
+            <span class="saved-state" id="settings-save-status">Saved</span>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-settings-save" disabled>Save Changes</button>
+          </div>
         </div>
       </header>
 
@@ -125,531 +78,195 @@
 
         <!-- TAB: HOME -->
         <section class="tab-panel is-active" id="tab-home" aria-label="Home overview">
-          <div class="bezel">
-            <div class="bezel-core action-hub">
-              <div class="action-hub-left">
-                <div class="hub-copy">
-                  <h2 class="hub-title">Local Node Control</h2>
-                  <p class="muted">Start the coordinator on your main PC or pair this workstation as an interruptible LAN worker.</p>
-                </div>
-                <div class="btn-row">
-                  <button type="button" class="btn btn-primary btn-island" id="btn-coord-start">
-                    <span>Start Coordinator</span>
-                    <span class="btn-icon-well" aria-hidden="true">
-                      <svg class="ph-icon" viewBox="0 0 256 256"><path d="M231.36,116.19,87.28,28.06a14,14,0,0,0-14.18-.27A13.69,13.69,0,0,0,66,39.87V216.13a13.69,13.69,0,0,0,7.1,12.08,14,14,0,0,0,14.18-.27l144.08-88.13a13.82,13.82,0,0,0,0-23.62Zm-6.26,13.38L81,217.7a2,2,0,0,1-2.06,0,1.78,1.78,0,0,1-1-1.61V39.87a1.78,1.78,0,0,1,1-1.61A2.06,2.06,0,0,1,80,38a2,2,0,0,1,1,.31L225.1,126.43a1.82,1.82,0,0,1,0,3.14Z"/></svg>
-                    </span>
-                  </button>
-                  <button type="button" class="btn btn-secondary" id="btn-coord-stop" hidden>Stop Coordinator</button>
-                  <button type="button" class="btn btn-outline" id="btn-worker-go-pair">Pair This PC</button>
-                  <button type="button" class="btn btn-outline" id="btn-worker-start" hidden>Start Worker</button>
-                  <button type="button" class="btn btn-secondary" id="btn-worker-stop" hidden>Stop Worker</button>
-                  <button type="button" class="btn btn-outline" id="btn-home-pair-token" hidden>Generate Pair Token</button>
-                </div>
-              </div>
-
-              <div class="endpoint-panel">
-                <span class="field-caption">LAN mTLS endpoint</span>
-                <div class="endpoint-well" id="home-lan-strip">
-                  <code class="mono endpoint-code" id="home-strip-text">Coordinator stopped. Start it to expose a local endpoint.</code>
-                  <button type="button" class="btn btn-primary btn-xs copy-pill" id="btn-copy-lan" hidden>
-                    <svg class="ph-icon" viewBox="0 0 256 256" aria-hidden="true"><path d="M216,34H88a6,6,0,0,0-6,6V82H40a6,6,0,0,0-6,6V216a6,6,0,0,0,6,6H168a6,6,0,0,0,6-6V174h42a6,6,0,0,0,6-6V40A6,6,0,0,0,216,34ZM162,210H46V94H162Zm48-48H174V88a6,6,0,0,0-6-6H94V46H210Z"/></svg>
-                    <span>Copy</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div class="telemetry-strip" id="home-telemetry" data-loading="true" aria-label="Local machine and cluster summary">
-            <div class="tele-cell">
-              <span class="tele-label">Paired workers</span>
-              <strong class="tele-value mono" id="home-m-workers">0</strong>
-            </div>
-            <div class="tele-cell">
-              <span class="tele-label">Idle and ready</span>
-              <strong class="tele-value mono" id="home-m-idle">0</strong>
-            </div>
-            <div class="tele-cell">
-              <span class="tele-label">Active jobs</span>
-              <strong class="tele-value mono" id="home-m-jobs">0</strong>
-            </div>
-            <div class="tele-cell">
-              <span class="tele-label">Log retention</span>
-              <strong class="tele-value mono" id="home-m-retention">14d</strong>
-            </div>
+          <div class="telemetry-strip home-kpis" id="home-telemetry" data-loading="true" aria-label="Coordinator telemetry">
+            <div class="tele-cell"><span class="tele-label">Paired workers</span><strong class="tele-value mono" id="home-m-workers">0</strong></div>
+            <div class="tele-cell"><span class="tele-label">Idle and ready</span><strong class="tele-value mono" id="home-m-idle">0</strong></div>
+            <div class="tele-cell"><span class="tele-label">Active jobs</span><strong class="tele-value mono" id="home-m-jobs">0</strong></div>
+            <div class="tele-cell"><span class="tele-label">Log retention</span><strong class="tele-value mono" id="home-m-retention">14d</strong></div>
+            <div class="tele-cell endpoint-cell"><span class="tele-label">LAN mTLS endpoint</span><div class="endpoint-inline"><code class="mono endpoint-code" id="home-strip-text">Endpoint inactive</code><button type="button" class="icon-btn copy-pill" id="btn-copy-lan" aria-label="Copy mTLS endpoint" title="Copy endpoint" hidden><svg class="ph-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="1" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M16 8V4H4v13h4" fill="none" stroke="currentColor" stroke-width="1.5"/></svg></button></div></div>
           </div>
 
           <div class="role-grid">
-            <article class="bezel">
-              <div class="bezel-core role-card">
-                <div class="card-head">
-                  <h2>Coordinator (Main PC)</h2>
-                  <span class="status-tag" id="home-coord-badge">Stopped</span>
-                </div>
-                <p class="muted">Hosts the local SQLite WAL queue, ECDSA P-256 certificate authority, TLS 1.3 mTLS control plane, and web dashboard.</p>
-                <dl class="kv-list">
-                  <dt>mTLS URL</dt><dd class="mono small-wrap" id="home-coord-url">-</dd>
-                  <dt>CA Fingerprint</dt><dd class="mono small-wrap" id="home-coord-fp">-</dd>
-                  <dt>LAN Address</dt><dd class="mono" id="home-ips">-</dd>
-                  <dt>Routing Policy</dt><dd class="mono" id="home-coord-policy">prefer_remote</dd>
-                </dl>
-                <div class="card-footer">
-                  <label class="check-row">
-                    <input type="checkbox" id="home-coord-auto">
-                    <span>Start Coordinator automatically on boot</span>
-                  </label>
-                </div>
-              </div>
-            </article>
-
-            <article class="bezel">
-              <div class="bezel-core role-card">
-                <div class="card-head">
-                  <h2>Worker (Idle Compute)</h2>
-                  <span class="status-tag" id="home-worker-badge">Unpaired</span>
-                </div>
-                <p class="muted">Shares spare CPU, GPU, and storage while idle. Interactive input or Pause Now always takes precedence.</p>
-                <dl class="kv-list">
-                  <dt>Worker ID</dt><dd class="mono" id="home-worker-id">Not paired</dd>
-                  <dt>Idle State</dt><dd id="home-worker-idle">-</dd>
-                  <dt>GPU Policy</dt><dd class="mono" id="home-worker-gpu">idle_only</dd>
-                </dl>
-                <div class="card-footer card-footer-stack">
-                  <label class="check-row">
-                    <input type="checkbox" id="home-worker-auto">
-                    <span>Start Worker automatically on boot</span>
-                  </label>
-                  <label class="check-row">
-                    <input type="checkbox" id="home-worker-optin">
-                    <span>Opt in to accept idle batch jobs</span>
-                  </label>
-                </div>
-              </div>
-            </article>
+            <section class="role-section" aria-labelledby="home-coordinator-heading">
+              <h2 class="section-heading" id="home-coordinator-heading"><i class="status-dot" id="home-coord-dot" aria-hidden="true"></i>Coordinator</h2>
+              <dl class="kv-list">
+                <dt>mTLS URL</dt><dd class="mono small-wrap" id="home-coord-url">-</dd>
+                <dt>CA fingerprint</dt><dd class="mono small-wrap" id="home-coord-fp">-</dd>
+                <dt>Primary LAN IP</dt><dd class="mono ip-value"><span id="home-ips">-</span><details class="ip-more" id="home-ips-more-wrap" hidden><summary id="home-ips-more-summary">+0 more</summary><div class="ip-more-list mono" id="home-ips-more"></div></details></dd>
+              </dl>
+            </section>
+            <section class="role-section" aria-labelledby="home-worker-heading">
+              <h2 class="section-heading" id="home-worker-heading"><i class="status-dot" id="home-worker-dot" aria-hidden="true"></i>Worker</h2>
+              <dl class="kv-list">
+                <dt>Worker ID</dt><dd class="mono" id="home-worker-id">Not paired</dd>
+                <dt>Idle state</dt><dd id="home-worker-idle">-</dd>
+                <dt>GPU policy</dt><dd class="mono" id="home-worker-gpu">idle_only</dd>
+              </dl>
+            </section>
           </div>
-
-          <div class="machine-bar" aria-label="Host environment details">
-            <span class="tag-mono" id="home-os">-</span>
-            <span class="meta-item">Startup: <strong id="home-boot-method">-</strong></span>
-            <span class="meta-item">Data directory: <code class="mono" id="home-datadir">-</code></span>
-          </div>
+          <div class="legacy-home-controls" hidden aria-hidden="true"><input type="checkbox" id="home-coord-auto"><input type="checkbox" id="home-worker-auto"><input type="checkbox" id="home-worker-optin"></div>
         </section>
 
         <!-- TAB: CLUSTER & JOBS -->
         <section class="tab-panel" id="tab-cluster" aria-label="Cluster and jobs" hidden>
-          <div id="cluster-stopped" class="bezel">
-            <div class="bezel-core empty-state">
-              <div class="empty-emblem" aria-hidden="true">
-                <svg class="ph-icon" viewBox="0 0 256 256"><path d="M208,138H48a14,14,0,0,0-14,14v48a14,14,0,0,0,14,14H208a14,14,0,0,0,14-14V152A14,14,0,0,0,208,138Zm2,62a2,2,0,0,1-2,2H48a2,2,0,0,1-2-2V152a2,2,0,0,1,2-2H208a2,2,0,0,1,2,2ZM208,42H48A14,14,0,0,0,34,56v48a14,14,0,0,0,14,14H208a14,14,0,0,0,14-14V56A14,14,0,0,0,208,42Zm2,62a2,2,0,0,1-2,2H48a2,2,0,0,1-2-2V56a2,2,0,0,1,2-2H208a2,2,0,0,1,2,2ZM190,80a10,10,0,1,1-10-10A10,10,0,0,1,190,80Zm0,96a10,10,0,1,1-10-10A10,10,0,0,1,190,176Z"/></svg>
-              </div>
-              <h2>Coordinator is not running on this PC</h2>
-              <p class="muted">Start the local coordinator to pair workers, submit batch jobs, inspect live services, and verify SQLite backups.</p>
-              <button type="button" class="btn btn-primary btn-island" id="btn-cluster-start-coord">
-                <span>Start Coordinator</span>
-                <span class="btn-icon-well" aria-hidden="true">
-                  <svg class="ph-icon" viewBox="0 0 256 256"><path d="M198,64V168a6,6,0,0,1-12,0V78.48L68.24,196.24a6,6,0,0,1-8.48-8.48L177.52,70H88a6,6,0,0,1,0-12H192A6,6,0,0,1,198,64Z"/></svg>
-                </span>
-              </button>
-            </div>
+          <div id="cluster-stopped" class="empty-state" hidden>
+            <h2>Coordinator stopped</h2>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-cluster-start-coord">Start Coordinator</button>
           </div>
 
           <div id="cluster-running" hidden>
             <div id="outage-banner" class="alert alert-warning" role="alert" hidden></div>
-
-            <div class="cluster-toolbar">
-              <div class="btn-row">
-                <button type="button" class="btn btn-primary btn-island" id="btn-open-pair">
-                  <span>Pair Worker</span>
-                  <span class="btn-icon-well" aria-hidden="true">
-                    <svg class="ph-icon" viewBox="0 0 256 256"><path d="M198,64V168a6,6,0,0,1-12,0V78.48L68.24,196.24a6,6,0,0,1-8.48-8.48L177.52,70H88a6,6,0,0,1,0-12H192A6,6,0,0,1,198,64Z"/></svg>
-                  </span>
-                </button>
-                <button type="button" class="btn btn-outline" id="btn-open-job">Submit Job</button>
+            <div class="telemetry-strip cluster-kpis" aria-label="Live cluster metrics">
+              <div class="tele-cell"><span class="tele-label">Running jobs</span><strong class="tele-value mono" id="m-jobs-running">0</strong></div>
+              <div class="tele-cell"><span class="tele-label">Queued jobs</span><strong class="tele-value mono" id="m-jobs-queued">0</strong></div>
+              <div class="tele-cell"><span class="tele-label">Publishing / completing</span><strong class="tele-value mono" id="m-jobs-publishing">0</strong></div>
+              <div class="tele-cell"><span class="tele-label">Slots in use</span><strong class="tele-value mono" id="m-slots-in-use">0 / 0</strong></div>
+              <div class="cluster-updated mono" id="cluster-updated-at">Updated just now</div>
+            </div>
+            <div class="cluster-utility">
+              <div class="cluster-filter-row">
+                <div class="filter-tabs" id="worker-filter-tabs" role="group" aria-label="Filter workers">
+                  <button type="button" class="filter-tab is-active" data-worker-filter="all">All <span id="filter-count-all">0</span></button>
+                  <button type="button" class="filter-tab" data-worker-filter="busy">Busy <span id="filter-count-busy">0</span></button>
+                  <button type="button" class="filter-tab" data-worker-filter="ready">Ready <span id="filter-count-ready">0</span></button>
+                  <button type="button" class="filter-tab" data-worker-filter="paused">Paused <span id="filter-count-paused">0</span></button>
+                  <button type="button" class="filter-tab" data-worker-filter="offline">Offline <span id="filter-count-offline">0</span></button>
+                </div>
+                <div class="filter-tabs sort-tabs" id="worker-sort-tabs" role="group" aria-label="Sort workers">
+                  <button type="button" class="filter-tab is-active" data-worker-sort="cluster">Cluster</button>
+                  <button type="button" class="filter-tab" data-worker-sort="name">Name</button>
+                  <button type="button" class="filter-tab" data-worker-sort="busy">Busy first</button>
+                </div>
               </div>
-              <div class="btn-row">
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-backup">SQLite Backup</button>
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-prune">Prune Old Logs</button>
+              <div class="cluster-legend-row">
+                <div class="assignment-legend" aria-label="Connection legend"><span><i class="legend-line legend-running" aria-hidden="true"></i>Running →</span><span><i class="legend-line legend-publishing" aria-hidden="true"></i>← Publishing</span><span><i class="legend-line legend-waiting" aria-hidden="true"></i>Waiting</span></div>
+                <span class="cluster-warning" id="cluster-warning"></span>
               </div>
             </div>
-
-            <div class="telemetry-strip">
-              <div class="tele-cell">
-                <span class="tele-label">Paired workers</span>
-                <strong class="tele-value mono" id="m-workers-total">0</strong>
-                <span class="tele-sub mono" id="m-workers-sub">0 idle, 0 busy, 0 paused</span>
-              </div>
-              <div class="tele-cell">
-                <span class="tele-label">Queue depth</span>
-                <strong class="tele-value mono" id="m-jobs-queued">0</strong>
-                <span class="tele-sub mono" id="m-jobs-running">0 leased or running</span>
-              </div>
-              <div class="tele-cell">
-                <span class="tele-label">Completed</span>
-                <strong class="tele-value mono" id="m-jobs-completed">0</strong>
-                <span class="tele-sub mono" id="m-jobs-failed">0 failed</span>
-              </div>
-              <div class="tele-cell">
-                <span class="tele-label">Log retention</span>
-                <strong class="tele-value mono" id="m-retention">14d</strong>
-                <span class="tele-sub">Metadata kept indefinitely</span>
-              </div>
-            </div>
-            <p class="tele-sub mono" id="family-queue-rollups">Family queue rollups loading…</p>
-
+            <p class="cluster-summary-line mono" id="cluster-summary-line"></p>
             <section class="table-section assignment-section" aria-labelledby="assignment-heading">
-              <div class="assignment-section-head">
-                <div>
-                  <h2 class="section-heading" id="assignment-heading">Live job routing</h2>
-                  <p class="assignment-summary" id="assignment-summary">Checking current job leases…</p>
-                </div>
-                <div class="assignment-legend" aria-label="Connection legend">
-                  <span><i class="legend-line legend-running" aria-hidden="true"></i>Running</span>
-                  <span><i class="legend-line legend-publishing" aria-hidden="true"></i>Publishing</span>
-                  <span><i class="legend-line legend-waiting" aria-hidden="true"></i>Waiting</span>
-                </div>
-              </div>
-              <div class="assignment-board-frame">
-                <div class="assignment-stage" id="assignment-stage">
-                  <svg class="assignment-edges" id="assignment-edges" aria-hidden="true"></svg>
-                  <section class="assignment-column" aria-labelledby="assignment-jobs-heading">
-                    <div class="assignment-column-heading"><h3 id="assignment-jobs-heading">Jobs</h3><span>queue</span></div>
-                    <div class="assignment-node-list" id="assignment-jobs"><p class="assignment-empty">Loading jobs…</p></div>
-                  </section>
-                  <div class="assignment-link-label" aria-hidden="true"><span>Active leases</span></div>
-                  <section class="assignment-column" aria-labelledby="assignment-machines-heading">
-                    <div class="assignment-column-heading"><h3 id="assignment-machines-heading">Machines</h3><span>workers</span></div>
-                    <div class="assignment-node-list" id="assignment-machines"><p class="assignment-empty">Loading workers…</p></div>
-                  </section>
-                </div>
-              </div>
+              <div class="assignment-section-head"><h2 class="section-heading" id="assignment-heading">Queues → Machines</h2><span class="assignment-summary mono" id="assignment-summary">Loading live routes…</span></div>
+              <div class="assignment-board-frame"><div class="assignment-stage" id="assignment-stage">
+                <svg class="assignment-edges" id="assignment-edges" aria-hidden="true"></svg>
+                <section class="assignment-column" aria-labelledby="assignment-jobs-heading"><div class="assignment-column-heading"><h3 id="assignment-jobs-heading">Job queues <span id="assignment-queues-count">0</span></h3></div><div class="assignment-node-list" id="assignment-jobs"><p class="assignment-empty">Loading queues…</p></div></section>
+                <div class="assignment-link-label" id="assignment-link-label" aria-hidden="true">Queue → machine</div>
+                <section class="assignment-column" aria-labelledby="assignment-machines-heading"><div class="assignment-column-heading"><h3 id="assignment-machines-heading">Machines <span id="assignment-machines-count">0</span></h3></div><div class="assignment-node-list" id="assignment-machines"><p class="assignment-empty">Loading workers…</p></div></section>
+              </div></div>
             </section>
 
-            <div class="table-section">
-              <h2 class="section-heading">Paired workers</h2>
-              <div class="bezel">
-                <div class="bezel-core table-core">
-                  <div class="table-wrap">
-                    <table>
-                      <thead>
-                        <tr><th>Worker</th><th>Platform</th><th>Status</th><th>Consent and caps</th><th>Idle</th><th>Actions</th></tr>
-                      </thead>
-                      <tbody id="workers-tbody"><tr><td colspan="6" class="empty">No paired workers yet. Generate a pairing token to connect a LAN PC.</td></tr></tbody>
-                    </table>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div class="table-section">
-              <h2 class="section-heading">Durable job queue</h2>
-              <div class="bezel">
-                <div class="bezel-core table-core">
-                  <div class="table-wrap">
-                    <table>
-                      <thead>
-                        <tr><th>Job</th><th>Family</th><th>Status</th><th>Lease</th><th>Attempts</th><th>Actions</th></tr>
-                      </thead>
-                      <tbody id="jobs-tbody"><tr><td colspan="6" class="empty">No jobs submitted yet. Use Submit Job to enqueue a batch run.</td></tr></tbody>
-                    </table>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div class="table-section">
-              <h2 class="section-heading">Optional live services</h2>
-              <div class="bezel">
-                <div class="bezel-core table-core">
-                  <div class="table-wrap">
-                    <table>
-                      <thead>
-                        <tr><th>Service</th><th>Enabled</th><th>Healthy</th><th>Draining</th><th>Warning</th></tr>
-                      </thead>
-                      <tbody id="services-tbody"><tr><td colspan="5" class="empty">No live services enabled. Services stay off by default.</td></tr></tbody>
-                    </table>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div class="table-section">
-              <h2 class="section-heading">Audit log</h2>
-              <div class="bezel">
-                <div class="bezel-core table-core">
-                  <div class="table-wrap">
-                    <table>
-                      <thead>
-                        <tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Details</th></tr>
-                      </thead>
-                      <tbody id="audit-tbody"><tr><td colspan="5" class="empty">No audit events recorded yet.</td></tr></tbody>
-                    </table>
-                  </div>
-                </div>
-              </div>
-            </div>
+            <div class="cluster-secondary-actions"><button type="button" class="btn btn-outline btn-sm" id="btn-backup">SQLite Backup</button><button type="button" class="btn btn-outline btn-sm" id="btn-prune">Prune Old Logs</button></div>
+            <section class="table-section"><h2 class="section-heading">Paired workers <span class="mono" id="m-workers-total">0</span></h2><div class="table-wrap"><table><thead><tr><th>Worker</th><th>Platform</th><th>Status</th><th>Consent and caps</th><th>Idle</th><th>Actions</th></tr></thead><tbody id="workers-tbody"><tr><td colspan="6" class="empty">No paired workers.</td></tr></tbody></table></div></section>
+            <section class="table-section"><h2 class="section-heading">Durable job queue</h2><div class="table-wrap"><table><thead><tr><th>Job</th><th>Family</th><th>Status</th><th>Lease</th><th>Attempts</th><th>Actions</th></tr></thead><tbody id="jobs-tbody"><tr><td colspan="6" class="empty">No jobs.</td></tr></tbody></table></div></section>
+            <section class="table-section"><h2 class="section-heading">Optional live services</h2><div class="table-wrap"><table><thead><tr><th>Service</th><th>Enabled</th><th>Healthy</th><th>Draining</th><th>Warning</th></tr></thead><tbody id="services-tbody"><tr><td colspan="5" class="empty">No live services.</td></tr></tbody></table></div></section>
+            <section class="table-section"><h2 class="section-heading">Audit log</h2><div class="table-wrap"><table><thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Details</th></tr></thead><tbody id="audit-tbody"><tr><td colspan="5" class="empty">No audit events.</td></tr></tbody></table></div></section>
           </div>
         </section>
 
         <!-- TAB: WORKER & CONSENT -->
         <section class="tab-panel" id="tab-worker" aria-label="Worker pairing and consent" hidden>
-          <div class="two-col">
-            <article class="bezel" id="worker-pair-card">
-              <div class="bezel-core card">
-                <h2>Pair this PC to a coordinator</h2>
-                <p class="muted">Enter the coordinator LAN mTLS address and a short-lived one-time token generated on the main PC.</p>
-                <form id="form-worker-pair" class="form-stack">
-                  <label class="field">
-                    <span>Coordinator mTLS URL</span>
-                    <input type="url" name="coordinator_url" required placeholder="https://192.168.1.10:8443">
-                  </label>
-                  <label class="field">
-                    <span>One-time pairing token</span>
-                    <input type="text" name="token" required placeholder="XXXX-XXXX-XXXX-XXXX">
-                  </label>
-                  <label class="field">
-                    <span>Friendly device name</span>
-                    <input type="text" name="worker_name" placeholder="e.g. studio-win-02">
-                  </label>
-                  <label class="field">
-                    <span>CA fingerprint (optional pinning)</span>
-                    <input type="text" name="ca_fingerprint" placeholder="AB:CD:...">
-                  </label>
-                  <button type="submit" class="btn btn-primary btn-island align-start">
-                    <span>Pair This PC</span>
-                    <span class="btn-icon-well" aria-hidden="true">
-                      <svg class="ph-icon" viewBox="0 0 256 256"><path d="M198,64V168a6,6,0,0,1-12,0V78.48L68.24,196.24a6,6,0,0,1-8.48-8.48L177.52,70H88a6,6,0,0,1,0-12H192A6,6,0,0,1,198,64Z"/></svg>
-                    </span>
-                  </button>
-                </form>
-              </div>
-            </article>
-
-            <article class="bezel" id="worker-paired-card" hidden>
-              <div class="bezel-core card">
-                <div class="card-head">
-                  <h2>Paired worker identity</h2>
-                  <span class="status-tag status-ok" id="w-status-badge">paired</span>
-                </div>
-                <dl class="kv-list">
-                  <dt>Worker ID</dt><dd class="mono" id="w-id">-</dd>
-                  <dt>Coordinator</dt><dd class="mono small-wrap" id="w-coord-url">-</dd>
-                  <dt>Cert Serial</dt><dd class="mono small-wrap" id="w-cert-serial">-</dd>
-                </dl>
-                <div class="btn-row">
-                  <button type="button" class="btn btn-primary" id="w-btn-start">Start Worker</button>
-                  <button type="button" class="btn btn-secondary" id="w-btn-stop" hidden>Stop Worker</button>
-                  <button type="button" class="btn btn-danger" id="w-btn-revoke">Revoke Pairing</button>
-                </div>
-              </div>
-            </article>
-
-            <article class="bezel">
-              <div class="bezel-core card">
-                <h2>Detected hardware and capabilities</h2>
-                <dl class="kv-list" id="caps-list">
-                  <dt>CPU / RAM</dt><dd class="mono" id="cap-cpu-ram">-</dd>
-                  <dt>Free Disk</dt><dd class="mono" id="cap-disk">-</dd>
-                  <dt>GPUs</dt><dd id="cap-gpus">None</dd>
-                  <dt>Runtimes</dt><dd id="cap-runtimes">-</dd>
-                  <dt>Codecs</dt><dd id="cap-codecs">-</dd>
-                  <dt>Sandbox</dt><dd id="cap-sandbox">-</dd>
-                  <dt>Shared Mounts</dt><dd id="cap-mounts">-</dd>
-                </dl>
-              </div>
-            </article>
+          <div class="telemetry-strip worker-kpis" aria-label="Worker consent metrics">
+            <div class="tele-cell"><span class="tele-label">Idle threshold</span><strong class="tele-value mono" id="worker-kpi-idle">300s</strong></div>
+            <div class="tele-cell"><span class="tele-label">Allocated CPU / GPU</span><strong class="tele-value mono" id="worker-kpi-alloc">50% · idle_only</strong></div>
+            <div class="tele-cell"><span class="tele-label">Storage cap</span><strong class="tele-value mono" id="worker-kpi-storage">10 GiB</strong></div>
+            <div class="tele-cell"><span class="tele-label">Consent</span><strong class="tele-value mono" id="worker-kpi-consent">Opted out</strong></div>
           </div>
 
-          <article class="bezel section-gap">
-            <div class="bezel-core card">
-              <h2>Owner consent and resource limits</h2>
-              <form id="form-worker-config" class="form-grid">
-                <label class="check-row span-2">
-                  <input type="checkbox" name="opted_in" id="wc-opted-in">
-                  <span><strong>Opt in</strong> to accept interruptible batch jobs while this PC is idle</span>
-                </label>
-                <label class="check-row span-2">
-                  <input type="checkbox" name="auto_start" id="wc-auto-start">
-                  <span>Start Worker automatically when Columbina launches</span>
-                </label>
-                <label class="field">
-                  <span>Concurrent job slots (1–16)</span>
-                  <input type="number" name="max_concurrent_jobs" min="1" max="16" value="1" required>
-                </label>
-                <label class="field">
-                  <span>Idle threshold (seconds)</span>
-                  <input type="number" name="idle_threshold_sec" min="10" max="86400" value="300" required>
-                </label>
-                <label class="field">
-                  <span>CPU cap (%)</span>
-                  <input type="number" name="cpu_percent_cap" min="5" max="100" value="50" required>
-                </label>
-                <label class="field">
-                  <span>Memory cap (MB)</span>
-                  <input type="number" name="memory_mb_cap" min="256" max="1048576" value="4096" required>
-                </label>
-                <label class="field">
-                  <span>GPU policy</span>
-                  <select name="gpu_policy">
-                    <option value="idle_only">idle_only (default, safest)</option>
-                    <option value="disabled">disabled</option>
-                    <option value="always">always</option>
-                  </select>
-                </label>
-                <label class="field">
-                  <span>Model cache quota (MB)</span>
-                  <input type="number" name="disk_cache_quota_mb" min="256" max="10485760" value="10240" required>
-                </label>
-                <label class="field">
-                  <span>Preemption grace period (sec)</span>
-                  <input type="number" name="grace_period_sec" min="1" max="120" value="10" required>
-                </label>
-                <label class="field">
-                  <span>Max host CPU load before skipping jobs (%)</span>
-                  <input type="number" name="max_host_cpu_percent" min="20" max="100" value="90" required>
-                </label>
-                <label class="field">
-                  <span>Max host RAM usage before skipping jobs (%)</span>
-                  <input type="number" name="max_host_ram_percent" min="20" max="100" value="90" required>
-                </label>
-                <label class="field">
-                  <span>Min free disk floor (MB)</span>
-                  <input type="number" name="min_free_disk_mb" min="128" max="1048576" value="512" required>
-                </label>
-                <label class="check-row span-2">
-                  <input type="checkbox" name="quiet_enabled" id="wc-quiet-enabled">
-                  <span>Enable quiet hours (refuse jobs during this local time window)</span>
-                </label>
-                <label class="field">
-                  <span>Quiet start (HH:MM)</span>
-                  <input type="text" name="quiet_start" placeholder="22:00" value="22:00">
-                </label>
-                <label class="field">
-                  <span>Quiet end (HH:MM)</span>
-                  <input type="text" name="quiet_end" placeholder="07:00" value="07:00">
-                </label>
-                <label class="field span-2">
-                  <span>Shared storage mounts (one <code class="inline-code">name=path</code> per line)</span>
-                  <textarea name="storage_mounts" rows="3" placeholder="media=/mnt/media&#10;models=/mnt/models"></textarea>
-                </label>
-                <label class="field span-2">
-                  <span>Optional live services (disabled by default; one <code class="inline-code">name=port</code> per line)</span>
-                  <textarea name="service_ports" rows="2" placeholder="echo=9090"></textarea>
-                </label>
-                <div class="span-2 btn-row">
-                  <button type="submit" class="btn btn-primary">Save Consent &amp; Apply</button>
-                </div>
-              </form>
-            </div>
-          </article>
+          <div class="worker-layout">
+            <section class="setting-section" aria-labelledby="pairing-heading">
+              <h2 class="section-heading" id="pairing-heading">Pairing &amp; Trust</h2>
+              <div id="worker-pair-card" class="worker-pair-panel">
+                <form id="form-worker-pair" class="setting-form">
+                  <label class="setting-row"><span>Coordinator mTLS URL</span><input type="url" name="coordinator_url" required placeholder="https://192.168.1.10:8443"></label>
+                  <label class="setting-row"><span>One-time pairing token</span><input type="text" name="token" required placeholder="XXXX-XXXX-XXXX-XXXX"></label>
+                  <label class="setting-row"><span>Device name</span><input type="text" name="worker_name" placeholder="studio-win-02"></label>
+                  <label class="setting-row"><span>CA fingerprint</span><input type="text" name="ca_fingerprint" placeholder="AB:CD:..."></label>
+                  <button type="submit" class="btn btn-primary btn-sm">Pair This PC</button>
+                </form>
+              </div>
+              <div id="worker-paired-card" class="worker-pair-panel" hidden>
+                <span class="status-tag status-ok" id="w-status-badge">paired</span>
+                <dl class="kv-list"><dt>Worker ID</dt><dd class="mono" id="w-id">-</dd><dt>Coordinator</dt><dd class="mono small-wrap" id="w-coord-url">-</dd><dt>Cert serial</dt><dd class="mono small-wrap" id="w-cert-serial">-</dd></dl>
+                <button type="button" class="btn btn-outline btn-sm" id="w-btn-revoke">Revoke Pairing</button>
+              </div>
+            </section>
+
+            <section class="setting-section" aria-labelledby="capabilities-heading">
+              <h2 class="section-heading" id="capabilities-heading">Hardware &amp; capabilities</h2>
+              <dl class="kv-list" id="caps-list"><dt>CPU / RAM</dt><dd class="mono" id="cap-cpu-ram">-</dd><dt>Free disk</dt><dd class="mono" id="cap-disk">-</dd><dt>GPUs</dt><dd id="cap-gpus">None</dd><dt>Runtimes</dt><dd id="cap-runtimes">-</dd><dt>Codecs</dt><dd id="cap-codecs">-</dd><dt>Sandbox</dt><dd id="cap-sandbox">-</dd><dt>Shared mounts</dt><dd id="cap-mounts">-</dd></dl>
+            </section>
+          </div>
+
+          <form id="form-worker-config" class="worker-settings-form">
+            <section class="setting-section"><h2 class="section-heading">Compute &amp; GPU Policy</h2>
+              <label class="setting-row"><span>Accept interruptible jobs</span><input type="checkbox" name="opted_in" id="wc-opted-in"></label>
+              <label class="setting-row"><span>Start worker with Columbina</span><input type="checkbox" name="auto_start" id="wc-auto-start"></label>
+              <label class="setting-row"><span>Concurrent job slots <small>1–16</small></span><input type="number" name="max_concurrent_jobs" min="1" max="16" value="1" required></label>
+              <label class="setting-row"><span>CPU cap <small>%</small></span><input type="number" name="cpu_percent_cap" min="5" max="100" value="50" required></label>
+              <label class="setting-row"><span>Memory cap <small>MB</small></span><input type="number" name="memory_mb_cap" min="256" max="1048576" value="4096" required></label>
+              <label class="setting-row"><span>GPU policy</span><select name="gpu_policy"><option value="idle_only">idle_only</option><option value="disabled">disabled</option><option value="always">always</option></select></label>
+              <label class="setting-row"><span>Model cache quota <small>MB</small></span><input type="number" name="disk_cache_quota_mb" min="256" max="10485760" value="10240" required></label>
+              <label class="setting-row setting-row-textarea"><span>Shared storage mounts <small>name=path</small></span><textarea name="storage_mounts" rows="3" placeholder="media=/mnt/media&#10;models=/mnt/models"></textarea></label>
+              <label class="setting-row setting-row-textarea"><span>Live services <small>name=port</small></span><textarea name="service_ports" rows="2" placeholder="echo=9090"></textarea></label>
+            </section>
+            <section class="setting-section"><h2 class="section-heading">Idle Detection &amp; Interruptibility</h2>
+              <label class="setting-row"><span>Idle threshold <small>seconds</small></span><input type="number" name="idle_threshold_sec" min="10" max="86400" value="300" required></label>
+              <label class="setting-row"><span>Preemption grace period <small>seconds</small></span><input type="number" name="grace_period_sec" min="1" max="120" value="10" required></label>
+              <label class="setting-row"><span>Host CPU threshold <small>%</small></span><input type="number" name="max_host_cpu_percent" min="20" max="100" value="90" required></label>
+              <label class="setting-row"><span>Host RAM threshold <small>%</small></span><input type="number" name="max_host_ram_percent" min="20" max="100" value="90" required></label>
+              <label class="setting-row"><span>Minimum free disk <small>MB</small></span><input type="number" name="min_free_disk_mb" min="128" max="1048576" value="512" required></label>
+              <label class="setting-row"><span>Quiet hours</span><input type="checkbox" name="quiet_enabled" id="wc-quiet-enabled"></label>
+              <label class="setting-row"><span>Quiet start <small>local HH:MM</small></span><input type="text" name="quiet_start" value="22:00"></label>
+              <label class="setting-row"><span>Quiet end <small>local HH:MM</small></span><input type="text" name="quiet_end" value="07:00"></label>
+            </section>
+            <div class="worker-save-row"><button type="submit" class="btn btn-primary btn-sm">Save Consent &amp; Apply</button></div>
+          </form>
         </section>
 
         <!-- TAB: SETTINGS & STARTUP -->
         <section class="tab-panel" id="tab-settings" aria-label="Settings and startup" hidden>
-          <article class="bezel" id="card-updates">
-            <div class="bezel-core card">
-              <div class="card-head">
-                <h2>App updates</h2>
-                <span class="status-tag" id="upd-badge">Idle</span>
-              </div>
-              <p class="muted">Checks GitHub Releases and verifies SHA-256 digests before replacing the local binary.</p>
-              <dl class="kv-list">
-                <dt>Current version</dt><dd class="mono" id="upd-current">-</dd>
-                <dt>Latest release</dt>
-                <dd class="upd-latest-wrap">
-                  <span class="mono" id="upd-latest">-</span>
-                  <a id="upd-release-link" class="text-link" target="_blank" rel="noopener" hidden>Release notes</a>
-                </dd>
-                <dt>Last checked</dt><dd class="mono" id="upd-checked">Not checked yet</dd>
-                <dt>Executable</dt><dd class="mono small-wrap" id="upd-exe-path">-</dd>
-              </dl>
-              <p class="hint" id="upd-message" aria-live="polite"></p>
-              <pre class="code-box upd-notes" id="upd-notes" hidden></pre>
-              <div class="btn-row">
-                <button type="button" class="btn btn-outline" id="btn-update-check">Check for Updates</button>
-                <button type="button" class="btn btn-primary btn-island" id="btn-update-apply" hidden>
-                  <span>Update &amp; Restart</span>
-                  <span class="btn-icon-well" aria-hidden="true">
-                    <svg class="ph-icon" viewBox="0 0 256 256"><path d="M222,144v64a6,6,0,0,1-6,6H40a6,6,0,0,1-6-6V144a6,6,0,0,1,12,0v58H210V144a6,6,0,0,1,12,0Zm-98.24,4.24a6,6,0,0,0,8.48,0l40-40a6,6,0,0,0-8.48-8.48L134,129.51V32a6,6,0,0,0-12,0v97.51L92.24,99.76a6,6,0,0,0-8.48,8.48Z"/></svg>
-                  </span>
-                </button>
-              </div>
-            </div>
-          </article>
+          <section class="setting-section" id="card-updates" aria-labelledby="updates-heading">
+            <div class="section-heading-row"><h2 class="section-heading" id="updates-heading">Updates</h2><span class="status-tag" id="upd-badge">Idle</span></div>
+            <div class="setting-row"><span>Release status</span><span class="upd-latest-wrap"><span class="mono" id="upd-latest">Current</span><a id="upd-release-link" class="text-link" target="_blank" rel="noopener" hidden>Release notes</a></span></div>
+            <div class="setting-row"><span>Last checked</span><span class="mono" id="upd-checked">Not checked yet</span></div>
+            <p class="hint" id="upd-message" aria-live="polite"></p><pre class="code-box upd-notes" id="upd-notes" hidden></pre>
+            <span id="upd-current" hidden></span><span id="upd-exe-path" hidden></span><button type="button" class="sidebar-update-btn" id="btn-sidebar-update" hidden><span id="sidebar-update-label">Update available</span></button>
+            <div class="settings-row-actions"><button type="button" class="btn btn-outline btn-sm" id="btn-update-check">Check for Updates</button><button type="button" class="btn btn-outline btn-sm" id="btn-update-apply" hidden>Update &amp; Restart</button></div>
+          </section>
 
-          <div class="two-col">
-            <article class="bezel">
-              <div class="bezel-core card">
-                <h2>Run on boot or login</h2>
-                <p class="muted">Launches Columbina minimized at login or boot with no administrator prompt required.</p>
-                <label class="check-row">
-                  <input type="checkbox" id="settings-autostart">
-                  <span><strong>Enable Run on Boot</strong></span>
-                </label>
-                <dl class="kv-list">
-                  <dt>Status</dt><dd id="as-status">-</dd>
-                  <dt>Method</dt><dd id="as-method">-</dd>
-                  <dt>Location</dt><dd class="mono small-wrap" id="as-path">-</dd>
-                  <dt>Command</dt><dd class="mono small-wrap" id="as-command">-</dd>
-                </dl>
-                <p class="hint" id="as-details"></p>
-              </div>
-            </article>
+          <section class="setting-section" aria-labelledby="startup-heading">
+            <h2 class="section-heading" id="startup-heading">Run on Boot</h2>
+            <label class="setting-row"><span>Launch Columbina at login</span><input type="checkbox" id="settings-autostart"></label>
+            <div class="setting-row"><span>Status</span><span id="as-status">-</span></div>
+            <div class="setting-row"><span>Method</span><span class="mono" id="as-method">-</span></div>
+            <div class="setting-row"><span>Location</span><span class="mono small-wrap" id="as-path">-</span></div>
+            <div class="setting-row"><span>Command</span><span class="mono small-wrap" id="as-command">-</span></div>
+            <p class="hint" id="as-details"></p><span id="home-boot-method" hidden></span>
+          </section>
 
-            <article class="bezel">
-              <div class="bezel-core card">
-                <h2>Coordinator configuration</h2>
-                <form id="form-coord-config" class="form-stack">
-                  <label class="check-row">
-                    <input type="checkbox" name="auto_start" id="cc-auto-start">
-                    <span>Start Coordinator automatically on boot</span>
-                  </label>
-                  <label class="field">
-                    <span>mTLS listen address</span>
-                    <input type="text" name="mtls_listen" value="0.0.0.0:8443" required>
-                  </label>
-                  <label class="field">
-                    <span>Dashboard and admin listen address</span>
-                    <input type="text" name="admin_listen" value="127.0.0.1:8080" required>
-                  </label>
-                  <label class="field">
-                    <span>Task log retention days (14-30)</span>
-                    <input type="number" name="retention_days" min="14" max="30" value="14" required>
-                  </label>
-                  <label class="field">
-                    <span>Default job routing policy</span>
-                    <select name="execution_policy" id="cc-execution-policy">
-                      <option value="prefer_remote">prefer_remote (offload first, local fallback)</option>
-                      <option value="prefer_local">prefer_local (local first, overflow remote)</option>
-                      <option value="remote_only">remote_only (never run on coordinator)</option>
-                    </select>
-                  </label>
-                  <label class="field">
-                    <span>Remote fallback wait (seconds, 0-300)</span>
-                    <input type="number" name="remote_fallback_sec" min="0" max="300" value="15" required>
-                  </label>
-                  <label class="check-row">
-                    <input type="checkbox" name="local_worker_enabled" id="cc-local-worker" checked>
-                    <span>Enable embedded local fallback worker</span>
-                  </label>
-                  <label class="field">
-                    <span>Local fallback CPU cap (%, 5-100)</span>
-                    <input type="number" name="local_worker_cpu_cap" min="5" max="100" value="50" required>
-                  </label>
-                  <label class="field">
-                    <span>Local fallback memory cap (MB)</span>
-                    <input type="number" name="local_worker_memory_mb" min="256" max="1048576" value="2048" required>
-                  </label>
-                  <label class="field">
-                    <span>Shared storage mounts (one <code class="inline-code">name=path</code> per line)</span>
-                    <textarea name="shared_mounts" rows="3" placeholder="media=/mnt/media&#10;data=/mnt/data"></textarea>
-                  </label>
-                  <button type="submit" class="btn btn-primary align-start">Save &amp; Apply</button>
-                </form>
-              </div>
-            </article>
-          </div>
+          <section class="setting-section" aria-labelledby="coordinator-settings-heading">
+            <h2 class="section-heading" id="coordinator-settings-heading">Coordinator</h2>
+            <form id="form-coord-config" class="setting-form">
+              <label class="setting-row"><span>Start coordinator automatically</span><input type="checkbox" name="auto_start" id="cc-auto-start"></label>
+              <label class="setting-row"><span>mTLS listen address</span><input type="text" name="mtls_listen" value="0.0.0.0:8443" required></label>
+              <label class="setting-row"><span>Dashboard / admin address</span><input type="text" name="admin_listen" value="127.0.0.1:8080" required></label>
+              <label class="setting-row"><span>Log retention <small>days · 14–30</small></span><input type="number" name="retention_days" min="14" max="30" value="14" required></label>
+              <label class="setting-row"><span>Default routing policy</span><select name="execution_policy" id="cc-execution-policy"><option value="prefer_remote">prefer_remote</option><option value="prefer_local">prefer_local</option><option value="remote_only">remote_only</option></select></label>
+              <label class="setting-row"><span>Remote fallback wait <small>seconds</small></span><input type="number" name="remote_fallback_sec" min="0" max="300" value="15" required></label>
+              <label class="setting-row"><span>Embedded local worker</span><input type="checkbox" name="local_worker_enabled" id="cc-local-worker" checked></label>
+              <label class="setting-row"><span>Local worker CPU cap <small>%</small></span><input type="number" name="local_worker_cpu_cap" min="5" max="100" value="50" required></label>
+              <label class="setting-row"><span>Local worker memory cap <small>MB</small></span><input type="number" name="local_worker_memory_mb" min="256" max="1048576" value="2048" required></label>
+              <label class="setting-row setting-row-textarea"><span>Shared storage mounts <small>name=path</small></span><textarea name="shared_mounts" rows="3" placeholder="media=/mnt/media&#10;data=/mnt/data"></textarea></label>
+            </form>
+          </section>
+
+          <section class="setting-section" aria-labelledby="appearance-heading"><h2 class="section-heading" id="appearance-heading">Appearance</h2><div class="setting-row"><span>Theme</span><button type="button" class="btn btn-outline btn-sm" id="btn-settings-theme">Dark</button></div></section>
+          <section class="setting-section" aria-labelledby="about-heading"><h2 class="section-heading" id="about-heading">About</h2><div class="setting-row"><span>Version</span><span class="mono" id="app-version">Desktop</span></div><div class="setting-row"><span>Platform</span><span class="mono" id="home-os">-</span></div><div class="setting-row"><span>Data directory</span><code class="mono small-wrap" id="home-datadir">-</code></div></section>
         </section>
       </main>
+      <footer class="footer-telemetry" aria-label="Host telemetry">
+        <div class="footer-left"><span class="footer-host"><i class="status-dot status-dot-neutral" aria-hidden="true"></i><span id="host-badge">local</span></span><span class="footer-separator">·</span><span class="mono" id="footer-platform">-</span><span class="footer-separator">·</span><button type="button" class="footer-runboot" id="footer-runboot" data-tab="settings">Run on Boot: Off</button></div>
+        <button type="button" class="footer-context-link" id="footer-context-link" data-tab="cluster">Cluster &amp; Jobs ↗</button>
+      </footer>
     </div>
   </div>
 

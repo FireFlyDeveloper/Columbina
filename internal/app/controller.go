@@ -32,12 +32,14 @@ import (
 
 // Options configures the unified Columbina Desktop App runtime.
 type Options struct {
-	DataDir      string
-	ListenAddr   string
-	Version      string
-	Minimized    bool
-	NoBrowser    bool
-	UpdateClient *updater.GitHubClient
+	DataDir             string
+	ListenAddr          string
+	Version             string
+	Minimized           bool
+	NoBrowser           bool
+	CoordinatorAdminURL string
+	CoordinatorMTLSURL  string
+	UpdateClient        *updater.GitHubClient
 }
 
 // UpdateState represents the live version-checker and self-updater state exposed to the GUI.
@@ -206,7 +208,7 @@ func (c *Controller) Run(ctx context.Context) error {
 
 	// Auto-start Coordinator and/or Worker if opted into boot startup.
 	c.mu.Lock()
-	autoCoord := c.appCfg.Coordinator.AutoStart
+	autoCoord := c.appCfg.Coordinator.AutoStart && c.opts.CoordinatorAdminURL == ""
 	autoWorker := c.appCfg.Worker.AutoStart
 	c.mu.Unlock()
 	if autoCoord {
@@ -463,15 +465,22 @@ func (c *Controller) handleState(w http.ResponseWriter, _ *http.Request) {
 	if coord != nil {
 		_, port, _ := net.SplitHostPort(coord.MTLSAddr())
 		ips := localLANIPs()
-		host := "127.0.0.1"
-		if len(ips) > 0 {
-			host = ips[0]
-		}
+		host := primaryLANIP(ips)
 		coordState["running"] = true
 		coordState["mtls_addr"] = coord.MTLSAddr()
 		coordState["admin_addr"] = coord.AdminAddr()
 		coordState["mtls_url"] = fmt.Sprintf("https://%s:%s", host, port)
 		coordState["ca_fingerprint"] = coord.CAFingerprint()
+	} else if c.opts.CoordinatorAdminURL != "" {
+		if target, err := parseCoordinatorAdminURL(c.opts.CoordinatorAdminURL); err == nil {
+			coordState["running"] = true
+			coordState["attached"] = true
+			coordState["admin_addr"] = target.Host
+			coordState["ca_fingerprint"] = c.attachedCoordinatorFingerprint(target)
+			if c.opts.CoordinatorMTLSURL != "" {
+				coordState["mtls_url"] = c.opts.CoordinatorMTLSURL
+			}
+		}
 	}
 
 	wDir := c.workerDir()
@@ -492,17 +501,20 @@ func (c *Controller) handleState(w http.ResponseWriter, _ *http.Request) {
 	_ = os.MkdirAll(wDir, 0o700)
 	lru, _ := cache.NewLRUCache(filepath.Join(wDir, "model-cache"), 1024*1024*1024)
 	caps := worker.ProbeCapabilities(wDir, storage.NewPathMapper(wCfg.StorageMounts), lru)
+	lanIPs := localLANIPs()
+	primaryIP := primaryLANIP(lanIPs)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":     c.opts.Version,
-		"hostname":    hn,
-		"os":          runtime.GOOS,
-		"arch":        runtime.GOARCH,
-		"lan_ips":     localLANIPs(),
-		"data_dir":    c.opts.DataDir,
-		"autostart":   as,
-		"update":      c.getUpdateState(),
-		"coordinator": coordState,
+		"version":        c.opts.Version,
+		"hostname":       hn,
+		"os":             runtime.GOOS,
+		"arch":           runtime.GOARCH,
+		"lan_ips":        lanIPs,
+		"primary_lan_ip": primaryIP,
+		"data_dir":       c.opts.DataDir,
+		"autostart":      as,
+		"update":         c.getUpdateState(),
+		"coordinator":    coordState,
 		"worker": map[string]any{
 			"paired":       wPaired,
 			"running":      wRunning,
@@ -515,6 +527,10 @@ func (c *Controller) handleState(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (c *Controller) handleCoordStart(w http.ResponseWriter, _ *http.Request) {
+	if c.opts.CoordinatorAdminURL != "" {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "coordinator is attached and cannot be started from this app"})
+		return
+	}
 	if err := c.StartCoordinator(); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -523,6 +539,10 @@ func (c *Controller) handleCoordStart(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (c *Controller) handleCoordStop(w http.ResponseWriter, _ *http.Request) {
+	if c.opts.CoordinatorAdminURL != "" {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "coordinator is attached and cannot be stopped from this app"})
+		return
+	}
 	if err := c.StopCoordinator(); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -531,6 +551,10 @@ func (c *Controller) handleCoordStop(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (c *Controller) handleCoordConfig(w http.ResponseWriter, r *http.Request) {
+	if c.opts.CoordinatorAdminURL != "" {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "attached coordinator configuration is managed by its service"})
+		return
+	}
 	c.mu.Lock()
 	body := c.appCfg.Coordinator
 	c.mu.Unlock()
@@ -1116,18 +1140,60 @@ func (c *Controller) handleCoordProxy(w http.ResponseWriter, r *http.Request) {
 	c.mu.Lock()
 	coord := c.coordSrv
 	c.mu.Unlock()
-	if coord == nil {
+	var target *url.URL
+	if c.opts.CoordinatorAdminURL != "" {
+		var err error
+		target, err = parseCoordinatorAdminURL(c.opts.CoordinatorAdminURL)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "attached coordinator admin URL must be a loopback HTTP address"})
+			return
+		}
+	} else if coord != nil {
+		var err error
+		target, err = url.Parse("http://" + coord.AdminAddr())
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+	} else {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "coordinator is not running"})
-		return
-	}
-	target, err := url.Parse("http://" + coord.AdminAddr())
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	r.URL.Path = "/api/v1/" + r.PathValue("path")
 	proxy.ServeHTTP(w, r)
+}
+
+func parseCoordinatorAdminURL(raw string) (*url.URL, error) {
+	target, err := url.Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	ip := net.ParseIP(target.Hostname())
+	if target.Scheme != "http" || ip == nil || !ip.IsLoopback() || target.Port() == "" ||
+		target.User != nil || (target.Path != "" && target.Path != "/") || target.RawQuery != "" || target.Fragment != "" {
+		return nil, errors.New("coordinator admin URL must be an HTTP loopback address with a port")
+	}
+	return target, nil
+}
+
+func (c *Controller) attachedCoordinatorFingerprint(target *url.URL) string {
+	client := &http.Client{Timeout: time.Second}
+	resp, err := client.Get(target.JoinPath("api/v1/status").String())
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	var status struct {
+		Fingerprint string `json:"ca_fingerprint"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&status); err != nil {
+		return ""
+	}
+	return status.Fingerprint
 }
 
 func (c *Controller) handleQuit(w http.ResponseWriter, _ *http.Request) {
@@ -1163,6 +1229,29 @@ func localLANIPs() []string {
 		ips = append(ips, ip.String())
 	}
 	return ips
+}
+
+func primaryLANIP(ips []string) string {
+	conn, err := net.Dial("udp4", net.JoinHostPort("1.1.1.1", "53"))
+	if err == nil {
+		defer conn.Close()
+		if local, ok := conn.LocalAddr().(*net.UDPAddr); ok && local.IP.To4() != nil {
+			return selectPrimaryLANIP(ips, local.IP.To4().String())
+		}
+	}
+	return selectPrimaryLANIP(ips, "")
+}
+
+func selectPrimaryLANIP(ips []string, routeSourceIP string) string {
+	for _, ip := range ips {
+		if ip == routeSourceIP {
+			return ip
+		}
+	}
+	if len(ips) > 0 {
+		return ips[0]
+	}
+	return "127.0.0.1"
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
