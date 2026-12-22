@@ -671,6 +671,10 @@ func (s *Server) handleWorkerSelfRevoke(w http.ResponseWriter, r *http.Request, 
 		body.Reason = "worker_owner_self_revoke"
 	}
 	stale, err := s.store.RevokeWorker(worker.ID, worker.ID, body.Reason, time.Now().UTC())
+	if errors.Is(err, store.ErrLocalWorkerProtected) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -1198,13 +1202,15 @@ func (s *Server) handleAdminStatus(w http.ResponseWriter, _ *http.Request) {
 		LocalWorkerEnabled: s.cfg.LocalWorkerEnabled && s.cfg.ExecutionPolicy != types.PolicyRemoteOnly,
 	}
 	for _, wr := range workers {
+		if wr.Status == types.WorkerRevoked || wr.RevokedAt != nil {
+			st.WorkersRevoked++
+			continue
+		}
 		st.WorkerSlotsTotal += wr.Consent.EffectiveMaxConcurrentJobs()
 		st.WorkerSlotsUsed += wr.ActiveSlots
 		switch {
 		case wr.Status == types.WorkerPaused:
 			st.WorkersPaused++
-		case wr.Status == types.WorkerRevoked:
-			st.WorkersRevoked++
 		case wr.ActiveSlots > 0:
 			st.WorkersBusy++
 		case wr.Status == types.WorkerIdle:
@@ -1264,6 +1270,10 @@ func (s *Server) handleAdminRevokeWorker(w http.ResponseWriter, r *http.Request)
 		body.Reason = "operator_revoke"
 	}
 	stale, err := s.store.RevokeWorker(workerID, "admin", body.Reason, time.Now().UTC())
+	if errors.Is(err, store.ErrLocalWorkerProtected) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
 	if errors.Is(err, store.ErrNotFound) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "worker not found"})
 		return

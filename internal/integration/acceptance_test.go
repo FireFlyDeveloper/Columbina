@@ -279,6 +279,87 @@ func TestAcceptance_PairingAndInstantRevocation(t *testing.T) {
 	_ = wDir
 }
 
+func TestAcceptance_CoordinatorLocalWorkerCannotBeRevoked(t *testing.T) {
+	env := newTestEnv(t)
+	wDir, cfg := env.pairWorker("local-protected", true, nil, nil)
+	cfg.LocalToCoordinator = true
+	_, _, _ = env.startAgent(wDir, cfg)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		resp, err := http.Get(env.adminURL("/api/v1/workers"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var listed struct {
+			Workers []types.Worker `json:"workers"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&listed); err != nil {
+			resp.Body.Close()
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		localReady := false
+		for _, listedWorker := range listed.Workers {
+			if listedWorker.ID == cfg.WorkerID && listedWorker.Capabilities.IsLocal {
+				localReady = true
+				break
+			}
+		}
+		if localReady {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("coordinator-local worker was not registered as local")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	adminResp, err := http.Post(env.adminURL("/api/v1/workers/"+cfg.WorkerID+"/revoke"), "application/json", strings.NewReader(`{"reason":"test"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminResp.Body.Close()
+	if adminResp.StatusCode != http.StatusConflict {
+		t.Fatalf("admin revoke status=%d, want %d", adminResp.StatusCode, http.StatusConflict)
+	}
+
+	caPEM, err := os.ReadFile(cfg.CACertPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, err := os.ReadFile(cfg.ClientCertPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM, err := os.ReadFile(cfg.ClientKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsCfg, err := pki.WorkerMTLSConfig(caPEM, certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg}}
+	selfResp, err := cli.Post(env.mtlsURL()+"/api/v1/worker/self-revoke", "application/json", strings.NewReader(`{"reason":"test"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	selfResp.Body.Close()
+	if selfResp.StatusCode != http.StatusConflict {
+		t.Fatalf("self-revoke status=%d, want %d", selfResp.StatusCode, http.StatusConflict)
+	}
+
+	pollResp, err := cli.Post(env.mtlsURL()+"/api/v1/worker/poll", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pollResp.Body.Close()
+	if pollResp.StatusCode != http.StatusOK {
+		t.Fatalf("local worker poll status=%d after rejected revokes, want %d", pollResp.StatusCode, http.StatusOK)
+	}
+}
+
 // Acceptance Check 2: Capability mismatch (OS, runtime, GPU/VRAM, missing mount) fails closed.
 func TestAcceptance_FailClosedCapabilityMatching(t *testing.T) {
 	env := newTestEnv(t)

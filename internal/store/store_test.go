@@ -132,6 +132,50 @@ func TestStorePairingLeaseFencingAndBackup(t *testing.T) {
 	}
 }
 
+func TestRevokeWorkerRejectsCoordinatorLocalWorker(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "columbina.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	tok, err := st.CreatePairingToken("local", time.Minute, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := &types.Worker{
+		ID: "wrk_local", Name: "local", CertSerial: "local-serial", CertPEM: "local-cert",
+		Capabilities: types.CapabilityRecord{IsLocal: true},
+	}
+	if err := st.ConsumePairingTokenAndCreateWorker(tok.Token, local, now); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := st.RevokeWorker(local.ID, "admin", "test", now.Add(time.Second)); !errors.Is(err, ErrLocalWorkerProtected) {
+		t.Fatalf("RevokeWorker(local) error=%v, want ErrLocalWorkerProtected", err)
+	}
+	got, err := st.GetWorker(local.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status == types.WorkerRevoked || got.RevokedAt != nil {
+		t.Fatalf("local worker was mutated by rejected revoke: status=%q revoked_at=%v", got.Status, got.RevokedAt)
+	}
+
+	remoteToken, err := st.CreatePairingToken("remote", time.Minute, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote := &types.Worker{ID: "wrk_remote", Name: "remote", CertSerial: "remote-serial", CertPEM: "remote-cert"}
+	if err := st.ConsumePairingTokenAndCreateWorker(remoteToken.Token, remote, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RevokeWorker(remote.ID, "admin", "test", now.Add(time.Second)); err != nil {
+		t.Fatalf("RevokeWorker(remote) failed: %v", err)
+	}
+}
+
 func TestStoreTwoPhasePromotionAndAbort(t *testing.T) {
 	st, err := Open(filepath.Join(t.TempDir(), "columbina.db"))
 	if err != nil {

@@ -20,12 +20,13 @@ import (
 )
 
 var (
-	ErrNotFound         = errors.New("not found")
-	ErrInvalidToken     = errors.New("pairing token invalid, expired, or already used")
-	ErrWorkerRevoked    = errors.New("worker certificate has been revoked")
-	ErrStaleLease       = errors.New("lease is expired, inactive, or superseded by a newer fencing token")
-	ErrAlreadyCompleted = errors.New("lease already completed")
-	ErrInvalidOperation = errors.New("invalid state transition")
+	ErrNotFound             = errors.New("not found")
+	ErrInvalidToken         = errors.New("pairing token invalid, expired, or already used")
+	ErrWorkerRevoked        = errors.New("worker certificate has been revoked")
+	ErrLocalWorkerProtected = errors.New("coordinator-local worker cannot be revoked")
+	ErrStaleLease           = errors.New("lease is expired, inactive, or superseded by a newer fencing token")
+	ErrAlreadyCompleted     = errors.New("lease already completed")
+	ErrInvalidOperation     = errors.New("invalid state transition")
 )
 
 // PendingPromotion describes a job whose lease entered two-phase promotion before finalizing.
@@ -577,6 +578,21 @@ func (s *Store) RevokeWorker(workerID, actor, reason string, now time.Time) (sta
 		return nil, err
 	}
 	defer tx.Rollback()
+
+	var capabilitiesJSON string
+	if err := tx.QueryRow(`SELECT capabilities_json FROM workers WHERE id = ?`, workerID).Scan(&capabilitiesJSON); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	var capabilities types.CapabilityRecord
+	if err := json.Unmarshal([]byte(capabilitiesJSON), &capabilities); err != nil {
+		return nil, fmt.Errorf("decode worker capabilities before revoke: %w", err)
+	}
+	if capabilities.IsLocal {
+		return nil, ErrLocalWorkerProtected
+	}
 
 	res, err := tx.Exec(`UPDATE workers SET status = ?, revoked_at = ? WHERE id = ? AND revoked_at IS NULL`,
 		string(types.WorkerRevoked), fmtTime(now), workerID)

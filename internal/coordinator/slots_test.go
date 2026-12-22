@@ -78,3 +78,42 @@ func TestCoordinatorPollClaimsUpToSlotsAndReportsFreshCounters(t *testing.T) {
 		t.Fatalf("status counters do not match claimed leases: %+v", status)
 	}
 }
+
+func TestCoordinatorSlotTotalsExcludeRevokedWorkers(t *testing.T) {
+	srv := startRoutingCoordinator(t, types.PolicyPreferRemote, time.Second, false)
+	now := time.Now().UTC()
+
+	workers := []*types.Worker{
+		{
+			ID: "local-slot-worker", Name: "local", CertSerial: "local-slot-serial", CertPEM: "test",
+			Status: types.WorkerIdle, Consent: types.ConsentConfig{OptedIn: true, MaxConcurrentJobs: 1},
+			Capabilities: types.CapabilityRecord{IsLocal: true},
+		},
+		{
+			ID: "revoked-slot-worker", Name: "revoked", CertSerial: "revoked-slot-serial", CertPEM: "test",
+			Status: types.WorkerIdle, Consent: types.ConsentConfig{OptedIn: true, MaxConcurrentJobs: 1},
+		},
+	}
+	for _, worker := range workers {
+		token, err := srv.Store().CreatePairingToken(worker.ID, time.Minute, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.Store().ConsumePairingTokenAndCreateWorker(token.Token, worker, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := srv.Store().RevokeWorker("revoked-slot-worker", "admin", "test", now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	statusRec := httptest.NewRecorder()
+	srv.handleAdminStatus(statusRec, httptest.NewRequest("GET", "/api/v1/status", nil))
+	var status types.ClusterStatus
+	if err := json.Unmarshal(statusRec.Body.Bytes(), &status); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if status.WorkerSlotsTotal != 1 {
+		t.Fatalf("worker_slots_total=%d, want 1 for the unrevoked local worker only", status.WorkerSlotsTotal)
+	}
+}
